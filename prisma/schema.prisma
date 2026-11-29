@@ -27,6 +27,9 @@ model EtapaCaptacao {
   nome     String    @db.VarChar(120)
   ordem    Int       @unique(map: "etapas_captacao_ordem_unica") @db.SmallInt
   contatos Contato[]
+  contatosEtapasAnteriores ContatoEtapa[]  @relation("ContatoEtapaAnterior")
+  contatosEtapasAtuais     ContatoEtapa[]  @relation("ContatoEtapaAtual")
+  episodiosPerdaSaida      EpisodioPerda[] @relation("EpisodioPerdaSaida")
 
   @@map("etapas_captacao")
 }
@@ -38,6 +41,7 @@ model EtapaPerda {
   nome             String   @db.VarChar(120)
   ordem            Int      @unique(map: "etapas_perda_ordem_unica") @db.SmallInt
   exigeAgendamento Boolean  @default(false) @map("exige_agendamento")
+  episodiosPerda EpisodioPerda[]
 
   @@map("etapas_perda")
 }
@@ -48,6 +52,7 @@ model MotivoPerda {
   codigo          String   @unique(map: "motivos_perda_codigo_unico") @db.VarChar(40)
   nome            String   @db.VarChar(100)
   exigeObservacao Boolean  @default(false) @map("exige_observacao")
+  episodiosPerda EpisodioPerda[]
 
   @@map("motivos_perda")
 }
@@ -115,7 +120,8 @@ model Usuario {
   respostasContato        RespostaContato[]
   preferenciasComunicacao PreferenciaComunicacao[]
   eventosDominio          EventoDominio[]
-
+  contatosEtapas            ContatoEtapa[]
+  episodiosPerdaRegistrados EpisodioPerda[]
   @@index([criadoPorId], map: "usuarios_criado_por_idx")
   @@map("usuarios")
 }
@@ -218,6 +224,8 @@ model Contato {
   preferenciasComunicacao PreferenciaComunicacao[]
   eventosDominio          EventoDominio[]
   planosAdesao            PlanoAdesao[]
+  contatosEtapas ContatoEtapa[]
+  episodiosPerda EpisodioPerda[]
 
   @@index([responsavelId, dataCadastro], map: "contatos_responsavel_data_cadastro_idx")
   @@index([origemId, classificacao], map: "contatos_origem_classificacao_idx")
@@ -362,4 +370,53 @@ model SuspensaoPlano {
   // na migration SQL: o Prisma Schema não a representa integralmente.
   @@index([planoAdesaoId, inicioEm], map: "suspensoes_plano_adesao_inicio_idx")
   @@map("suspensoes_plano")
+}
+model ContatoEtapa {
+  id               String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm         DateTime       @default(now()) @map("criado_em") @db.Timestamptz(6)
+  contatoId        String         @map("contato_id") @db.Uuid
+  etapaAnteriorId  String?        @map("etapa_anterior_id") @db.Uuid
+  etapaId          String         @map("etapa_id") @db.Uuid
+  usuarioId        String         @map("usuario_id") @db.Uuid
+  anotacoes        String?        @db.VarChar(1500)
+  dataMovimentacao DateTime       @default(now()) @map("data_movimentacao") @db.Timestamptz(6)
+  contato          Contato        @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  etapaAnterior    EtapaCaptacao? @relation("ContatoEtapaAnterior", fields: [etapaAnteriorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  etapa            EtapaCaptacao  @relation("ContatoEtapaAtual", fields: [etapaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  usuario          Usuario        @relation(fields: [usuarioId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([contatoId, dataMovimentacao], map: "contatos_etapas_contato_movimentacao_idx")
+  @@index([etapaId], map: "contatos_etapas_etapa_idx")
+  @@index([etapaAnteriorId], map: "contatos_etapas_etapa_anterior_idx")
+  @@index([usuarioId], map: "contatos_etapas_usuario_idx")
+  @@map("contatos_etapas")
+}
+
+// O índice único parcial episodios_perda_um_aberto_por_contato e os triggers
+// existem somente na migration: o Prisma não modela índices parciais nem triggers.
+model EpisodioPerda {
+  id                    String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm              DateTime       @default(now()) @map("criado_em") @db.Timestamptz(6)
+  atualizadoEm          DateTime       @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  contatoId             String         @map("contato_id") @db.Uuid
+  motivoPerdaId         String         @map("motivo_perda_id") @db.Uuid
+  etapaPerdaId          String         @map("etapa_perda_id") @db.Uuid
+  etapaCaptacaoSaidaId  String         @map("etapa_captacao_saida_id") @db.Uuid
+  usuarioRegistroId     String         @map("usuario_registro_id") @db.Uuid
+  dataSaida             DateTime       @map("data_saida") @db.Date
+  dataRetomada          DateTime?      @map("data_retomada") @db.Date
+  observacao            String?        @db.VarChar(2000)
+  encerradoEm           DateTime?      @map("encerrado_em") @db.Timestamptz(6)
+  contato               Contato        @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  motivo                MotivoPerda    @relation(fields: [motivoPerdaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  etapaPerda            EtapaPerda     @relation(fields: [etapaPerdaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  etapaCaptacaoSaida    EtapaCaptacao  @relation("EpisodioPerdaSaida", fields: [etapaCaptacaoSaidaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  usuarioRegistro       Usuario        @relation(fields: [usuarioRegistroId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([contatoId, criadoEm], map: "episodios_perda_contato_criado_em_idx")
+  @@index([motivoPerdaId], map: "episodios_perda_motivo_idx")
+  @@index([etapaPerdaId], map: "episodios_perda_etapa_perda_idx")
+  @@index([etapaCaptacaoSaidaId], map: "episodios_perda_etapa_captacao_saida_idx")
+  @@index([usuarioRegistroId], map: "episodios_perda_usuario_registro_idx")
+  @@map("episodios_perda")
 }

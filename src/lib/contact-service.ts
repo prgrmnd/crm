@@ -6,6 +6,7 @@ import type {
   Contact,
   ContactOptOutDetails,
   CRMState,
+  DonationPlan,
   HistoryEvent,
   Origin,
   Payment,
@@ -199,6 +200,26 @@ export function normalizeResponseClassificationInput(
   return null;
 }
 
+function mapDatabasePlanToDonationPlan(plan: any): DonationPlan | undefined {
+  if (!plan) return undefined;
+  const amount =
+    plan.valorPactuado instanceof Object && "toNumber" in plan.valorPactuado
+      ? plan.valorPactuado.toNumber()
+      : Number(plan.valorPactuado);
+  const date =
+    plan.dataAdesao instanceof Date
+      ? plan.dataAdesao.toISOString()
+      : String(plan.dataAdesao);
+  return {
+    mode: plan.modalidade === "Pontual" ? "Pontual" : "Recorrente",
+    amount: Number.isFinite(amount) ? amount : 0,
+    due: plan.diaVencimento ?? null,
+    since: date.slice(0, 10),
+    adheredAt: date,
+    status: "Ativo",
+  };
+}
+
 function mapPreferenceToOptOutDetails(pref: any): ContactOptOutDetails | null {
   if (!pref || pref.situacao !== "descadastrado") return null;
   return {
@@ -240,6 +261,7 @@ function mapDatabaseRowToContact(
         : String(r.dataCadastro),
     optOut: Boolean(activeDescadastro),
     optOutDetails: mapPreferenceToOptOutDetails(activeDescadastro),
+    plan: mapDatabasePlanToDonationPlan(r.planosAdesao?.[0]),
     history,
   };
 }
@@ -495,14 +517,19 @@ export async function queryContactsFromDatabase(
     totalPages: 1,
   });
 
-  // Since PostgreSQL schema does not yet model donation plans, there are no DB donors.
-  if (params.tab === "donors" || params.tab === "Doadores") {
-    return emptyPage();
-  }
-
   const where: any = {
     excluidoEm: null,
   };
+
+  if (params.tab === "donors" || params.tab === "Doadores") {
+    where.planosAdesao = { some: {} };
+  } else if (
+    params.tab === "leads" ||
+    params.tab === "Potenciais" ||
+    params.tab === "Potenciais doadores"
+  ) {
+    where.planosAdesao = { none: {} };
+  }
 
   if (params.ids && params.ids.length > 0) {
     const validIds = params.ids.filter(isValidUuid);
@@ -567,11 +594,17 @@ export async function queryContactsFromDatabase(
     }
   }
 
-  // O schema atual não modela planos de doação nem pagamentos. Todo contato
-  // persistido é, portanto, um potencial doador; filtros de doador não têm
-  // correspondência no banco.
-  if (params.status && params.status !== "Potencial doador") {
-    return emptyPage();
+  if (params.status) {
+    if (params.status === "Potencial doador") {
+      where.planosAdesao = { none: {} };
+    } else if (
+      ["Ativo", "Sócio Inscrito"].includes(params.status) &&
+      !(params.tab === "leads" || params.tab === "Potenciais" || params.tab === "Potenciais doadores")
+    ) {
+      where.planosAdesao = { some: {} };
+    } else {
+      return emptyPage();
+    }
   }
 
   const now = new Date();
@@ -585,6 +618,7 @@ export async function queryContactsFromDatabase(
       origem: true,
       etapaCaptacao: true,
       responsavel: { select: { id: true, nome: true, email: true } },
+      planosAdesao: { orderBy: { criadoEm: "desc" } },
       preferenciasComunicacao: {
         where: {
           canal: "email",
@@ -1020,6 +1054,7 @@ export async function getContact360FromDatabase(
       origem: true,
       etapaCaptacao: true,
       responsavel: { select: { id: true, nome: true, email: true } },
+      planosAdesao: { orderBy: { criadoEm: "desc" } },
       interacoes: {
         include: { autor: { select: { id: true, nome: true } } },
         orderBy: [{ ocorridoEm: "desc" }, { criadoEm: "desc" }],

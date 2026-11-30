@@ -96,3 +96,58 @@ export function validateLossExit(
     value: { reasonCode: reason.code, note: normalizedNote, exitDate },
   };
 }
+
+interface LossSchedulingInput {
+  readonly requiresScheduling: boolean;
+  readonly followUpDate?: unknown;
+}
+
+interface LossSchedulingContext {
+  readonly referenceDate: unknown;
+  readonly allowSameDay: boolean;
+}
+
+type LossSchedulingValidationResult =
+  | { ok: true; value: { followUpDate: string | null } }
+  | {
+      ok: false;
+      field: "followUpDate";
+      code:
+        "date_required" | "invalid_date" | "past_date" | "same_day_not_allowed";
+    }
+  | { ok: false; field: "dateContext"; code: "invalid_date_context" };
+
+/**
+ * A referência é um dia civil já resolvido pelo chamador em America/Sao_Paulo.
+ * O chamador também fornece a política de agendamento no mesmo dia.
+ */
+export function validateScheduling(
+  { requiresScheduling, followUpDate }: LossSchedulingInput,
+  { referenceDate, allowSameDay }: LossSchedulingContext,
+): LossSchedulingValidationResult {
+  if (!isCivilDate(referenceDate)) {
+    return { ok: false, field: "dateContext", code: "invalid_date_context" };
+  }
+
+  if (
+    followUpDate == null ||
+    (typeof followUpDate === "string" && !followUpDate.trim())
+  ) {
+    if (requiresScheduling) {
+      return { ok: false, field: "followUpDate", code: "date_required" };
+    }
+    return { ok: true, value: { followUpDate: null } };
+  }
+
+  if (!isCivilDate(followUpDate)) {
+    return { ok: false, field: "followUpDate", code: "invalid_date" };
+  }
+  if (followUpDate < referenceDate) {
+    return { ok: false, field: "followUpDate", code: "past_date" };
+  }
+  if (followUpDate === referenceDate && !allowSameDay) {
+    return { ok: false, field: "followUpDate", code: "same_day_not_allowed" };
+  }
+
+  return { ok: true, value: { followUpDate } };
+}

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { validateLossExit } from "../src/lib/loss-validation.ts";
+import {
+  validateLossExit,
+  validateScheduling,
+} from "../src/lib/loss-validation.ts";
 
 const context = Object.freeze({
   reasons: Object.freeze([
@@ -228,4 +231,117 @@ test("retorna dados normalizados de forma determinística sem alterar entrada ou
   assert.deepEqual(validateLossExit(frozenInput, context), expected);
   assert.deepEqual(validateLossExit(frozenInput, context), expected);
   assert.deepEqual({ input: frozenInput, context }, before);
+});
+
+const schedulingContext = { referenceDate: "2024-02-28", allowSameDay: false };
+
+test("exige data quando a etapa exige agendamento", () => {
+  const required = { ok: false, field: "followUpDate", code: "date_required" };
+  assert.deepEqual(
+    validateScheduling({ requiresScheduling: true }, schedulingContext),
+    required,
+  );
+  for (const followUpDate of [null, "", " \t "]) {
+    assert.deepEqual(
+      validateScheduling(
+        { requiresScheduling: true, followUpDate },
+        schedulingContext,
+      ),
+      required,
+    );
+  }
+});
+
+test("rejeita formatos inválidos e datas inexistentes", () => {
+  for (const followUpDate of [
+    "29/02/2024",
+    "2024-2-29",
+    "2024-02-29T00:00:00Z",
+    20240229,
+    "2026-02-30",
+    "2025-02-29",
+  ]) {
+    assert.deepEqual(
+      validateScheduling(
+        { requiresScheduling: true, followUpDate },
+        schedulingContext,
+      ),
+      { ok: false, field: "followUpDate", code: "invalid_date" },
+    );
+  }
+});
+
+test("rejeita ontem e aceita amanhã nas duas políticas", () => {
+  for (const allowSameDay of [false, true]) {
+    const dateContext = { ...schedulingContext, allowSameDay };
+    assert.deepEqual(
+      validateScheduling(
+        { requiresScheduling: true, followUpDate: "2024-02-27" },
+        dateContext,
+      ),
+      { ok: false, field: "followUpDate", code: "past_date" },
+    );
+    assert.deepEqual(
+      validateScheduling(
+        { requiresScheduling: true, followUpDate: "2024-02-29" },
+        dateContext,
+      ),
+      { ok: true, value: { followUpDate: "2024-02-29" } },
+    );
+  }
+});
+
+test("aplica a política explícita quando a data é igual à referência", () => {
+  const followUpDate = schedulingContext.referenceDate;
+  const schedulingInput = { requiresScheduling: true, followUpDate };
+  assert.deepEqual(validateScheduling(schedulingInput, schedulingContext), {
+    ok: false,
+    field: "followUpDate",
+    code: "same_day_not_allowed",
+  });
+  assert.deepEqual(
+    validateScheduling(schedulingInput, {
+      ...schedulingContext,
+      allowSameDay: true,
+    }),
+    { ok: true, value: { followUpDate } },
+  );
+});
+
+test("permite etapa sem exigência de agendamento e preserva a data válida informada", () => {
+  assert.deepEqual(
+    validateScheduling({ requiresScheduling: false }, schedulingContext),
+    { ok: true, value: { followUpDate: null } },
+  );
+  assert.deepEqual(
+    validateScheduling(
+      { requiresScheduling: false, followUpDate: "2024-03-01" },
+      schedulingContext,
+    ),
+    { ok: true, value: { followUpDate: "2024-03-01" } },
+  );
+  assert.deepEqual(
+    validateScheduling(
+      { requiresScheduling: false, followUpDate: "2024-02-30" },
+      schedulingContext,
+    ),
+    { ok: false, field: "followUpDate", code: "invalid_date" },
+  );
+});
+
+test("distingue referência civil inválida de data de agendamento inválida", () => {
+  for (const referenceDate of [
+    undefined,
+    null,
+    "2025-02-29",
+    "2024-02-28T00:00:00Z",
+  ]) {
+    assert.deepEqual(
+      validateScheduling(
+        { requiresScheduling: true, followUpDate: "2024-03-01" },
+        { ...schedulingContext, referenceDate },
+      ),
+      { ok: false, field: "dateContext", code: "invalid_date_context" },
+    );
+  }
 });

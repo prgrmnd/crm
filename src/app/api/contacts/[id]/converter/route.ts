@@ -105,6 +105,7 @@ export async function POST(
           );
         } catch (error) {
           if (error instanceof PlanServiceError) {
+            if (error.afterWrite) throw error;
             return NextResponse.json(
               {
                 error: error.message,
@@ -136,6 +137,20 @@ export async function POST(
         },
         {
           status: 409,
+          headers: { "x-correlation-id": correlationId },
+        },
+      );
+    }
+    if (error instanceof PlanServiceError) {
+      console.error("Falha pós-escrita ao converter contato em doador.", error);
+      return NextResponse.json(
+        {
+          error: "Não foi possível formalizar a adesão.",
+          code: error.code,
+          correlationId,
+        },
+        {
+          status: error.status >= 500 ? 500 : error.status,
           headers: { "x-correlation-id": correlationId },
         },
       );

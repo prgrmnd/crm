@@ -15,18 +15,21 @@ export class PlanServiceError extends Error {
   status: number;
   code?: string;
   field?: PlanValidationField;
+  afterWrite?: boolean;
 
   constructor(
     status: number,
     message: string,
     code?: string,
     field?: PlanValidationField,
+    afterWrite = false,
   ) {
     super(message);
     this.name = "PlanServiceError";
     this.status = status;
     this.code = code;
     this.field = field;
+    this.afterWrite = afterWrite;
   }
 }
 
@@ -35,6 +38,10 @@ export interface ConvertContactToDonorResult {
   contact: Awaited<ReturnType<typeof getContact360FromDatabase>>;
   correlationId: string;
 }
+
+export const __testHooks: {
+  afterPlanCreated?: () => void | Promise<void>;
+} = {};
 
 function toDonationPlan(row: any): DonationPlan {
   const amount =
@@ -89,17 +96,38 @@ export async function convertContactToDonor(
       select: { id: true },
     });
     if (!activeUser) {
-      throw new PlanServiceError(401, "Sua sessão expirou. Entre novamente.", "UNAUTHENTICATED");
+      throw new PlanServiceError(
+        401,
+        "Sua sessão expirou. Entre novamente.",
+        "UNAUTHENTICATED",
+      );
     }
 
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${id}::text, 0))`;
+
+    const lockedRows = await tx.$queryRaw`
+      SELECT id FROM contatos
+      WHERE id = ${id}::uuid AND excluido_em IS NULL
+      FOR UPDATE
+    `;
+    if (!Array.isArray(lockedRows) || lockedRows.length === 0) {
+      throw new PlanServiceError(
+        404,
+        "Contato não encontrado.",
+        "CONTACT_NOT_FOUND",
+      );
+    }
 
     const contact = await tx.contato.findFirst({
       where: { id, excluidoEm: null },
       include: { etapaCaptacao: true },
     });
     if (!contact) {
-      throw new PlanServiceError(404, "Contato não encontrado.", "CONTACT_NOT_FOUND");
+      throw new PlanServiceError(
+        404,
+        "Contato não encontrado.",
+        "CONTACT_NOT_FOUND",
+      );
     }
 
     const existingPlan = await tx.planoAdesao.findFirst({
@@ -113,17 +141,6 @@ export async function convertContactToDonor(
       );
     }
 
-    const now = new Date();
-    const plano = await tx.planoAdesao.create({
-      data: {
-        contatoId: id,
-        modalidade,
-        valorPactuado: valor,
-        diaVencimento,
-        dataAdesao: now,
-      },
-    });
-
     const convertedStage = await tx.etapaCaptacao.findUnique({
       where: { ordem: 4 },
     });
@@ -135,8 +152,21 @@ export async function convertContactToDonor(
       );
     }
 
-    let contactVersion = contact.versao;
-    if (contact.etapaCaptacaoId !== convertedStage.id) {
+    let wrote = false;
+    try {
+      const now = new Date();
+      const plano = await tx.planoAdesao.create({
+        data: {
+          contatoId: id,
+          modalidade,
+          valorPactuado: valor,
+          diaVencimento,
+          dataAdesao: now,
+        },
+      });
+      wrote = true;
+      await __testHooks.afterPlanCreated?.();
+
       const update = await tx.contato.updateMany({
         where: { id, excluidoEm: null, versao: contact.versao },
         data: {
@@ -149,77 +179,91 @@ export async function convertContactToDonor(
           409,
           "Este contato foi alterado por outro operador. Recarregue a ficha e tente novamente.",
           "VERSION_CONFLICT",
+          undefined,
+          true,
         );
       }
-      contactVersion += 1;
-      await tx.contatoEtapa.create({
+      const contactVersion = contact.versao + 1;
+
+      if (contact.etapaCaptacaoId !== convertedStage.id) {
+        await tx.contatoEtapa.create({
+          data: {
+            contatoId: id,
+            etapaAnteriorId: contact.etapaCaptacaoId,
+            etapaId: convertedStage.id,
+            usuarioId: actor.id,
+            anotacoes: `Adesão ${modalidade} formalizada sem lançamento financeiro antecipado.`,
+            dataMovimentacao: now,
+          },
+        });
+      }
+
+      const planSnapshot = toDonationPlan(plano);
+      await recordAuditEvent(
+        {
+          actorType: "usuario",
+          actorId: actor.id,
+          contactId: id,
+          action: "Conversão em doador",
+          entityType: "PlanoAdesao",
+          entityId: plano.id,
+          reason: "Adesão formalizada sem lançamento financeiro antecipado",
+          correlationId,
+          before: {
+            etapa: contact.etapaCaptacao?.ordem
+              ? contact.etapaCaptacao.ordem - 1
+              : 0,
+            versao: contact.versao,
+            plano: null,
+          },
+          after: {
+            etapa: 3,
+            versao: contactVersion,
+            plano: planSnapshot,
+          },
+        },
+        tx,
+      );
+
+      await tx.eventoDominio.create({
         data: {
+          tipo: "adesao.plano_formalizado",
+          agregadoTipo: "PlanoAdesao",
+          agregadoId: plano.id,
           contatoId: id,
-          etapaAnteriorId: contact.etapaCaptacaoId,
-          etapaId: convertedStage.id,
-          usuarioId: actor.id,
-          anotacoes: `Adesão ${modalidade} formalizada sem lançamento financeiro antecipado.`,
-          dataMovimentacao: now,
+          atorTipo: "usuario",
+          atorId: actor.id,
+          payload: {
+            planoId: plano.id,
+            contatoId: id,
+            modalidade,
+            valor: valor.toFixed(2),
+            diaVencimento,
+            semLancamentoFinanceiro: true,
+          },
+          chaveDeduplicacao: `adesao.plano_formalizado:${plano.id}`,
+          correlacaoId: correlationId,
         },
       });
+
+      const contactAfter = await getContact360FromDatabase(tx, id);
+      if (!contactAfter) {
+        throw new PlanServiceError(
+          500,
+          "Não foi possível carregar o contato atualizado.",
+          "CONTACT_READ_FAILED",
+          undefined,
+          true,
+        );
+      }
+
+      return { plan: planSnapshot, contact: contactAfter, correlationId };
+    } catch (error) {
+      if (error instanceof PlanServiceError && wrote && !error.afterWrite) {
+        error.afterWrite = true;
+      }
+      throw error;
     }
-
-    const planSnapshot = toDonationPlan(plano);
-    await recordAuditEvent(
-      {
-        actorType: "usuario",
-        actorId: actor.id,
-        contactId: id,
-        action: "Conversão em doador",
-        entityType: "PlanoAdesao",
-        entityId: plano.id,
-        reason: "Adesão formalizada sem lançamento financeiro antecipado",
-        correlationId,
-        before: {
-          etapa: contact.etapaCaptacao?.ordem ? contact.etapaCaptacao.ordem - 1 : 0,
-          versao: contact.versao,
-          plano: null,
-        },
-        after: {
-          etapa: 3,
-          versao: contactVersion,
-          plano: planSnapshot,
-        },
-      },
-      tx,
-    );
-
-    await tx.eventoDominio.create({
-      data: {
-        tipo: "adesao.plano_formalizado",
-        agregadoTipo: "PlanoAdesao",
-        agregadoId: plano.id,
-        contatoId: id,
-        atorTipo: "usuario",
-        atorId: actor.id,
-        payload: {
-          planoId: plano.id,
-          contatoId: id,
-          modalidade,
-          valor: valor.toFixed(2),
-          diaVencimento,
-          semLancamentoFinanceiro: true,
-        },
-        chaveDeduplicacao: `adesao.plano_formalizado:${plano.id}`,
-        correlacaoId: correlationId,
-      },
-    });
-
-    const contactAfter = await getContact360FromDatabase(tx, id);
-    if (!contactAfter) {
-      throw new PlanServiceError(
-        500,
-        "Não foi possível carregar o contato atualizado.",
-        "CONTACT_READ_FAILED",
-      );
-    }
-
-    return { plan: planSnapshot, contact: contactAfter, correlationId };
   };
 
   if (typeof client?.$transaction === "function") {

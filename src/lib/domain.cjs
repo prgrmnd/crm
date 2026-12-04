@@ -9,8 +9,11 @@
   function validatePlanAdhesion(input) {
     const modalidade = input && (input.modalidade ?? input.mode);
     if (modalidade !== 'Pontual' && modalidade !== 'Recorrente') return { ok: false, field: 'modalidade', code: 'invalid_modalidade', message: 'Selecione uma modalidade válida (Pontual ou Recorrente).' };
-    const valor = Number(input.valor ?? input.amount);
+    const rawValor = input.valor ?? input.amount;
+    if (typeof rawValor === 'boolean') return { ok: false, field: 'valor', code: 'invalid_valor', message: 'Informe um valor maior que zero.' };
+    const valor = Number(rawValor);
     if (!Number.isFinite(valor) || valor <= 0) return { ok: false, field: 'valor', code: 'invalid_valor', message: 'Informe um valor maior que zero.' };
+    if (valor > 999999999999.99) return { ok: false, field: 'valor', code: 'invalid_valor', message: 'Informe um valor até 999.999.999.999,99.' };
     const rawDue = input.diaVencimento ?? input.due;
     if (modalidade === 'Pontual') {
       if (rawDue !== null && rawDue !== undefined && rawDue !== '') return { ok: false, field: 'diaVencimento', code: 'unexpected_dia_vencimento', message: 'Vencimento não se aplica à modalidade Pontual.' };

@@ -2435,15 +2435,18 @@ export function createCRMController(model) {
       "Confirmar adesão",
     );
     const modeSelect = $f("[name=mode]"),
-      dueField = $f("[name=due]");
+      dueField = $f("[name=due]"),
+      dueHelp = $f("#f-due-help");
     dueField.closest(".field").hidden = modeSelect.value !== "Recorrente";
     dueField.required = modeSelect.value === "Recorrente";
     dueField.disabled = modeSelect.value !== "Recorrente";
+    if (dueHelp) dueHelp.hidden = modeSelect.value !== "Recorrente";
     modeSelect.onchange = () => {
       const recurring = modeSelect.value === "Recorrente";
       dueField.closest(".field").hidden = !recurring;
       dueField.required = recurring;
       dueField.disabled = !recurring;
+      if (dueHelp) dueHelp.hidden = !recurring;
       if (!recurring) dueField.value = "";
     };
   }

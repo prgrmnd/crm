@@ -98,7 +98,17 @@ test("rejeita modalidade e valor inválidos", () => {
       "invalid_modalidade",
     );
   }
-  for (const valor of [undefined, null, 0, -1, "abc", Number.NaN]) {
+  for (const valor of [
+    undefined,
+    null,
+    false,
+    true,
+    0,
+    -1,
+    "abc",
+    Number.NaN,
+    999999999999.99 + 0.01,
+  ]) {
     assertInvalid(
       validatePlanAdhesion({
         modalidade: "Pontual",

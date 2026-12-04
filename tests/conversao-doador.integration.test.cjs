@@ -6,14 +6,26 @@ const SENHA_HASH =
   "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObGfvJpYxMzKn0";
 
 async function load() {
-  const [{ NextRequest }, { POST }, { SESSION_COOKIE }, { getPrismaClient }] =
-    await Promise.all([
-      import("next/server"),
-      import("../src/app/api/contacts/[id]/converter/route.ts"),
-      import("../src/lib/auth-service.ts"),
-      import("../src/lib/prisma.ts"),
-    ]);
-  return { NextRequest, POST, SESSION_COOKIE, prisma: getPrismaClient() };
+  const [
+    { NextRequest },
+    { POST },
+    { SESSION_COOKIE },
+    { getPrismaClient },
+    { __testHooks },
+  ] = await Promise.all([
+    import("next/server"),
+    import("../src/app/api/contacts/[id]/converter/route.ts"),
+    import("../src/lib/auth-service.ts"),
+    import("../src/lib/prisma.ts"),
+    import("../src/lib/plan-service.ts"),
+  ]);
+  return {
+    NextRequest,
+    POST,
+    SESSION_COOKIE,
+    prisma: getPrismaClient(),
+    testHooks: __testHooks,
+  };
 }
 
 async function criarFixture(prisma) {
@@ -270,4 +282,105 @@ test("[Issue #45] contato sem sessão não converte e plano duplicado é conflit
     }),
     1,
   );
+});
+
+test("[Issue #45] contato já na etapa de doador converte e incrementa a versão", async () => {
+  const deps = await load();
+  const fixture = await criarFixture(deps.prisma);
+  const etapaDoador = await deps.prisma.etapaCaptacao.findUniqueOrThrow({
+    where: { ordem: 4 },
+  });
+  await deps.prisma.contato.update({
+    where: { id: fixture.contactId },
+    data: { etapaCaptacaoId: etapaDoador.id },
+  });
+  const before = await deps.prisma.contato.findUniqueOrThrow({
+    where: { id: fixture.contactId },
+  });
+
+  const response = await deps.POST(
+    request(deps, fixture, { modalidade: "Pontual", valor: 35 }),
+    { params: Promise.resolve({ id: fixture.contactId }) },
+  );
+  assert.equal(response.status, 201);
+
+  const after = await deps.prisma.contato.findUniqueOrThrow({
+    where: { id: fixture.contactId },
+  });
+  assert.equal(after.etapaCaptacaoId, etapaDoador.id);
+  assert.equal(after.versao, before.versao + 1);
+  assert.equal(
+    await deps.prisma.contatoEtapa.count({
+      where: { contatoId: fixture.contactId },
+    }),
+    0,
+  );
+  await assertSemLancamentosFinanceiros(deps.prisma);
+});
+
+test("[Issue #45] falha pós-escrita com Idempotency-Key desfaz tudo e permite nova tentativa", async () => {
+  const deps = await load();
+  const fixture = await criarFixture(deps.prisma);
+  const key = randomUUID();
+  const payload = { modalidade: "Recorrente", valor: 100, diaVencimento: 10 };
+  const context = { params: Promise.resolve({ id: fixture.contactId }) };
+
+  deps.testHooks.afterPlanCreated = async () => {
+    deps.testHooks.afterPlanCreated = undefined;
+    throw new Error("Falha simulada após a criação do plano.");
+  };
+
+  const failed = await deps.POST(request(deps, fixture, payload, key), context);
+  assert.equal(failed.status, 500);
+
+  assert.equal(
+    await deps.prisma.planoAdesao.count({
+      where: { contatoId: fixture.contactId },
+    }),
+    0,
+  );
+  assert.equal(
+    await deps.prisma.contatoEtapa.count({
+      where: { contatoId: fixture.contactId },
+    }),
+    0,
+  );
+  assert.equal(
+    await deps.prisma.eventoAuditoria.count({
+      where: { contatoId: fixture.contactId },
+    }),
+    0,
+  );
+  assert.equal(
+    await deps.prisma.eventoDominio.count({
+      where: { contatoId: fixture.contactId },
+    }),
+    0,
+  );
+  assert.equal(
+    await deps.prisma.requisicaoIdempotente.count({
+      where: {
+        usuarioId: fixture.userId,
+        operacao: `POST:/api/contacts/${fixture.contactId}/converter`,
+        chave: key,
+      },
+    }),
+    0,
+  );
+
+  const retry = await deps.POST(
+    request(deps, fixture, payload, key),
+    context,
+  );
+  assert.equal(retry.status, 201);
+  const body = await retry.json();
+  assert.equal(body.plan.mode, "Recorrente");
+
+  const planos = await deps.prisma.planoAdesao.findMany({
+    where: { contatoId: fixture.contactId },
+  });
+  assert.equal(planos.length, 1);
+  await assertEventoAdministrativo(deps.prisma, fixture.contactId, planos[0].id);
+  await assertSemLancamentosFinanceiros(deps.prisma);
+  delete deps.testHooks.afterPlanCreated;
 });

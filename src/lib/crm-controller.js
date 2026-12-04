@@ -2348,15 +2348,83 @@ export function createCRMController(model) {
     );
   }
   function convertForm(id) {
-    const c = state.contacts.find((c) => c.id === id);
+    const c = findContactById(id);
+    if (!c) throw Error("Contato não encontrado.");
+    const useApi =
+      typeof fetch === "function" &&
+      (page === "contacts" ||
+        page === "donors" ||
+        isUuid(id) ||
+        serverContactCache.has(id));
+    const dueOptions = Array.from({ length: 28 }, (_, i) => i + 1);
     formModal(
-      "Um novo gesto de generosidade",
-      `<div class="notice green">${esc(c.name)} passará a fazer parte da nossa rede de doadores.</div>${selectField("Modalidade de contribuição", "mode", ["Recorrente", "Pontual"], "Recorrente")}${field("Valor compromissado (R$) *", "amount", 100, "number", 'required min="0.01" max="999999999" step="0.01"')}${field("Dia do vencimento mensal *", "due", 10, "number", 'required min="1" max="28" step="1"')}<small>O comprovante de adesão será gerado após a conversão.</small>`,
-      (d) => {
+      "Formalizar adesão de doador",
+      `<div class="notice green">${esc(c.name)} passará a fazer parte da nossa rede de doadores.</div><div class="notice blue">Esta ação formaliza o plano sem gerar lançamento financeiro antecipado no caixa.</div>${selectField("Modalidade do plano *", "mode", ["Pontual", "Recorrente"], "Recorrente", "", true)}${field("Valor da contribuição (R$) *", "amount", "", "number", 'required min="0.01" max="999999999" step="0.01"')}${selectField("Dia de vencimento mensal *", "due", dueOptions, "10", "Selecione o dia", true)}<small class="muted" id="f-due-help">Disponível entre os dias 1 e 28 para compatibilidade com todos os meses.</small><small class="muted">O comprovante de adesão não representa confirmação de pagamento.</small>`,
+      async (d) => {
+        const modalidade = d.mode === "Pontual" ? "Pontual" : "Recorrente";
+        const valor = Number(d.amount);
+        if (!Number.isFinite(valor) || valor <= 0) {
+          throw Error("Informe um valor maior que zero.");
+        }
+        let diaVencimento = null;
+        if (modalidade === "Recorrente") {
+          const rawDue = d.due === "" || d.due === undefined ? NaN : Number(d.due);
+          if (
+            !Number.isInteger(rawDue) ||
+            rawDue < 1 ||
+            rawDue > 28
+          ) {
+            throw Error("Escolha o dia de vencimento entre 1 e 28.");
+          }
+          diaVencimento = rawDue;
+        }
+
+        if (useApi) {
+          const response = await fetch(`/api/contacts/${id}/converter`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "Idempotency-Key": generateIdempotencyKey(),
+            },
+            body: JSON.stringify({
+              modalidade,
+              valor,
+              diaVencimento,
+            }),
+          });
+          if (response.status === 401) {
+            logout("Sua sessão expirou. Entre novamente.");
+            return;
+          }
+          const result = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            throw Error(result.error || "Não foi possível formalizar a adesão.");
+          }
+          const updated = result.contact;
+          serverContactCache.set(id, updated);
+          if (Array.isArray(serverContacts)) {
+            const index = serverContacts.findIndex((x) => x.id === id);
+            if (index >= 0) serverContacts[index] = updated;
+            else serverContacts.unshift(updated);
+          }
+          const local = state.contacts.find((x) => x.id === id);
+          if (local) {
+            local.plan = updated.plan;
+            local.stage = updated.stage;
+          }
+          activeProfileContact = updated;
+          save();
+          closeModal();
+          render();
+          renderProfileModal(updated);
+          toast("Adesão formalizada sem lançamento financeiro antecipado.");
+          return;
+        }
+
         D.convert(state, user, id, {
-          mode: d.mode,
-          amount: Number(d.amount),
-          due: Number(d.due),
+          mode: modalidade,
+          amount: valor,
+          due: diaVencimento,
         });
         save();
         closeModal();
@@ -2366,12 +2434,20 @@ export function createCRMController(model) {
       },
       "Confirmar adesão",
     );
-    $f("[name=mode]").onchange = () => {
-      const input = $f("[name=due]"),
-        recurring = $f("[name=mode]").value === "Recorrente";
-      input.closest(".field").hidden = !recurring;
-      input.required = recurring;
-      input.disabled = !recurring;
+    const modeSelect = $f("[name=mode]"),
+      dueField = $f("[name=due]"),
+      dueHelp = $f("#f-due-help");
+    dueField.closest(".field").hidden = modeSelect.value !== "Recorrente";
+    dueField.required = modeSelect.value === "Recorrente";
+    dueField.disabled = modeSelect.value !== "Recorrente";
+    if (dueHelp) dueHelp.hidden = modeSelect.value !== "Recorrente";
+    modeSelect.onchange = () => {
+      const recurring = modeSelect.value === "Recorrente";
+      dueField.closest(".field").hidden = !recurring;
+      dueField.required = recurring;
+      dueField.disabled = !recurring;
+      if (dueHelp) dueHelp.hidden = !recurring;
+      if (!recurring) dueField.value = "";
     };
   }
   function adherence(id) {

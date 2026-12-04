@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { NextRequest } from "next/server";
 import { GET } from "../src/app/api/contacts/route.ts";
+import { queryContactsFromDatabase } from "../src/lib/contact-service.ts";
 import { getPrismaClient } from "../src/lib/prisma.ts";
 import { SESSION_COOKIE } from "../src/lib/auth-service.ts";
 
@@ -225,5 +226,34 @@ describe("Issue #14: GET /api/contacts - Integração PostgreSQL da listagem", (
     assert.equal(resDonors.status, 200);
     const bodyDonors = await resDonors.json();
     assert.ok(bodyDonors.contacts.every((c: any) => Boolean(c.plan)));
+  });
+
+  test("filtros contraditórios de doador retornam lista vazia", async () => {
+    const prisma = getPrismaClient();
+    const contatoId = seededIds[0];
+    assert.ok(contatoId);
+    await prisma.planoAdesao.create({
+      data: {
+        contatoId,
+        modalidade: "Pontual",
+        valorPactuado: 10,
+        diaVencimento: null,
+        dataAdesao: new Date(),
+      },
+    });
+
+    const normal = await queryContactsFromDatabase(prisma, {
+      tab: "donors",
+      ids: [contatoId],
+    });
+    assert.ok(normal.contacts.some((c) => c.id === contatoId));
+
+    const contraditorio = await queryContactsFromDatabase(prisma, {
+      tab: "donors",
+      status: "Potencial doador",
+    });
+    assert.equal(contraditorio.total, 0);
+    assert.deepEqual(contraditorio.contacts, []);
+    assert.equal(contraditorio.totalPages, 1);
   });
 });

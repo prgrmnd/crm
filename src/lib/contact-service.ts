@@ -596,10 +596,16 @@ export async function queryContactsFromDatabase(
 
   if (params.status) {
     if (params.status === "Potencial doador") {
+      if (params.tab === "donors" || params.tab === "Doadores")
+        return emptyPage();
       where.planosAdesao = { none: {} };
     } else if (
       ["Ativo", "Sócio Inscrito"].includes(params.status) &&
-      !(params.tab === "leads" || params.tab === "Potenciais" || params.tab === "Potenciais doadores")
+      !(
+        params.tab === "leads" ||
+        params.tab === "Potenciais" ||
+        params.tab === "Potenciais doadores"
+      )
     ) {
       where.planosAdesao = { some: {} };
     } else {

@@ -163,12 +163,14 @@ test("conversão exige vencimento 1..28 e registra apenas o plano no banco", asy
 
     await modal.locator("[name=mode]").selectOption("Pontual");
     await modal.locator("[name=due]").waitFor({ state: "hidden" });
+    await modal.locator("#f-due-help").waitFor({ state: "hidden" });
     assert.match(
       await modal.textContent(),
       /sem gerar lançamento financeiro antecipado/,
     );
     await modal.locator("[name=mode]").selectOption("Recorrente");
     await modal.locator("[name=due]").waitFor({ state: "visible" });
+    await modal.locator("#f-due-help").waitFor({ state: "visible" });
     await modal.locator("[name=due]").selectOption("10");
     await modal.locator('button[type="submit"]').click();
     await page.waitForFunction(() =>

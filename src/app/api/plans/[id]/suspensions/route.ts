@@ -67,43 +67,20 @@ export async function POST(
       request,
       { userId: authenticatedUser.id, operation: `POST:/api/plans/${id}/suspensions` },
       async (transaction) => {
-        try {
-          const result = await createPlanSuspension(
-            transaction ?? prisma,
-            authenticatedUser,
-            id,
-            payload,
-            correlationId,
-          );
-          return NextResponse.json(result, {
-            status: 201,
-            headers: { "x-correlation-id": correlationId },
-          });
-        } catch (error) {
-          if (isOverlapError(error)) {
-            return NextResponse.json(
-              {
-                error: "Já existe uma suspensão sobreposta para este plano.",
-                code: "PLAN_SUSPENSION_OVERLAP",
-                field: "inicioEm",
-                correlationId,
-              },
-              { status: 409, headers: { "x-correlation-id": correlationId } },
-            );
-          }
-          if (error instanceof SuspensionServiceError) {
-            return NextResponse.json(
-              {
-                error: error.message,
-                code: error.code,
-                ...(error.field ? { field: error.field } : {}),
-                correlationId,
-              },
-              { status: error.status, headers: { "x-correlation-id": correlationId } },
-            );
-          }
-          throw error;
-        }
+        // Erros de banco que abortam a transação (ex.: 23P01 da constraint GiST) e
+        // falhas pós-escrita devem propagar para o catch externo. Assim o rollback
+        // acontece antes de o withIdempotency tentar atualizar requisicoes_idempotentes.
+        const result = await createPlanSuspension(
+          transaction ?? prisma,
+          authenticatedUser,
+          id,
+          payload,
+          correlationId,
+        );
+        return NextResponse.json(result, {
+          status: 201,
+          headers: { "x-correlation-id": correlationId },
+        });
       },
       prisma,
     );
@@ -120,6 +97,13 @@ export async function POST(
       );
     }
     if (error instanceof SuspensionServiceError) {
+      if (error.afterWrite) {
+        console.error("Falha pós-escrita ao registrar suspensão de plano.", error);
+        return NextResponse.json(
+          { error: "Não foi possível registrar a suspensão.", code: error.code, correlationId },
+          { status: 500, headers: { "x-correlation-id": correlationId } },
+        );
+      }
       return NextResponse.json(
         {
           error: error.message,

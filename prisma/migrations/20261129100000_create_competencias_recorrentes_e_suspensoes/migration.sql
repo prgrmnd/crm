@@ -48,18 +48,22 @@ CREATE TRIGGER competencias_recorrentes_atualizado_em
 -- Preserva histórico financeiro: competências pagas/parciais não podem ser inativadas por suspensão.
 CREATE FUNCTION competencias_recorrentes_proteger_historico() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
-    IF OLD.situacao IN ('paga', 'parcialmente_paga') AND NEW.situacao <> OLD.situacao THEN
-        RAISE EXCEPTION 'Competência paga/parcial não pode ser alterada por suspensão.'
+    -- Competência paga é histórica: nenhuma transição de situação é permitida.
+    IF OLD.situacao = 'paga' AND NEW.situacao <> OLD.situacao THEN
+        RAISE EXCEPTION 'Competência paga não pode ter a situação alterada.'
+            USING ERRCODE = '23514', CONSTRAINT = 'competencias_recorrentes_historico_preservado';
+    END IF;
+    -- Competência parcial só pode evoluir para paga (quitação legítima).
+    -- Suspensão, cancelamento e regressão para agendada continuam bloqueados.
+    IF OLD.situacao = 'parcialmente_paga'
+        AND NEW.situacao NOT IN ('parcialmente_paga', 'paga') THEN
+        RAISE EXCEPTION 'Competência parcial só pode ser alterada para paga.'
             USING ERRCODE = '23514', CONSTRAINT = 'competencias_recorrentes_historico_preservado';
     END IF;
     IF OLD.situacao IN ('paga', 'parcialmente_paga')
         AND (NEW.valor <> OLD.valor OR NEW.competencia <> OLD.competencia OR NEW.vencimento_em <> OLD.vencimento_em OR NEW.plano_adesao_id <> OLD.plano_adesao_id) THEN
         RAISE EXCEPTION 'Competência paga/parcial não pode ter dados financeiros alterados.'
             USING ERRCODE = '23514', CONSTRAINT = 'competencias_recorrentes_historico_preservado';
-    END IF;
-    IF OLD.situacao = 'inativada_suspensao' AND NEW.situacao = 'agendada' THEN
-        -- Reativação só é permitida por fluxo explícito futuro; evita reativação acidental.
-        RETURN NEW;
     END IF;
     RETURN NEW;
 END;

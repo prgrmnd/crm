@@ -19,23 +19,60 @@ export type SuspensionValidationResult =
   | { ok: true; value: ValidatedSuspension }
   | { ok: false; field: SuspensionValidationField; code: string; message: string };
 
+const DATE_ONLY_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_DATETIME_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:\d{2})$/;
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1) return false;
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(0, 0, 0, 0);
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+}
+
 function parseDateTime(value: unknown): Date | null {
   if (typeof value !== "string") return null;
   const raw = value.trim();
   if (!raw) return null;
-  // Aceita YYYY-MM-DD (interpreta como início do dia em UTC para consistência) ou ISO datetime.
-  const iso = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? `${raw}T00:00:00.000Z` : raw;
-  const date = new Date(iso);
-  if (!Number.isFinite(date.getTime())) return null;
-  // Rejeita datas obviamente inválidas (ex.: 2026-02-31 virou março)
-  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
-    const [y, m, d] = raw.split("-").map(Number);
-    const check = new Date(Date.UTC(y, m - 1, d));
-    if (check.getUTCFullYear() !== y || check.getUTCMonth() !== m - 1 || check.getUTCDate() !== d) {
-      return null;
-    }
+
+  const dateOnly = DATE_ONLY_REGEX.exec(raw);
+  if (dateOnly) {
+    const year = Number(dateOnly[1]);
+    const month = Number(dateOnly[2]);
+    const day = Number(dateOnly[3]);
+    if (!isValidCalendarDate(year, month, day)) return null;
+    const date = new Date(0);
+    date.setUTCFullYear(year, month - 1, day);
+    date.setUTCHours(0, 0, 0, 0);
+    return date;
   }
-  return date;
+
+  const iso = ISO_DATETIME_REGEX.exec(raw);
+  if (!iso) return null;
+
+  const year = Number(iso[1]);
+  const month = Number(iso[2]);
+  const day = Number(iso[3]);
+  const hour = Number(iso[4]);
+  const minute = Number(iso[5]);
+  const second = iso[6] ? Number(iso[6]) : 0;
+  const timezone = iso[8];
+
+  if (!isValidCalendarDate(year, month, day)) return null;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+
+  if (timezone !== "Z") {
+    const [offsetHour, offsetMinute] = timezone.slice(1).split(":").map(Number);
+    if (offsetHour > 23 || offsetMinute > 59) return null;
+  }
+
+  const date = new Date(raw);
+  return Number.isFinite(date.getTime()) ? date : null;
 }
 
 export function validateSuspensionInput(input: SuspensionInput): SuspensionValidationResult {
@@ -71,6 +108,14 @@ export function validateSuspensionInput(input: SuspensionInput): SuspensionValid
   }
 
   const motivoRaw = input.motivo ?? input.reason;
+  if (motivoRaw != null && typeof motivoRaw !== "string") {
+    return {
+      ok: false,
+      field: "motivo",
+      code: "INVALID_SUSPENSION_REASON",
+      message: "O motivo da suspensão deve ser um texto.",
+    };
+  }
   const motivo = typeof motivoRaw === "string" && motivoRaw.trim() ? motivoRaw.trim() : null;
   if (motivo && motivo.length > 500) {
     return {

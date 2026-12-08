@@ -187,7 +187,12 @@ testWithDatabase('[PB-060] o mesmo intervalo é permitido em adesões diferentes
   const periodo = { inicio_em: '2020-02-01Z', fim_em: '2020-03-01Z' };
   await inserir(client, 'suspensoes_plano', suspensao(primeira.id, periodo));
   await inserir(client, 'suspensoes_plano', suspensao(segunda.id, periodo));
-  const { rows } = await client.query('SELECT plano_adesao_id FROM suspensoes_plano');
+  // Escopa a asserção às adesões deste teste: o banco de teste é compartilhado
+  // entre arquivos de teste executados em paralelo.
+  const { rows } = await client.query(
+    'SELECT plano_adesao_id FROM suspensoes_plano WHERE plano_adesao_id = ANY($1::uuid[])',
+    [[primeira.id, segunda.id]],
+  );
   assert.equal(rows.length, 2);
 });
 

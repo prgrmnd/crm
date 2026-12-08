@@ -12,20 +12,27 @@ export class SuspensionServiceError extends Error {
   status: number;
   code?: string;
   field?: SuspensionValidationField;
+  afterWrite?: boolean;
 
   constructor(
     status: number,
     message: string,
     code?: string,
     field?: SuspensionValidationField,
+    afterWrite = false,
   ) {
     super(message);
     this.name = "SuspensionServiceError";
     this.status = status;
     this.code = code;
     this.field = field;
+    this.afterWrite = afterWrite;
   }
 }
+
+export const __testHooks: {
+  afterSuspensionCreated?: () => void | Promise<void>;
+} = {};
 
 export interface CreateSuspensionResult {
   suspension: {
@@ -103,93 +110,105 @@ export async function createPlanSuspension(
       );
     }
 
-    const inserted = await tx.$queryRaw`
-      INSERT INTO suspensoes_plano (plano_adesao_id, inicio_em, fim_em)
-      VALUES (${planId}::uuid, ${inicioEm}::timestamptz, ${fimEm}::timestamptz)
-      RETURNING id, plano_adesao_id AS "planoAdesaoId", inicio_em AS "inicioEm",
-                fim_em AS "fimEm", criado_em AS "criadoEm"
-    `;
-    const suspension = Array.isArray(inserted) ? inserted[0] : null;
-    if (!suspension) {
-      throw new SuspensionServiceError(500, "Não foi possível registrar a suspensão.", "SUSPENSION_CREATE_FAILED");
-    }
+    let wrote = false;
+    try {
+      const inserted = await tx.$queryRaw`
+        INSERT INTO suspensoes_plano (plano_adesao_id, inicio_em, fim_em)
+        VALUES (${planId}::uuid, ${inicioEm}::timestamptz, ${fimEm}::timestamptz)
+        RETURNING id, plano_adesao_id AS "planoAdesaoId", inicio_em AS "inicioEm",
+                  fim_em AS "fimEm", criado_em AS "criadoEm"
+      `;
+      const suspension = Array.isArray(inserted) ? inserted[0] : null;
+      if (!suspension) {
+        throw new SuspensionServiceError(500, "Não foi possível registrar a suspensão.", "SUSPENSION_CREATE_FAILED");
+      }
+      wrote = true;
+      await __testHooks.afterSuspensionCreated?.();
 
-    // Inativa apenas competências recorrentes AGENDADAS contidas no período [inicio, fim).
-    // Competências anteriores à suspensão e qualquer competência paga/parcial/cancelada permanecem intactas.
-    const inativadasRows = await tx.$queryRaw`
-      UPDATE competencias_recorrentes
-      SET situacao = 'inativada_suspensao',
-          suspensao_plano_id = ${suspension.id}::uuid,
-          inativada_em = CURRENT_TIMESTAMP,
-          atualizado_em = CURRENT_TIMESTAMP
-      WHERE plano_adesao_id = ${planId}::uuid
-        AND situacao = 'agendada'
-        AND vencimento_em >= (${inicioEm}::timestamptz)::date
-        AND (${fimEm}::timestamptz IS NULL OR vencimento_em < (${fimEm}::timestamptz)::date)
-      RETURNING id
-    `;
-    const inativadas = Array.isArray(inativadasRows) ? inativadasRows.length : 0;
+      // Inativa apenas competências recorrentes AGENDADAS contidas no período [inicio, fim).
+      // Competências anteriores à suspensão e qualquer competência paga/parcial/cancelada permanecem intactas.
+      // As datas são convertidas explicitamente em UTC para não depender do TimeZone da sessão PostgreSQL.
+      const inativadasRows = await tx.$queryRaw`
+        UPDATE competencias_recorrentes
+        SET situacao = 'inativada_suspensao',
+            suspensao_plano_id = ${suspension.id}::uuid,
+            inativada_em = CURRENT_TIMESTAMP,
+            atualizado_em = CURRENT_TIMESTAMP
+        WHERE plano_adesao_id = ${planId}::uuid
+          AND situacao = 'agendada'
+          AND vencimento_em >= ((${inicioEm}::timestamptz) AT TIME ZONE 'UTC')::date
+          AND (${fimEm}::timestamptz IS NULL
+            OR vencimento_em < ((${fimEm}::timestamptz) AT TIME ZONE 'UTC')::date)
+        RETURNING id
+      `;
+      const inativadas = Array.isArray(inativadasRows) ? inativadasRows.length : 0;
 
-    await recordAuditEvent(
-      {
-        actorType: "usuario",
-        actorId: actor.id,
-        contactId: plan.contatoId,
-        action: "Suspensão de plano registrada",
-        entityType: "SuspensaoPlano",
-        entityId: suspension.id,
-        reason: validation.value.motivo || "Suspensão temporal de plano recorrente",
-        correlationId,
-        before: {
-          planoAdesaoId: planId,
-          modalidade: plan.modalidade,
-          suspensao: null,
+      await recordAuditEvent(
+        {
+          actorType: "usuario",
+          actorId: actor.id,
+          contactId: plan.contatoId,
+          action: "Suspensão de plano registrada",
+          entityType: "SuspensaoPlano",
+          entityId: suspension.id,
+          reason: validation.value.motivo || "Suspensão temporal de plano recorrente",
+          correlationId,
+          before: {
+            planoAdesaoId: planId,
+            modalidade: plan.modalidade,
+            suspensao: null,
+          },
+          after: {
+            planoAdesaoId: planId,
+            modalidade: plan.modalidade,
+            suspensao: {
+              id: suspension.id,
+              inicioEm,
+              fimEm,
+            },
+            competenciasInativadas: inativadas,
+          },
         },
-        after: {
-          planoAdesaoId: planId,
-          modalidade: plan.modalidade,
-          suspensao: {
-            id: suspension.id,
+        tx,
+      );
+
+      await tx.eventoDominio.create({
+        data: {
+          tipo: "plano.suspensao_registrada",
+          agregadoTipo: "SuspensaoPlano",
+          agregadoId: suspension.id,
+          contatoId: plan.contatoId,
+          atorTipo: "usuario",
+          atorId: actor.id,
+          payload: {
+            planoAdesaoId: planId,
+            suspensaoId: suspension.id,
             inicioEm,
             fimEm,
+            competenciasInativadas: inativadas,
           },
-          competenciasInativadas: inativadas,
+          chaveDeduplicacao: `plano.suspensao_registrada:${suspension.id}`,
+          correlacaoId: correlationId,
         },
-      },
-      tx,
-    );
+      });
 
-    await tx.eventoDominio.create({
-      data: {
-        tipo: "plano.suspensao_registrada",
-        agregadoTipo: "SuspensaoPlano",
-        agregadoId: suspension.id,
-        contatoId: plan.contatoId,
-        atorTipo: "usuario",
-        atorId: actor.id,
-        payload: {
-          planoAdesaoId: planId,
-          suspensaoId: suspension.id,
-          inicioEm,
-          fimEm,
-          competenciasInativadas: inativadas,
+      return {
+        suspension: {
+          id: suspension.id,
+          planoAdesaoId: suspension.planoAdesaoId,
+          inicioEm: toIso(suspension.inicioEm) as string,
+          fimEm: toIso(suspension.fimEm),
+          criadoEm: toIso(suspension.criadoEm) as string,
         },
-        chaveDeduplicacao: `plano.suspensao_registrada:${suspension.id}`,
-        correlacaoId: correlationId,
-      },
-    });
-
-    return {
-      suspension: {
-        id: suspension.id,
-        planoAdesaoId: suspension.planoAdesaoId,
-        inicioEm: toIso(suspension.inicioEm) as string,
-        fimEm: toIso(suspension.fimEm),
-        criadoEm: toIso(suspension.criadoEm) as string,
-      },
-      inativadas,
-      correlationId,
-    };
+        inativadas,
+        correlationId,
+      };
+    } catch (error) {
+      if (error instanceof SuspensionServiceError && wrote && !error.afterWrite) {
+        error.afterWrite = true;
+      }
+      throw error;
+    }
   };
 
   if (typeof prisma?.$transaction === "function") {

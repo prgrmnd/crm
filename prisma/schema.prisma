@@ -64,13 +64,16 @@ model Instituicao {
   documento      String?  @unique(map: "instituicoes_documento_unico") @db.VarChar(14)
   cidade         String   @db.VarChar(100)
   uf             String   @db.Char(2)
-  // A FK será adicionada quando a tabela Arquivo for criada na PB-061.
-  logoArquivoId  String?  @map("logo_arquivo_id") @db.Uuid
-  fusoHorario    String   @default("America/Sao_Paulo") @map("fuso_horario") @db.VarChar(80)
-  emailRemetente String?  @map("email_remetente") @db.VarChar(254)
-  nomeRemetente  String?  @map("nome_remetente") @db.VarChar(180)
-  atualizadoEm   DateTime @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  // FK para arquivos_anexos(id) adicionada na PB-061.
+  logoArquivoId  String?       @map("logo_arquivo_id") @db.Uuid
+  fusoHorario    String        @default("America/Sao_Paulo") @map("fuso_horario") @db.VarChar(80)
+  emailRemetente String?       @map("email_remetente") @db.VarChar(254)
+  nomeRemetente  String?       @map("nome_remetente") @db.VarChar(180)
+  atualizadoEm   DateTime      @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  logoArquivo    ArquivoAnexo? @relation("InstituicaoLogoArquivo", fields: [logoArquivoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "instituicoes_logo_arquivo_id_fkey")
+  recibos        Recibo[]
 
+  @@index([logoArquivoId], map: "instituicoes_logo_arquivo_idx")
   @@map("instituicoes")
 }
 
@@ -122,6 +125,9 @@ model Usuario {
   eventosDominio          EventoDominio[]
   contatosEtapas            ContatoEtapa[]
   episodiosPerdaRegistrados EpisodioPerda[]
+  arquivosCriados           ArquivoAnexo[]
+  recebimentosRegistrados   Recebimento[]
+  recibosEmitidos           Recibo[]
   @@index([criadoPorId], map: "usuarios_criado_por_idx")
   @@map("usuarios")
 }
@@ -224,6 +230,7 @@ model Contato {
   preferenciasComunicacao PreferenciaComunicacao[]
   eventosDominio          EventoDominio[]
   planosAdesao            PlanoAdesao[]
+  recebimentos            Recebimento[]
   contatosEtapas ContatoEtapa[]
   episodiosPerda EpisodioPerda[]
 
@@ -348,11 +355,14 @@ model PlanoAdesao {
   modalidade    String                  @db.VarChar(10)
   // Único valor monetário confirmado na especificação da adesão.
   valorPactuado Decimal                 @map("valor_pactuado") @db.Decimal(14, 2)
-  diaVencimento Int?                    @map("dia_vencimento") @db.SmallInt
-  dataAdesao    DateTime                @map("data_adesao") @db.Timestamptz(6)
-  contato       Contato                 @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "planos_adesao_contato_id_fkey")
-  suspensoes    SuspensaoPlano[]
-  competencias  CompetenciaRecorrente[]
+  diaVencimento        Int?                    @map("dia_vencimento") @db.SmallInt
+  dataAdesao           DateTime                @map("data_adesao") @db.Timestamptz(6)
+  comprovanteArquivoId String?                 @unique(map: "planos_adesao_comprovante_arquivo_unico") @map("comprovante_arquivo_id") @db.Uuid
+  contato              Contato                 @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "planos_adesao_contato_id_fkey")
+  comprovanteArquivo   ArquivoAnexo?           @relation("PlanoComprovanteAdesao", fields: [comprovanteArquivoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "planos_adesao_comprovante_arquivo_id_fkey")
+  suspensoes           SuspensaoPlano[]
+  competencias         CompetenciaRecorrente[]
+  recebimentos         Recebimento[]
 
   // O trigger planos_adesao_atualizado_em mantém atualizado_em no banco.
   @@index([contatoId], map: "planos_adesao_contato_idx")
@@ -387,6 +397,7 @@ model CompetenciaRecorrente {
   inativadaEm      DateTime?       @map("inativada_em") @db.Timestamptz(6)
   planoAdesao      PlanoAdesao     @relation(fields: [planoAdesaoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "competencias_recorrentes_plano_adesao_id_fkey")
   suspensaoPlano   SuspensaoPlano? @relation("SuspensaoCompetencias", fields: [suspensaoPlanoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "competencias_recorrentes_suspensao_plano_id_fkey")
+  recebimentos     Recebimento[]
 
   // Constraints de integridade/histórico ficam na migration SQL.
   @@unique([planoAdesaoId, competencia], map: "competencias_recorrentes_plano_competencia_unica")
@@ -442,4 +453,85 @@ model EpisodioPerda {
   @@index([etapaCaptacaoSaidaId], map: "episodios_perda_etapa_captacao_saida_idx")
   @@index([usuarioRegistroId], map: "episodios_perda_usuario_registro_idx")
   @@map("episodios_perda")
+}
+
+// PB-061: metadados imutáveis e integridade física (SHA-256) de arquivos gerados ou anexados.
+model ArquivoAnexo {
+  id                      String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm                DateTime      @default(now()) @map("criado_em") @db.Timestamptz(6)
+  nomeOriginal            String        @map("nome_original") @db.VarChar(255)
+  mimeType                String        @map("mime_type") @db.VarChar(120)
+  tamanhoBytes            Int           @map("tamanho_bytes")
+  caminho                 String        @unique(map: "arquivos_anexos_caminho_unico") @db.VarChar(500)
+  // SHA-256 hexadecimal (64 caracteres minúsculos) validado por CHECK na migration.
+  hashSha256              String        @map("hash_sha256") @db.Char(64)
+  categoria               String        @db.VarChar(40)
+  criadoPorId             String?       @map("criado_por") @db.Uuid
+  criadoPor               Usuario?      @relation(fields: [criadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "arquivos_anexos_criado_por_fkey")
+  instituicoesLogo        Instituicao[] @relation("InstituicaoLogoArquivo")
+  planoComprovanteAdesao  PlanoAdesao?  @relation("PlanoComprovanteAdesao")
+  recebimentosComprovante Recebimento[] @relation("RecebimentoComprovante")
+  recibo                  Recibo?       @relation("ReciboArquivo")
+
+  @@index([hashSha256], map: "arquivos_anexos_hash_sha256_idx")
+  @@index([categoria, criadoEm(sort: Desc)], map: "arquivos_anexos_categoria_criado_em_idx")
+  @@index([criadoPorId], map: "arquivos_anexos_criado_por_idx")
+  @@map("arquivos_anexos")
+}
+
+// PB-061: recebimentos financeiros efetivamente liquidados (append-only).
+model Recebimento {
+  id                   String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm             DateTime               @default(now()) @map("criado_em") @db.Timestamptz(6)
+  contatoId            String                 @map("contato_id") @db.Uuid
+  planoAdesaoId        String                 @map("plano_adesao_id") @db.Uuid
+  competenciaId        String?                @map("competencia_id") @db.Uuid
+  // A FK para destinacoes(id) será adicionada pela PB-056.
+  destinacaoId         String?                @map("destinacao_id") @db.Uuid
+  valorRecebido        Decimal                @map("valor_recebido") @db.Decimal(14, 2)
+  dataPagamento        DateTime               @map("data_pagamento") @db.Date
+  formaPagamento       String                 @default("pix") @map("forma_pagamento") @db.VarChar(20)
+  referenciaPix        String?                @unique(map: "recebimentos_referencia_pix_unica") @map("referencia_pix") @db.VarChar(140)
+  comprovanteArquivoId String?                @map("comprovante_arquivo_id") @db.Uuid
+  registradoPorId      String                 @map("registrado_por") @db.Uuid
+  observacao           String?                @db.VarChar(1000)
+  contato              Contato                @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "recebimentos_contato_id_fkey")
+  planoAdesao          PlanoAdesao            @relation(fields: [planoAdesaoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "recebimentos_plano_adesao_id_fkey")
+  competencia          CompetenciaRecorrente? @relation(fields: [competenciaId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "recebimentos_competencia_id_fkey")
+  comprovanteArquivo   ArquivoAnexo?          @relation("RecebimentoComprovante", fields: [comprovanteArquivoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "recebimentos_comprovante_arquivo_id_fkey")
+  registradoPor        Usuario                @relation(fields: [registradoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "recebimentos_registrado_por_fkey")
+  recibo               Recibo?
+
+  @@index([contatoId, dataPagamento(sort: Desc)], map: "recebimentos_contato_pagamento_idx")
+  @@index([planoAdesaoId], map: "recebimentos_plano_adesao_idx")
+  @@index([competenciaId], map: "recebimentos_competencia_idx")
+  @@index([destinacaoId], map: "recebimentos_destinacao_idx")
+  @@index([comprovanteArquivoId], map: "recebimentos_comprovante_arquivo_idx")
+  @@index([registradoPorId], map: "recebimentos_registrado_por_idx")
+  @@index([dataPagamento(sort: Desc)], map: "recebimentos_data_pagamento_idx")
+  @@map("recebimentos")
+}
+
+// PB-061: recibos institucionais únicos com numeração sequencial LUZ-00001 e snapshot imutável.
+model Recibo {
+  id               String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm         DateTime      @default(now()) @map("criado_em") @db.Timestamptz(6)
+  numeroSequencial Int           @unique(map: "recibos_numero_sequencial_unico") @default(dbgenerated("nextval('recibos_numero_seq')")) @map("numero_sequencial")
+  // Preenchido automaticamente pelo trigger recibos_preparar_insercao no padrão LUZ-00001.
+  codigo           String        @unique(map: "recibos_codigo_unico") @default("") @db.VarChar(30)
+  recebimentoId    String        @unique(map: "recibos_recebimento_unico") @map("recebimento_id") @db.Uuid
+  instituicaoId    String        @map("instituicao_id") @db.Uuid
+  arquivoId        String?       @unique(map: "recibos_arquivo_unico") @map("arquivo_id") @db.Uuid
+  snapshotDados    Json          @map("snapshot_dados") @db.JsonB
+  emitidoPorId     String        @map("emitido_por") @db.Uuid
+  emitidoEm        DateTime      @default(now()) @map("emitido_em") @db.Timestamptz(6)
+  recebimento      Recebimento   @relation(fields: [recebimentoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "recibos_recebimento_id_fkey")
+  instituicao      Instituicao   @relation(fields: [instituicaoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "recibos_instituicao_id_fkey")
+  arquivo          ArquivoAnexo? @relation("ReciboArquivo", fields: [arquivoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "recibos_arquivo_id_fkey")
+  emitidoPor       Usuario       @relation(fields: [emitidoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "recibos_emitido_por_fkey")
+
+  @@index([instituicaoId], map: "recibos_instituicao_idx")
+  @@index([emitidoPorId], map: "recibos_emitido_por_idx")
+  @@index([emitidoEm(sort: Desc)], map: "recibos_emitido_em_idx")
+  @@map("recibos")
 }

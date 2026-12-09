@@ -1693,14 +1693,17 @@ export async function moveContactStageInDatabase(
   if (!isValidUuid(id)) {
     throw new ContactServiceError(404, "Contato não encontrado.");
   }
-  if (input.stage === undefined || input.stage === null || input.stage === "") {
+  // Aceita apenas número ou texto numérico: booleanos e listas não podem ser
+  // convertidos silenciosamente em etapa/versão (ex.: `true` viraria 1).
+  const isNumericInput = (value: unknown) =>
+    (typeof value === "number" && Number.isFinite(value)) ||
+    (typeof value === "string" && /^\d+$/.test(value.trim()));
+  if (!isNumericInput(input.stage)) {
     throw new ContactServiceError(400, "Selecione uma etapa de captação válida.");
   }
   const expectedVersion = Number(input.version);
   if (
-    input.version === undefined ||
-    input.version === null ||
-    input.version === "" ||
+    !isNumericInput(input.version) ||
     !Number.isInteger(expectedVersion) ||
     expectedVersion <= 0
   ) {

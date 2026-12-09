@@ -273,8 +273,9 @@ export function createCRMController(model) {
         page: "1",
         pageSize: "1000",
       });
-      for (const key of ["q", "origin", "owner", "period", "funnel"]) {
-        if (filters[key]) params.set(key, filters[key]);
+      for (const key of ["q", "origin", "owner", "period", "funnel", "stage"]) {
+        if (filters[key] !== undefined && filters[key] !== "")
+          params.set(key, String(filters[key]));
       }
       const res = await fetch(`/api/contacts?${params.toString()}`, {
         cache: "no-store",
@@ -466,6 +467,10 @@ export function createCRMController(model) {
     activeProfileContact = null;
     serverContactCache.clear();
     lastContactsRequestKey = "";
+    serverFunnel = null;
+    funnelLoading = false;
+    funnelError = null;
+    currentFunnelReqId++;
     user = null;
     closeModal();
     render();
@@ -713,6 +718,12 @@ export function createCRMController(model) {
           ["Inbound", "Outbound"],
           filters.funnel,
           "Todos os funis",
+        ) +
+        select(
+          "stage",
+          D.STAGES.map((name, i) => [String(i), name]),
+          filters.stage,
+          "Todas as etapas",
         ),
         true,
       ) +
@@ -2032,6 +2043,7 @@ export function createCRMController(model) {
         save();
         render();
         fetchServerUsers();
+        if (page === "funnel") fetchServerFunnel();
       } catch (err) {
         $(".error", f).textContent = err.message;
         btn.disabled = false;
@@ -2295,6 +2307,7 @@ export function createCRMController(model) {
         activeProfileContact = savedContact;
         lastContactsRequestKey = "";
         closeModal();
+        if (page === "funnel") fetchServerFunnel();
         if (page === "contacts") {
           await fetchServerContacts(true);
         } else {
@@ -2527,6 +2540,7 @@ export function createCRMController(model) {
           activeProfileContact = updated;
           save();
           closeModal();
+          if (page === "funnel") fetchServerFunnel();
           render();
           renderProfileModal(updated);
           toast("Adesão formalizada sem lançamento financeiro antecipado.");
@@ -3976,6 +3990,7 @@ export function createCRMController(model) {
           serverContacts = null;
           lastContactsRequestKey = "";
           if (page === "contacts") fetchServerContacts();
+          if (page === "funnel") fetchServerFunnel();
           render();
           break;
         case "prev":
@@ -4125,6 +4140,7 @@ export function createCRMController(model) {
               if (activeProfileContact?.id === id) activeProfileContact = null;
               lastContactsRequestKey = "";
               closeModal();
+              if (page === "funnel") fetchServerFunnel();
               if (page === "contacts") {
                 await fetchServerContacts(true);
               } else {
@@ -4292,6 +4308,7 @@ export function createCRMController(model) {
           lastActivity = Date.now();
           lastSessionTouch = 0;
           fetchServerUsers();
+          if (page === "funnel") fetchServerFunnel();
         } else if (response.status !== 401) {
           const result = await response.json().catch(() => ({}));
           throw Error(result.error || "Não foi possível validar a sessão.");

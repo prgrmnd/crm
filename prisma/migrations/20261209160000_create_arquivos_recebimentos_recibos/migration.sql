@@ -30,6 +30,8 @@ CREATE TABLE arquivos_anexos (
             length(trim(caminho)) > 0
             AND caminho = trim(caminho)
             AND caminho NOT LIKE '%..%'
+            AND strpos(caminho, '\') = 0
+            AND caminho NOT LIKE '%//%'
             AND left(caminho, 1) NOT IN ('/', '\')
         ),
     CONSTRAINT arquivos_anexos_hash_sha256_valido
@@ -81,7 +83,40 @@ CREATE INDEX instituicoes_logo_arquivo_idx
     ON instituicoes (logo_arquivo_id);
 
 COMMENT ON COLUMN instituicoes.logo_arquivo_id IS
-    'UUID opcional referenciando arquivos_anexos(id) para a logo institucional.';
+    'UUID opcional referenciando arquivos_anexos(id) para a logo institucional (imagem PNG, JPEG ou WebP).';
+
+CREATE FUNCTION instituicoes_validar_logo()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    arquivo_categoria VARCHAR(40);
+    arquivo_mime VARCHAR(120);
+BEGIN
+    IF NEW.logo_arquivo_id IS NULL THEN
+        RETURN NEW;
+    END IF;
+
+    SELECT a.categoria, a.mime_type
+      INTO arquivo_categoria, arquivo_mime
+      FROM arquivos_anexos a
+     WHERE a.id = NEW.logo_arquivo_id;
+
+    IF FOUND AND (
+        arquivo_categoria <> 'logo_instituicao'
+        OR arquivo_mime NOT IN ('image/png', 'image/jpeg', 'image/webp')
+    ) THEN
+        RAISE EXCEPTION 'A logo institucional deve referenciar uma imagem (PNG, JPEG ou WebP) de categoria logo_instituicao.'
+            USING ERRCODE = '23514', CONSTRAINT = 'instituicoes_logo_imagem_valida';
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER instituicoes_validar_logo
+    BEFORE INSERT OR UPDATE OF logo_arquivo_id ON instituicoes
+    FOR EACH ROW EXECUTE FUNCTION instituicoes_validar_logo();
 
 ALTER TABLE planos_adesao
     ADD COLUMN comprovante_arquivo_id UUID,
@@ -187,6 +222,7 @@ AS $$
 DECLARE
     plano_contato_id UUID;
     competencia_plano_id UUID;
+    arquivo_categoria VARCHAR(40);
 BEGIN
     IF NEW.data_pagamento > (CURRENT_TIMESTAMP AT TIME ZONE 'America/Sao_Paulo')::date THEN
         RAISE EXCEPTION 'A data de pagamento não pode ser futura.'
@@ -210,6 +246,17 @@ BEGIN
         IF FOUND AND competencia_plano_id <> NEW.plano_adesao_id THEN
             RAISE EXCEPTION 'A competência informada não pertence ao plano de adesão do recebimento.'
                 USING ERRCODE = '23514', CONSTRAINT = 'recebimentos_competencia_pertence_ao_plano';
+        END IF;
+    END IF;
+
+    IF NEW.comprovante_arquivo_id IS NOT NULL THEN
+        SELECT a.categoria INTO arquivo_categoria
+          FROM arquivos_anexos a
+         WHERE a.id = NEW.comprovante_arquivo_id;
+
+        IF FOUND AND arquivo_categoria <> 'comprovante_pagamento' THEN
+            RAISE EXCEPTION 'O comprovante de pagamento deve referenciar um arquivo de categoria comprovante_pagamento.'
+                USING ERRCODE = '23514', CONSTRAINT = 'recebimentos_comprovante_categoria_valida';
         END IF;
     END IF;
 

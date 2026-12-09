@@ -127,12 +127,11 @@ Antes de iniciar a homologação funcional, certifique-se de que o ambiente loca
   5. Dispare múltiplas requisições seguidas para testar o limite de taxa (*rate limit*) da rota `POST /api/auth/recuperar-senha`.
 * **Resultado Esperado:** A mensagem exibida na tela e o status HTTP (`200`) são **idênticos e neutros** para e-mail inexistente, ativo ou inativo (não revela se a conta existe). O token de recuperação é gerado apenas para a conta ativa. Requisições excessivas são barradas com `HTTP 429`.
 * **Nota técnica:** O envio de e-mail é simulado em desenvolvimento (`[DEV E-MAIL]` no console do servidor). Valide a geração do token no log e o hash SHA-256 gravado na tabela `tokens_recuperacao` (a entrega SMTP real depende da integração do provedor de e-mail).
-* **Resultado do Teste:**
+** **Resultado do Teste:**
   - [x] **PASSOU**
   - [ ] **FALHOU**
   - [ ] **BLOQUEADO**
-  - **Observação / Issue:** #62 — Execução funcional em 01/12/2026, Google Chrome (ambiente Vercel). Validadas mensagens visuais idênticas ("Se o e-mail estiver cadastrado, você receberá as instruções de recuperação.") e respostas `HTTP 200` neutras para e-mail inexistente, conta ativa e conta inativa, prevenindo enumeração de contas. Validada também a contenção por rate limit com retorno `HTTP 429` ("Muitas tentativas. Aguarde.") após disparos consecutivos.
-
+  - **Observação / Issue:** #62 — Execução funcional em caixa-preta na UI/HTTP em 01/12/2026, Google Chrome (ambiente Vercel), com camada interna de banco/tokens coberta pelos testes automatizados de backend. Validadas mensagens visuais idênticas ("Se o e-mail estiver cadastrado, você receberá as instruções de recuperação.") e respostas `HTTP 200` neutras para e-mail inexistente, conta ativa e conta inativa, prevenindo enumeração de contas. Validada também a contenção por rate limit com retorno `HTTP 429` ("Muitas tentativas. Aguarde.") após disparos consecutivos. Nenhum defeito identificado; nenhuma issue de bug aberta. Evidências anexadas em: https://github.com/prgrmnd/crm/issues/62#issuecomment-7539050144.
 ---
 
 #### `CT-01.05` — Redefinição de Senha com Token Único e Invalidação de Sessões (`PB-003` / `WBS 1.3`)
@@ -161,11 +160,11 @@ Antes de iniciar a homologação funcional, certifique-se de que o ambiente loca
   3. Clique em **Exportar CSV** e abra o arquivo gerado (teste com seleção ativa e sem seleção).
 * **Resultado Esperado:** A seleção feita na Página 1 permanece preservada ao navegar entre páginas; o arquivo CSV usa UTF-8 com BOM e separador `;`, exportando somente os selecionados quando há seleção ou o resultado filtrado completo quando não há seleção.
 * **Nota técnica:** A listagem e exportação CSV de **Todos** e **Potenciais** consultam diretamente o PostgreSQL (exibindo *empty state* quando a tabela `contatos` está vazia). A aba **Doadores** mantém fallback de demonstração até a entrega de planos/pagamentos (`PB-060`/`PB-061`).
-* **Resultado do Teste:**
-  - [x] **PASSOU**
+* * **Resultado do Teste:**
+  - [ ] **PASSOU**
   - [ ] **FALHOU**
-  - [ ] **BLOQUEADO**
-  - **Observação / Issue:** #63 — Execução funcional em 01/12/2026, Google Chrome (ambiente Vercel). Validadas a alternância entre abas (*Todos*, *Potenciais*, *Doadores*), a aplicação de filtros combinados, a seleção de contatos e a exportação CSV em UTF-8 com BOM e separador `;` (validado no LibreOffice Calc com acentuação íntegra), gerando arquivos distintos conforme seleção ativa (`contatos-selecionados-luz.csv`) ou listagem filtrada (`relacionamentos-luz.csv`). *(Nota: paginação entre múltiplas páginas não exercitada na UI por haver apenas 1 registro persistido na base de homologação).*
+  - [x] **BLOQUEADO**
+  - **Observação / Issue:** #63 — Execução parcial em 01/12/2026, Google Chrome (ambiente Vercel). Validadas abas (*Todos*, *Potenciais*, *Doadores*), filtros combinados, seleção e exportação CSV em UTF-8 com BOM e separador `;` sem defeitos na parte executada, porém caso marcado como BLOQUEADO por dependência de massa mínima de dados (`QA-01.4`, mínimo de 11 contatos para habilitar paginação com `pageSize=10`) para validar paginação com filtros ativos e preservação de seleção entre páginas. Evidências parciais anexadas em: https://github.com/prgrmnd/crm/issues/63#issuecomment-7539206795.
 
 ---
 

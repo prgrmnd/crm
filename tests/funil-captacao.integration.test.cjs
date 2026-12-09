@@ -2,8 +2,7 @@ const assert = require('node:assert/strict');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { test, after } = require('node:test');
 
-const SENHA_HASH =
-  '$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObGfvJpYxMzKn0';
+const SENHA_HASH = '$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObGfvJpYxMzKn0';
 
 let depsPromise;
 function load() {
@@ -27,7 +26,42 @@ after(async () => {
   if (depsPromise) await (await depsPromise).prisma.$disconnect();
 });
 
-async function criarOperador(deps) {
+// Remove ao fim de cada teste o que o banco permite apagar. Contatos, usuários e
+// episódios de perda são referenciados por tabelas append-only (auditoria,
+// histórico, perdas), então contatos são excluídos logicamente e usuários
+// desativados — o mesmo efeito que a aplicação usa para tirá-los das listagens.
+function registrarLimpeza(t, deps) {
+  const criados = { usuarios: [], contatos: [], planos: [] };
+  t.after(async () => {
+    await deps.prisma.planoAdesao.deleteMany({ where: { id: { in: criados.planos } } });
+    await deps.prisma.contato.updateMany({
+      where: { id: { in: criados.contatos }, excluidoEm: null },
+      data: { excluidoEm: new Date() },
+    });
+    await deps.prisma.requisicaoIdempotente.deleteMany({ where: { usuarioId: { in: criados.usuarios } } });
+    await deps.prisma.sessao.deleteMany({ where: { usuarioId: { in: criados.usuarios } } });
+    await deps.prisma.usuario.updateMany({
+      where: { id: { in: criados.usuarios } },
+      data: { ativo: false },
+    });
+  });
+  return criados;
+}
+
+async function criarPlano(deps, criados, contatoId, valor) {
+  const plano = await deps.prisma.planoAdesao.create({
+    data: {
+      contatoId,
+      modalidade: 'Pontual',
+      valorPactuado: valor,
+      dataAdesao: new Date('2026-01-01T12:00:00Z'),
+    },
+  });
+  criados.planos.push(plano.id);
+  return plano;
+}
+
+async function criarOperador(deps, criados) {
   const userId = randomUUID();
   const token = randomBytes(32).toString('base64url');
   await deps.prisma.usuario.create({
@@ -46,7 +80,8 @@ async function criarOperador(deps) {
       expiraEm: new Date(Date.now() + 30 * 60 * 1000),
     },
   });
-  return { userId, token };
+  criados.usuarios.push(userId);
+  return { userId, token, criados };
 }
 
 async function criarContato(deps, operador, marcador, overrides = {}) {
@@ -56,7 +91,7 @@ async function criarContato(deps, operador, marcador, overrides = {}) {
   const etapa = await deps.prisma.etapaCaptacao.findFirstOrThrow({
     where: { ordem: overrides.ordem ?? 1 },
   });
-  return deps.prisma.contato.create({
+  const contato = await deps.prisma.contato.create({
     data: {
       tipoPessoa: 'PF',
       nome: `${marcador} ${overrides.nome ?? randomUUID().slice(0, 6)}`,
@@ -64,11 +99,13 @@ async function criarContato(deps, operador, marcador, overrides = {}) {
       origemId: origem.id,
       classificacao: overrides.classificacao ?? 'inbound',
       etapaCaptacaoId: etapa.id,
-      responsavelId: operador.userId,
+      responsavelId: overrides.responsavelId ?? operador.userId,
       criadoPorId: operador.userId,
-      dataCadastro: new Date(),
+      dataCadastro: overrides.dataCadastro ?? new Date(),
     },
   });
+  operador.criados.contatos.push(contato.id);
+  return contato;
 }
 
 async function abrirPerda(deps, operador, contatoId) {
@@ -119,9 +156,9 @@ async function etapaAtual(deps, id) {
   return { ordem: contato.etapaCaptacao.ordem, versao: contato.versao };
 }
 
-test('[PB-012] funil lista só potenciais doadores na cadência, com versão e filtros combinados', async () => {
+test('[PB-012] funil lista só potenciais doadores na cadência, com versão e filtros combinados', async (t) => {
   const deps = await load();
-  const operador = await criarOperador(deps);
+  const operador = await criarOperador(deps, registrarLimpeza(t, deps));
   const marcador = `Funil${randomUUID().slice(0, 8)}`;
 
   const descoberta = await criarContato(deps, operador, marcador, { nome: 'Ana' });
@@ -132,14 +169,7 @@ test('[PB-012] funil lista só potenciais doadores na cadência, com versão e f
     classificacao: 'outbound',
   });
   const doador = await criarContato(deps, operador, marcador, { nome: 'Carla' });
-  await deps.prisma.planoAdesao.create({
-    data: {
-      contatoId: doador.id,
-      modalidade: 'Pontual',
-      valorPactuado: 50,
-      dataAdesao: new Date('2026-01-01T12:00:00Z'),
-    },
-  });
+  await criarPlano(deps, operador.criados, doador.id, 50);
   const perdido = await criarContato(deps, operador, marcador, { nome: 'Davi' });
   await abrirPerda(deps, operador, perdido.id);
   const retomado = await criarContato(deps, operador, marcador, { nome: 'Elisa' });
@@ -160,25 +190,56 @@ test('[PB-012] funil lista só potenciais doadores na cadência, com versão e f
   }
   assert.equal(corpo.contacts.find((c) => c.id === consideracao.id).stage, 2);
 
-  const combinada = await (
-    await listar(deps, operador, { q: marcador, funnel: 'Outbound', stage: '2' })
-  ).json();
+  const combinada = await (await listar(deps, operador, { q: marcador, funnel: 'Outbound', stage: '2' })).json();
   assert.deepEqual(
     combinada.contacts.map((c) => c.id),
     [consideracao.id],
   );
-  const semResultado = await (
-    await listar(deps, operador, { q: marcador, funnel: 'Outbound', stage: '0' })
-  ).json();
+  const semResultado = await (await listar(deps, operador, { q: marcador, funnel: 'Outbound', stage: '0' })).json();
   assert.equal(semResultado.total, 0);
   const statusDoador = await (await listar(deps, operador, { q: marcador, status: 'Ativo' })).json();
   assert.equal(statusDoador.total, 0, 'filtro de doador não pode trazer doadores ao funil');
   assert.ok(descoberta.id);
 });
 
-test('[PB-012] move a etapa, incrementa a versão e registra auditoria', async () => {
+test('[PB-012] filtros de origem, responsável e período combinados no funil', async (t) => {
   const deps = await load();
-  const operador = await criarOperador(deps);
+  const criados = registrarLimpeza(t, deps);
+  const operadorA = await criarOperador(deps, criados);
+  const operadorB = await criarOperador(deps, criados);
+  const marcador = `Filtros${randomUUID().slice(0, 8)}`;
+
+  const siteMarco = await criarContato(deps, operadorA, marcador, {
+    nome: 'Site março',
+    dataCadastro: new Date('2026-03-10T12:00:00Z'),
+  });
+  const instagramAbril = await criarContato(deps, operadorA, marcador, {
+    nome: 'Instagram abril',
+    origem: 'instagram',
+    responsavelId: operadorB.userId,
+    dataCadastro: new Date('2026-04-05T12:00:00Z'),
+  });
+  const whatsappMarco = await criarContato(deps, operadorA, marcador, {
+    nome: 'WhatsApp março',
+    origem: 'whatsapp',
+    classificacao: 'outbound',
+    dataCadastro: new Date('2026-03-20T12:00:00Z'),
+  });
+
+  const ids = async (params) =>
+    (await (await listar(deps, operadorA, { q: marcador, ...params })).json()).contacts.map((c) => c.id).sort();
+
+  assert.deepEqual(await ids({ origin: 'Instagram' }), [instagramAbril.id]);
+  assert.deepEqual(await ids({ owner: operadorB.userId }), [instagramAbril.id]);
+  assert.deepEqual(await ids({ period: '2026-03' }), [siteMarco.id, whatsappMarco.id].sort());
+  assert.deepEqual(await ids({ period: '2026-03', owner: operadorA.userId, origin: 'WhatsApp' }), [whatsappMarco.id]);
+  assert.deepEqual(await ids({ period: '2026-04', owner: operadorA.userId }), []);
+  assert.deepEqual(await ids({ owner: 'nao-e-uuid' }), []);
+});
+
+test('[PB-012] move a etapa, incrementa a versão e registra auditoria', async (t) => {
+  const deps = await load();
+  const operador = await criarOperador(deps, registrarLimpeza(t, deps));
   const contato = await criarContato(deps, operador, `Mover${randomUUID().slice(0, 8)}`);
 
   const resposta = await mover(deps, operador, contato.id, { stage: 2, version: 1 });
@@ -197,10 +258,11 @@ test('[PB-012] move a etapa, incrementa a versão e registra auditoria', async (
   assert.equal(resposta.headers.get('x-correlation-id'), auditoria.correlacaoId);
 });
 
-test('[PB-012] dois operadores com a mesma versão: o segundo recebe conflito e nada é sobrescrito', async () => {
+test('[PB-012] dois operadores com a mesma versão: o segundo recebe conflito e nada é sobrescrito', async (t) => {
   const deps = await load();
-  const operadorA = await criarOperador(deps);
-  const operadorB = await criarOperador(deps);
+  const criados = registrarLimpeza(t, deps);
+  const operadorA = await criarOperador(deps, criados);
+  const operadorB = await criarOperador(deps, criados);
   const contato = await criarContato(deps, operadorA, `Conflito${randomUUID().slice(0, 8)}`);
 
   const [respostaA, respostaB] = await Promise.all([
@@ -225,9 +287,9 @@ test('[PB-012] dois operadores com a mesma versão: o segundo recebe conflito e 
   assert.equal((await atrasada.json()).code, 'VERSION_CONFLICT');
 });
 
-test('[PB-012] rejeita etapa inválida, versão ausente, mesma etapa, doador e perda aberta', async () => {
+test('[PB-012] rejeita etapa inválida, versão ausente, mesma etapa, doador e perda aberta', async (t) => {
   const deps = await load();
-  const operador = await criarOperador(deps);
+  const operador = await criarOperador(deps, registrarLimpeza(t, deps));
   const marcador = `Regras${randomUUID().slice(0, 8)}`;
   const contato = await criarContato(deps, operador, marcador);
 
@@ -239,6 +301,10 @@ test('[PB-012] rejeita etapa inválida, versão ausente, mesma etapa, doador e p
     [{ stage: 1 }, 400],
     [{ stage: 1, version: 0 }, 400],
     [{ stage: 1, version: '1.5' }, 400],
+    [{ stage: true, version: 1 }, 400],
+    [{ stage: [2], version: 1 }, 400],
+    [{ stage: 1, version: true }, 400],
+    [{ stage: 1, version: [1] }, 400],
     ['[1]', 400],
     ['{', 400],
   ]) {
@@ -251,14 +317,7 @@ test('[PB-012] rejeita etapa inválida, versão ausente, mesma etapa, doador e p
   assert.equal((await mesma.json()).code, 'SAME_STAGE');
 
   const doador = await criarContato(deps, operador, marcador);
-  await deps.prisma.planoAdesao.create({
-    data: {
-      contatoId: doador.id,
-      modalidade: 'Pontual',
-      valorPactuado: 80,
-      dataAdesao: new Date('2026-01-01T12:00:00Z'),
-    },
-  });
+  await criarPlano(deps, operador.criados, doador.id, 80);
   const respostaDoador = await mover(deps, operador, doador.id, { stage: 1, version: 1 });
   assert.equal(respostaDoador.status, 409);
   assert.equal((await respostaDoador.json()).code, 'CONTACT_IS_DONOR');

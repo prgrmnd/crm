@@ -178,6 +178,10 @@ export function createCRMController(model) {
     contactsLoading = false,
     contactsError = null,
     serverContacts = null,
+    serverFunnel = null,
+    funnelLoading = false,
+    funnelError = null,
+    currentFunnelReqId = 0,
     serverTotal = null,
     serverTotalPages = 1,
     serverUsers = null,
@@ -254,6 +258,81 @@ export function createCRMController(model) {
       status: filters.status || "",
       stage: filters.stage !== undefined ? String(filters.stage) : "",
     };
+  }
+  // PB-012: o funil de captação lê do PostgreSQL os potenciais doadores dentro
+  // da cadência (sem plano e sem perda aberta), com os filtros combinados e a
+  // versão de cada contato para o controle de concorrência otimista.
+  async function fetchServerFunnel() {
+    if (!user || typeof fetch !== "function") return;
+    const reqId = ++currentFunnelReqId;
+    funnelLoading = true;
+    funnelError = null;
+    try {
+      const params = new URLSearchParams({
+        tab: "captacao",
+        page: "1",
+        pageSize: "1000",
+      });
+      for (const key of ["q", "origin", "owner", "period", "funnel"]) {
+        if (filters[key]) params.set(key, filters[key]);
+      }
+      const res = await fetch(`/api/contacts?${params.toString()}`, {
+        cache: "no-store",
+      });
+      if (reqId !== currentFunnelReqId) return;
+      if (res.status === 401) {
+        funnelLoading = false;
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      funnelLoading = false;
+      if (!res.ok) {
+        funnelError = data.error || "Não foi possível carregar o funil.";
+      } else {
+        const list = Array.isArray(data.contacts) ? data.contacts : [];
+        // Sem banco configurado a API devolve a massa de demonstração (sem
+        // versão); nesse caso o funil continua no estado local.
+        serverFunnel = list.every((c) => Number.isInteger(c.version))
+          ? list
+          : null;
+        for (const sc of serverFunnel || []) serverContactCache.set(sc.id, sc);
+      }
+    } catch (err) {
+      if (reqId !== currentFunnelReqId) return;
+      funnelLoading = false;
+      funnelError = err.message || "Não foi possível carregar o funil.";
+    }
+    if (page === "funnel") render();
+  }
+  async function moveOnServer(id, stage, note = "") {
+    const current = serverFunnel?.find((c) => c.id === id);
+    if (!current) throw Error("Contato não encontrado no funil.");
+    const res = await fetch(`/api/contacts/${id}/etapa`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ stage, version: current.version, note }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      logout("Sua sessão expirou. Entre novamente.");
+      return false;
+    }
+    if (!res.ok) {
+      const error = Error(data.error || "Não foi possível mover a etapa.");
+      error.status = res.status;
+      if (res.status === 409) await fetchServerFunnel();
+      throw error;
+    }
+    Object.assign(current, data.contact || { stage });
+    serverContactCache.set(id, current);
+    return true;
+  }
+  function funnelContact(id) {
+    return (
+      serverFunnel?.find((c) => c.id === id) ||
+      state.contacts.find((c) => c.id === id)
+    );
   }
   async function fetchServerContacts(force = false) {
     if (!user || typeof fetch !== "function") return;
@@ -426,8 +505,12 @@ export function createCRMController(model) {
     contactsLoading = false;
     contactsError = null;
     lastContactsRequestKey = "";
+    serverFunnel = null;
+    funnelError = null;
     if (page === "contacts") {
       fetchServerContacts();
+    } else if (page === "funnel") {
+      fetchServerFunnel();
     }
     render();
     if (typeof window !== "undefined") window.scrollTo(0, 0);
@@ -581,9 +664,13 @@ export function createCRMController(model) {
     )}${period ? `<input type="month" name="period" value="${esc(filters.period)}" aria-label="Mês de cadastro">` : ""}${extra}${Object.values(filters).some(Boolean) ? button("Limpar filtros", "clear", "", "quiet") : ""}</div>`;
   }
   function funnel() {
-    const cs = filterContacts().filter(
-      (c) => (!c.plan || c.cadenceEpisodes?.length) && !D.outsideCadence(c),
-    );
+    const cs =
+      serverFunnel !== null
+        ? serverFunnel
+        : filterContacts().filter(
+          (c) =>
+            (!c.plan || c.cadenceEpisodes?.length) && !D.outsideCadence(c),
+        );
     const stageNames = [
       "Descoberta",
       "Reconhecimento",
@@ -613,7 +700,7 @@ export function createCRMController(model) {
     ).join(
       "",
     )}</div><p class="board-help">${icon("funnel")} Arraste para mover entre etapas ou use a seta de cada contato.</p>`;
-    const list = `<section class="panel funnel-list">${cs.length ? `<div class="table-wrap"><table><thead><tr><th>Relacionamento</th><th>Etapa atual</th><th>Origem</th><th>Responsável</th><th></th></tr></thead><tbody>${cs.map((c) => `<tr><td>${contactCell(c)}</td><td><span class="stage-inline">${c.stage + 1}</span>${esc(stageNames[c.stage])}</td><td>${esc(c.origin)} · ${c.funnel}</td><td>${esc(state.users.find((u) => u.id === c.owner)?.name || "—")}</td><td>${button("Mover etapa", "move", c.id, "secondary small", "arrow")}</td></tr>`).join("")}</tbody></table></div>` : empty("Nenhum contato encontrado para estes filtros.")}</section>`;
+    const list = `<section class="panel funnel-list">${cs.length ? `<div class="table-wrap"><table><thead><tr><th>Relacionamento</th><th>Etapa atual</th><th>Origem</th><th>Responsável</th><th></th></tr></thead><tbody>${cs.map((c) => `<tr><td>${contactCell(c)}</td><td><span class="stage-inline">${c.stage + 1}</span>${esc(stageNames[c.stage])}</td><td>${esc(c.origin)} · ${c.funnel}</td><td>${esc(c.ownerName || state.users.find((u) => u.id === c.owner)?.name || "—")}</td><td>${button("Mover etapa", "move", c.id, "secondary small", "arrow")}</td></tr>`).join("")}</tbody></table></div>` : empty("Nenhum contato encontrado para estes filtros.")}</section>`;
     return (
       heading(
         "Funil de captação",
@@ -630,6 +717,11 @@ export function createCRMController(model) {
         true,
       ) +
       controls +
+      (funnelError
+        ? `<div class="notice red" role="alert">${esc(funnelError)} ${button("Tentar novamente", "retry-funnel", "", "secondary small")}</div>`
+        : funnelLoading && serverFunnel === null
+          ? '<p class="muted" role="status">Carregando o funil…</p>'
+          : "") +
       (funnelView === "board" ? board : list)
     );
   }
@@ -1961,6 +2053,7 @@ export function createCRMController(model) {
         serverContacts = null;
         lastContactsRequestKey = "";
         if (page === "contacts") fetchServerContacts();
+        if (page === "funnel") fetchServerFunnel();
         const pos = e.target.selectionStart;
         $("#main").markup = content() + pageFooter();
         bindPage();
@@ -1975,6 +2068,7 @@ export function createCRMController(model) {
         serverContacts = null;
         lastContactsRequestKey = "";
         if (page === "contacts") fetchServerContacts();
+        if (page === "funnel") fetchServerFunnel();
         render();
       }),
     );
@@ -1991,22 +2085,26 @@ export function createCRMController(model) {
         el.classList.add("over");
       };
       el.ondragleave = () => el.classList.remove("over");
-      el.ondrop = (e) => {
+      el.ondrop = async (e) => {
         e.preventDefault();
         el.classList.remove("over");
+        const id = e.dataTransfer.getData("text/plain");
+        const stage = Number(el.dataset.stage);
         try {
           activeUser();
-          D.move(
-            state,
-            user,
-            e.dataTransfer.getData("text/plain"),
-            Number(el.dataset.stage),
-          );
+          if (serverFunnel !== null) {
+            if (funnelContact(id)?.stage === stage) return;
+            // PB-013: a mudança exige anotação, registrada no modal.
+            moveForm(id, stage);
+            return;
+          }
+          D.move(state, user, id, stage);
           save();
           render();
           toast("Etapa atualizada no histórico.");
         } catch (err) {
           toast(err.message, "error");
+          render();
         }
       };
     });
@@ -2327,19 +2425,33 @@ export function createCRMController(model) {
     if (!c) throw Error("Contato não encontrado.");
     renderProfileModal(c);
   }
-  function moveForm(id) {
-    const c = state.contacts.find((c) => c.id === id);
+  function moveForm(id, targetStage) {
+    const c = funnelContact(id);
+    if (!c) throw Error("Contato não encontrado.");
     formModal(
       "Um novo passo no relacionamento",
       `<p class="muted" style="margin-bottom:20px">${esc(c.name)}</p>${selectField(
         "Próxima etapa",
         "stage",
         D.STAGES.map((s, i) => [i, s]),
-        c.stage,
+        Number.isInteger(targetStage) ? targetStage : c.stage,
       )}<div class="field"><label for="f-note">Anotações da mudança</label><textarea id="f-note" name="note" placeholder="O que motivou este novo passo?" maxlength="1500"></textarea></div>`,
-      (d) => {
-        D.move(state, user, id, Number(d.stage), d.note);
-        save();
+      async (d) => {
+        if (serverFunnel !== null && serverFunnel.some((x) => x.id === id)) {
+          try {
+            if (!(await moveOnServer(id, Number(d.stage), d.note))) return;
+          } catch (err) {
+            // Conflito de concorrência: o quadro já foi recarregado.
+            if (err.status !== 409) throw err;
+            closeModal();
+            render();
+            toast(err.message, "error");
+            return;
+          }
+        } else {
+          D.move(state, user, id, Number(d.stage), d.note);
+          save();
+        }
         closeModal();
         render();
         toast("Etapa atualizada e registrada no histórico.");
@@ -3776,6 +3888,9 @@ export function createCRMController(model) {
         case "retry-contacts":
           lastContactsRequestKey = "";
           fetchServerContacts();
+          break;
+        case "retry-funnel":
+          fetchServerFunnel();
           break;
         case "clear-selection":
           selectedContacts.clear();

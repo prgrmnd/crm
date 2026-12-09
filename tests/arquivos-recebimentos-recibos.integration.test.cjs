@@ -187,6 +187,8 @@ testWithDatabase('[PB-061] arquivos_anexos rejeita metadados inválidos, path tr
     [{ caminho: '../segredo.pdf' }, 'arquivos_anexos_caminho_seguro'],
     [{ caminho: '/etc/passwd' }, 'arquivos_anexos_caminho_seguro'],
     [{ caminho: '\\windows\\arquivo.pdf' }, 'arquivos_anexos_caminho_seguro'],
+    [{ caminho: 'pasta\\arquivo.pdf' }, 'arquivos_anexos_caminho_seguro'],
+    [{ caminho: 'pasta//arquivo.pdf' }, 'arquivos_anexos_caminho_seguro'],
     [{ caminho: '  pasta/arquivo.pdf  ' }, 'arquivos_anexos_caminho_seguro'],
     [{ hash_sha256: 'abc123' }, 'arquivos_anexos_hash_sha256_valido'],
     [{ hash_sha256: sha256('maiusculo').toUpperCase() }, 'arquivos_anexos_hash_sha256_valido'],
@@ -218,17 +220,84 @@ testWithDatabase('[PB-061] vincula arquivos à logo da instituição e ao compro
   );
   await client.query('UPDATE instituicoes SET logo_arquivo_id = $1 WHERE id = $2', [logo.id, f.instituicao]);
 
+  for (const [ext, mime] of [
+    ['jpg', 'image/jpeg'],
+    ['webp', 'image/webp'],
+  ]) {
+    const logoPermitida = await inserir(
+      client,
+      'arquivos_anexos',
+      arquivo({
+        nome_original: `logo.${ext}`,
+        mime_type: mime,
+        categoria: 'logo_instituicao',
+        caminho: `instituicao/${randomUUID()}.${ext}`,
+      }),
+    );
+    await client.query('UPDATE instituicoes SET logo_arquivo_id = $1 WHERE id = $2', [
+      logoPermitida.id,
+      f.instituicao,
+    ]);
+  }
+
+  const logoSvg = await inserir(
+    client,
+    'arquivos_anexos',
+    arquivo({
+      nome_original: 'logo.svg',
+      mime_type: 'image/svg+xml',
+      categoria: 'logo_instituicao',
+      caminho: `instituicao/${randomUUID()}.svg`,
+    }),
+  );
+  const imagemOutraCategoria = await inserir(
+    client,
+    'arquivos_anexos',
+    arquivo({
+      nome_original: 'recibo-foto.png',
+      mime_type: 'image/png',
+      categoria: 'comprovante_pagamento',
+      caminho: `pagamentos/${randomUUID()}.png`,
+    }),
+  );
+
   await rejeita(
     client,
     () => client.query('UPDATE instituicoes SET logo_arquivo_id = $1 WHERE id = $2', [randomUUID(), f.instituicao]),
     '23503',
     'instituicoes_logo_arquivo_id_fkey',
   );
+  await rejeita(
+    client,
+    () => client.query('UPDATE instituicoes SET logo_arquivo_id = $1 WHERE id = $2', [logoSvg.id, f.instituicao]),
+    '23514',
+    'instituicoes_logo_imagem_valida',
+  );
+  await rejeita(
+    client,
+    () =>
+      client.query('UPDATE instituicoes SET logo_arquivo_id = $1 WHERE id = $2', [
+        imagemOutraCategoria.id,
+        f.instituicao,
+      ]),
+    '23514',
+    'instituicoes_logo_imagem_valida',
+  );
 
   const comprovantePdf = await inserir(
     client,
     'arquivos_anexos',
     arquivo({ categoria: 'comprovante_adesao', mime_type: 'application/pdf' }),
+  );
+  await rejeita(
+    client,
+    () =>
+      client.query('UPDATE instituicoes SET logo_arquivo_id = $1 WHERE id = $2', [
+        comprovantePdf.id,
+        f.instituicao,
+      ]),
+    '23514',
+    'instituicoes_logo_imagem_valida',
   );
   await client.query('UPDATE planos_adesao SET comprovante_arquivo_id = $1 WHERE id = $2', [
     comprovantePdf.id,
@@ -390,6 +459,43 @@ testWithDatabase('[PB-061] recebimentos validam comprovação, unicidade Pix, co
     'recebimentos_plano_adesao_id_fkey',
   );
 
+  // Categoria do comprovante em recebimentos deve ser comprovante_pagamento
+  const arquivoAdesao = await inserir(
+    client,
+    'arquivos_anexos',
+    arquivo({ categoria: 'comprovante_adesao', mime_type: 'application/pdf' }),
+  );
+  await rejeita(
+    client,
+    () =>
+      inserir(
+        client,
+        'recebimentos',
+        recebimento(f, {
+          competencia_id: null,
+          referencia_pix: null,
+          comprovante_arquivo_id: arquivoAdesao.id,
+        }),
+      ),
+    '23514',
+    'recebimentos_comprovante_categoria_valida',
+  );
+  await rejeita(
+    client,
+    () =>
+      inserir(
+        client,
+        'recebimentos',
+        recebimento(f, {
+          competencia_id: null,
+          referencia_pix: null,
+          comprovante_arquivo_id: randomUUID(),
+        }),
+      ),
+    '23503',
+    'recebimentos_comprovante_arquivo_id_fkey',
+  );
+
   await rejeita(
     client,
     () => client.query('UPDATE recebimentos SET valor_recebido = 999.99 WHERE id = $1', [porPix.id]),
@@ -540,4 +646,49 @@ testWithDatabase('[PB-061] recibos geram sequência LUZ-00001, sanitizam snapsho
     '23514',
     'recibos_snapshot_sanitizado',
   );
+
+  // Numeração acima de 5 dígitos não deve ser truncada pelo lpad (100000 -> LUZ-100000)
+  const reciboSeisDigitos = await inserir(client, 'recibos', {
+    numero_sequencial: 100000,
+    recebimento_id: r3.id,
+    instituicao_id: f.instituicao,
+    snapshot_dados: JSON.stringify(snapshotValido({ valorRecebido: '25.00' })),
+    emitido_por: f.usuario,
+  });
+  assert.equal(reciboSeisDigitos.numero_sequencial, 100000);
+  assert.equal(reciboSeisDigitos.codigo, 'LUZ-100000');
+});
+
+testWithDatabase('[PB-061] data_pagamento é determinística em America/Sao_Paulo independente do TIME ZONE da sessão', async (client) => {
+  const f = await fixture(client);
+  const {
+    rows: [{ hoje_sp: hojeSp, amanha_sp: amanhaSp }],
+  } = await client.query(
+    `SELECT
+       ((CURRENT_TIMESTAMP AT TIME ZONE 'America/Sao_Paulo')::date)::text AS hoje_sp,
+       (((CURRENT_TIMESTAMP AT TIME ZONE 'America/Sao_Paulo')::date) + 1)::text AS amanha_sp`,
+  );
+
+  for (const tz of ['UTC', 'Pacific/Kiritimati']) {
+    await client.query(`SET LOCAL TIME ZONE '${tz}'`);
+
+    const hojeSalvo = await inserir(
+      client,
+      'recebimentos',
+      recebimento(f, { competencia_id: null, data_pagamento: hojeSp }),
+    );
+    assert.ok(hojeSalvo.id);
+
+    await rejeita(
+      client,
+      () =>
+        inserir(
+          client,
+          'recebimentos',
+          recebimento(f, { competencia_id: null, data_pagamento: amanhaSp }),
+        ),
+      '23514',
+      'recebimentos_data_pagamento_nao_futura',
+    );
+  }
 });

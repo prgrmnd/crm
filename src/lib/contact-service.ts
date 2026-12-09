@@ -383,7 +383,9 @@ export function filterContactsList(
       if (!params.ids.includes(c.id)) return false;
     }
 
-    if (tab === "leads" || tab === "Potenciais" || tab === "Potenciais doadores") {
+    if (tab === "captacao") {
+      if (c.plan || c.cadenceExit) return false;
+    } else if (tab === "leads" || tab === "Potenciais" || tab === "Potenciais doadores") {
       if (c.plan) return false;
     } else if (tab === "donors" || tab === "Doadores") {
       if (!c.plan) return false;
@@ -521,7 +523,12 @@ export async function queryContactsFromDatabase(
     excluidoEm: null,
   };
 
-  if (params.tab === "donors" || params.tab === "Doadores") {
+  if (params.tab === "captacao") {
+    // Funil de captação (PB-012): potenciais doadores dentro da cadência, isto é,
+    // sem plano de adesão e sem episódio de perda aberto.
+    where.planosAdesao = { none: {} };
+    where.episodiosPerda = { none: { encerradoEm: null } };
+  } else if (params.tab === "donors" || params.tab === "Doadores") {
     where.planosAdesao = { some: {} };
   } else if (
     params.tab === "leads" ||
@@ -595,6 +602,9 @@ export async function queryContactsFromDatabase(
   }
 
   if (params.status) {
+    if (params.tab === "captacao" && params.status !== "Potencial doador") {
+      return emptyPage();
+    }
     if (params.status === "Potencial doador") {
       if (params.tab === "donors" || params.tab === "Doadores")
         return emptyPage();
@@ -1660,4 +1670,121 @@ export function deleteContact(
   state.tasks = (state.tasks || []).filter((task) => task.contactId !== contactId);
 
   return contact;
+}
+
+export interface CaptureStageMoveInput {
+  stage?: unknown;
+  version?: unknown;
+}
+
+/**
+ * Move o contato entre as 4 etapas oficiais do funil de captação (PB-012) com
+ * controle de concorrência otimista: a gravação só ocorre se `versao` ainda for
+ * a lida pelo operador. Outro operador que tenha movido ou editado o contato
+ * antes provoca 409 `VERSION_CONFLICT`, sem sobrescrever a alteração alheia.
+ */
+export async function moveContactStageInDatabase(
+  tx: Prisma.TransactionClient,
+  actor: AuthenticatedUser,
+  id: string,
+  input: CaptureStageMoveInput,
+  correlationId: string,
+): Promise<Contact> {
+  if (!isValidUuid(id)) {
+    throw new ContactServiceError(404, "Contato não encontrado.");
+  }
+  if (input.stage === undefined || input.stage === null || input.stage === "") {
+    throw new ContactServiceError(400, "Selecione uma etapa de captação válida.");
+  }
+  const expectedVersion = Number(input.version);
+  if (
+    input.version === undefined ||
+    input.version === null ||
+    input.version === "" ||
+    !Number.isInteger(expectedVersion) ||
+    expectedVersion <= 0
+  ) {
+    throw new ContactServiceError(400, "Versão do registro inválida.");
+  }
+  const etapa = await resolveStageByZeroBasedIndex(tx, input.stage);
+
+  const existing = await tx.contato.findFirst({
+    where: { id, excluidoEm: null },
+    include: {
+      origem: true,
+      etapaCaptacao: true,
+      responsavel: { select: { id: true, nome: true, email: true } },
+      planosAdesao: { select: { id: true }, take: 1 },
+      episodiosPerda: { where: { encerradoEm: null }, select: { id: true } },
+    },
+  });
+  if (!existing) {
+    throw new ContactServiceError(404, "Contato não encontrado.");
+  }
+  if (existing.versao !== expectedVersion) {
+    throw new ContactServiceError(
+      409,
+      "Este contato foi movido ou alterado por outro operador. O quadro foi atualizado; confira a etapa atual antes de tentar novamente.",
+      "VERSION_CONFLICT",
+    );
+  }
+  if (existing.planosAdesao.length > 0) {
+    throw new ContactServiceError(
+      409,
+      "Doadores não são movidos no funil de captação.",
+      "CONTACT_IS_DONOR",
+    );
+  }
+  if (existing.episodiosPerda.length > 0) {
+    throw new ContactServiceError(
+      409,
+      "Retome a cadência antes de mover a etapa.",
+      "OUTSIDE_CADENCE",
+    );
+  }
+  if (existing.etapaCaptacaoId === etapa.id) {
+    throw new ContactServiceError(
+      409,
+      "O contato já está nesta etapa.",
+      "SAME_STAGE",
+    );
+  }
+
+  const result = await tx.contato.updateMany({
+    where: { id, excluidoEm: null, versao: expectedVersion },
+    data: { etapaCaptacaoId: etapa.id, versao: { increment: 1 } },
+  });
+  if (result.count === 0) {
+    throw new ContactServiceError(
+      409,
+      "Este contato foi movido ou alterado por outro operador. O quadro foi atualizado; confira a etapa atual antes de tentar novamente.",
+      "VERSION_CONFLICT",
+    );
+  }
+
+  const updated = await tx.contato.findUniqueOrThrow({
+    where: { id },
+    include: {
+      origem: true,
+      etapaCaptacao: true,
+      responsavel: { select: { id: true, nome: true, email: true } },
+    },
+  });
+
+  await recordAuditEvent(
+    {
+      actorType: "usuario",
+      actorId: actor.id,
+      contactId: id,
+      action: "contato.etapa_alterada",
+      entityType: "Contato",
+      entityId: id,
+      correlationId,
+      before: { etapa: existing.etapaCaptacao.codigo, versao: existing.versao },
+      after: { etapa: etapa.codigo, versao: updated.versao },
+    },
+    tx,
+  );
+
+  return mapDatabaseRowToContact(updated);
 }

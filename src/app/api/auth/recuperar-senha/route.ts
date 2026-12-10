@@ -4,7 +4,7 @@ import { getPrismaClient } from "@/lib/prisma.ts";
 import {
   JANELA_RATE_LIMIT_MS,
   LIMITE_TENTATIVAS,
-  permitirTentativa,
+  verificarTentativaRecuperacao,
 } from "@/lib/rate-limit.ts";
 import { recordAuditEvent } from "@/lib/audit-service.ts";
 import { getTrustedClientIp } from "@/lib/request-security.ts";
@@ -37,13 +37,14 @@ export async function POST(request: NextRequest) {
   }
 
   // 2. Rate limit por IP confiável e por e-mail normalizado
-  if (!permitirTentativa(obterIp(request), email)) {
+  const rateCheck = verificarTentativaRecuperacao(obterIp(request), email);
+  if (!rateCheck.permitido) {
     return NextResponse.json(
       { error: "Muitas tentativas. Aguarde." },
       {
         status: 429,
         headers: {
-          "retry-after": String(Math.ceil(JANELA_RATE_LIMIT_MS / 1000)),
+          "retry-after": String(rateCheck.retryAfterSeconds),
         },
       },
     );

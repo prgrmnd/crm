@@ -3687,7 +3687,7 @@ export function createCRMController(model) {
               (v) =>
                 '"' +
                 String(v ?? "")
-                  .replace(/^[=+@-]/, "'$&")
+                  .replace(/^(?:[\t\r\n ]*[=+\-@]|[\t\r])/, "'$&")
                   .replace(/"/g, '""') +
                 '"',
             )

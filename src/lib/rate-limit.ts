@@ -38,7 +38,11 @@ export function permitirTentativaPorChave(
   };
 }
 
-export function permitirTentativa(ip: string, email: string, agora = Date.now()): boolean {
+export function verificarTentativaRecuperacao(
+  ip: string,
+  email: string,
+  agora = Date.now(),
+): { permitido: boolean; retryAfterSeconds: number } {
   const porIp = permitirTentativaPorChave(
     `ip:${ip}`,
     LIMITE_TENTATIVAS,
@@ -51,7 +55,17 @@ export function permitirTentativa(ip: string, email: string, agora = Date.now())
     JANELA_RATE_LIMIT_MS,
     agora,
   );
-  return porIp.permitido && porEmail.permitido;
+  const permitido = porIp.permitido && porEmail.permitido;
+  return {
+    permitido,
+    retryAfterSeconds: permitido
+      ? 0
+      : Math.max(porIp.retryAfterSeconds, porEmail.retryAfterSeconds, 1),
+  };
+}
+
+export function permitirTentativa(ip: string, email: string, agora = Date.now()): boolean {
+  return verificarTentativaRecuperacao(ip, email, agora).permitido;
 }
 
 export function limparRateLimit() {

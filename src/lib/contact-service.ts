@@ -777,7 +777,7 @@ export async function queryContactsFromDatabase(
   }
 
   if (params.ids && params.ids.length > 0) {
-    const validIds = params.ids.filter(isValidUuid);
+    const validIds = params.ids.slice(0, 1000).filter(isValidUuid);
     if (validIds.length === 0) return emptyPage();
     where.id = { in: validIds };
   }

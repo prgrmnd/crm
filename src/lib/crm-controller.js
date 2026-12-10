@@ -388,6 +388,7 @@ export function createCRMController(model) {
 
       if (res.ok) {
         const data = await res.json();
+        if (!user || reqId !== currentContactsReqId) return;
         serverContacts = data.contacts || [];
         serverTotal =
           typeof data.total === "number" ? data.total : serverContacts.length;
@@ -404,13 +405,14 @@ export function createCRMController(model) {
         render();
       } else {
         const errData = await res.json().catch(() => ({}));
+        if (!user || reqId !== currentContactsReqId) return;
         contactsLoading = false;
         contactsError =
           errData.error || "Erro ao carregar contatos do servidor.";
         render();
       }
     } catch (err) {
-      if (reqId !== currentContactsReqId) return;
+      if (!user || reqId !== currentContactsReqId) return;
       contactsLoading = false;
       contactsError =
         err.message || "Não foi possível carregar os contatos do servidor.";
@@ -486,6 +488,9 @@ export function createCRMController(model) {
     serverUsers = null;
     activeProfileContact = null;
     serverContactCache.clear();
+    contactsLoading = false;
+    contactsError = null;
+    currentContactsReqId++;
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelLoading = false;
@@ -529,6 +534,7 @@ export function createCRMController(model) {
     serverTotalPages = 1;
     contactsLoading = false;
     contactsError = null;
+    currentContactsReqId++;
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelError = null;
@@ -1501,6 +1507,7 @@ export function createCRMController(model) {
       case "select-filtered": {
         if (serverContacts !== null && typeof fetch === "function") {
           const checked = b.checked;
+          const reqId = currentContactsReqId;
           const params = new URLSearchParams({
             page: "1",
             pageSize: "1000",
@@ -1509,7 +1516,7 @@ export function createCRMController(model) {
           fetch(`/api/contacts?${params.toString()}`, { cache: "no-store" })
             .then((res) => (res.ok ? res.json() : null))
             .then((data) => {
-              if (!data || !Array.isArray(data.contacts)) return;
+              if (!user || reqId !== currentContactsReqId || !data || !Array.isArray(data.contacts)) return;
               for (const sc of data.contacts) {
                 serverContactCache.set(sc.id, sc);
                 if (emailEligible(sc)) {

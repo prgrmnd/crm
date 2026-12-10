@@ -64,7 +64,9 @@ const WINANSI_SPECIAL_MAP: Record<number, number> = {
  */
 function encodePdfLiteral(text: string): Buffer {
   const bytes: number[] = [0x28]; // '('
-  const normalized = String(text ?? "").replace(/[\r\n\t]+/g, " ");
+  const normalized = String(text ?? "")
+    .normalize("NFC")
+    .replace(/[\r\n\t]+/g, " ");
   for (const ch of normalized) {
     const code = ch.codePointAt(0) ?? 0x20;
     let b: number;

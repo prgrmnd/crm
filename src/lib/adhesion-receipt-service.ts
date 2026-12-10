@@ -134,6 +134,16 @@ export async function ensureAdhesionReceiptPdf(
     if (typeof tx.$executeRaw === "function") {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${contactId}::text, 20))`;
     }
+    if (typeof tx.$queryRaw === "function") {
+      await tx.$queryRaw`
+        SELECT p.id
+        FROM planos_adesao p
+        JOIN contatos c ON c.id = p.contato_id
+        WHERE p.contato_id = ${contactId}::uuid
+          AND c.excluido_em IS NULL
+        FOR UPDATE OF p
+      `;
+    }
 
     const now = new Date();
     const contact = await tx.contato.findFirst({

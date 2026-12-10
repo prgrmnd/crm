@@ -616,7 +616,9 @@ export function exportContactsToCSV(
 ): string {
   const escapeCSVValue = (val: unknown): string => {
     const str = String(val ?? "");
-    const sanitized = str.replace(/^[=+@-]/, "'$&").replace(/"/g, '""');
+    const sanitized = str
+      .replace(/^(?:[\t\r\n ]*[=+\-@]|[\t\r])/, "'$&")
+      .replace(/"/g, '""');
     return `"${sanitized}"`;
   };
 
@@ -659,7 +661,7 @@ export async function queryContactsFromDatabase(
   params: ContactQueryParams = {},
 ): Promise<PaginatedContactsResult> {
   const page = Math.max(1, Number(params.page) || 1);
-  const pageSize = Math.max(1, Number(params.pageSize) || 10);
+  const pageSize = Math.min(1000, Math.max(1, Number(params.pageSize) || 10));
   const emptyPage = (): PaginatedContactsResult => ({
     contacts: [],
     total: 0,

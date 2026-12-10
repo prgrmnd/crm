@@ -1,6 +1,11 @@
 "use client";
 
 import { createElement, useCallback } from "react";
+import {
+  BLOCKED_HTML_TAGS,
+  isUnsafeUrlAttribute,
+  URL_ATTRIBUTES,
+} from "@/lib/view-sanitizer.ts";
 
 const attributes: Record<string, string> = {
   class: "className",
@@ -63,10 +68,15 @@ export function ViewNode({ node, model }: { node: any; model: any }) {
     [model, node],
   );
   if (node.raw.type === "text") return node.raw.data;
-  if (!node.tag) return null;
+  if (!node.tag || BLOCKED_HTML_TAGS.has(String(node.tag).toLowerCase()))
+    return null;
   const props: Record<string, any> = { ref };
   for (const [name, value] of Object.entries(node.attributes as Record<string, any>)) {
-    if (["value", "checked", "selected", "open"].includes(name)) continue;
+    const lowered = name.toLowerCase();
+    if (["value", "checked", "selected", "open"].includes(lowered)) continue;
+    // Defense-in-depth: never forward raw HTML inline event handlers or unsafe URL schemes.
+    if (lowered.startsWith("on") || lowered === "dangerouslysetinnerhtml") continue;
+    if (URL_ATTRIBUTES.has(lowered) && isUnsafeUrlAttribute(value)) continue;
     const property = attributes[name] || name;
     props[property] =
       property === "style"

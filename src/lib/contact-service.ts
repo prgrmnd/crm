@@ -1675,7 +1675,10 @@ export function deleteContact(
 export interface CaptureStageMoveInput {
   stage?: unknown;
   version?: unknown;
+  note?: unknown;
 }
+
+const MAX_STAGE_NOTE_LENGTH = 1500;
 
 /**
  * Move o contato entre as 4 etapas oficiais do funil de captação (PB-012) com
@@ -1708,6 +1711,25 @@ export async function moveContactStageInDatabase(
     expectedVersion <= 0
   ) {
     throw new ContactServiceError(400, "Versão do registro inválida.");
+  }
+  // PB-013: toda movimentação exige anotação (contatos_etapas.anotacoes).
+  if (input.note !== undefined && input.note !== null && typeof input.note !== "string") {
+    throw new ContactServiceError(400, "Anotação inválida.", "INVALID_NOTE");
+  }
+  const note = typeof input.note === "string" ? input.note.trim() : "";
+  if (!note) {
+    throw new ContactServiceError(
+      400,
+      "Descreva o que motivou a mudança de etapa.",
+      "NOTE_REQUIRED",
+    );
+  }
+  if (note.length > MAX_STAGE_NOTE_LENGTH) {
+    throw new ContactServiceError(
+      400,
+      "A anotação deve ter no máximo 1500 caracteres.",
+      "NOTE_TOO_LONG",
+    );
   }
   const etapa = await resolveStageByZeroBasedIndex(tx, input.stage);
 
@@ -1774,6 +1796,18 @@ export async function moveContactStageInDatabase(
     },
   });
 
+  // Histórico, auditoria e evento de domínio na MESMA transação da mudança: o
+  // trigger da PB-068 enfileira a mensagem em caixa_saida no mesmo COMMIT.
+  const movimentacao = await tx.contatoEtapa.create({
+    data: {
+      contatoId: id,
+      etapaAnteriorId: existing.etapaCaptacaoId,
+      etapaId: etapa.id,
+      usuarioId: actor.id,
+      anotacoes: note,
+    },
+  });
+
   await recordAuditEvent(
     {
       actorType: "usuario",
@@ -1782,12 +1816,35 @@ export async function moveContactStageInDatabase(
       action: "contato.etapa_alterada",
       entityType: "Contato",
       entityId: id,
+      reason: note,
       correlationId,
       before: { etapa: existing.etapaCaptacao.codigo, versao: existing.versao },
       after: { etapa: etapa.codigo, versao: updated.versao },
     },
     tx,
   );
+
+  // A chave usa a versão resultante: cada versão do contato só pode gerar um
+  // evento de movimentação, mesmo com cliques concorrentes.
+  await tx.eventoDominio.create({
+    data: {
+      tipo: "captacao.etapa_alterada",
+      agregadoTipo: "Contato",
+      agregadoId: id,
+      contatoId: id,
+      atorTipo: "usuario",
+      atorId: actor.id,
+      payload: {
+        contatoId: id,
+        movimentacaoId: movimentacao.id,
+        etapaAnterior: existing.etapaCaptacao.codigo,
+        etapaNova: etapa.codigo,
+        versao: updated.versao,
+      },
+      chaveDeduplicacao: `captacao.etapa_alterada:${id}:${updated.versao}`,
+      correlacaoId: correlationId,
+    },
+  });
 
   return mapDatabaseRowToContact(updated);
 }

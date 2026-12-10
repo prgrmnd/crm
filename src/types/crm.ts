@@ -100,6 +100,10 @@ export interface Contact {
   optOut: boolean;
   optOutDetails?: ContactOptOutDetails | null;
   plan?: DonationPlan;
+  socioInscrito?: boolean;
+  receivedCount?: number;
+  totalReceived?: number;
+  payments?: Payment[];
   cadenceExit?: CadenceExit;
   history: HistoryEvent[];
 }

@@ -140,7 +140,7 @@ export async function GET(request: NextRequest) {
     }
   }
 
-  // Fallback para massa de demonstração (somente sem DATABASE_URL ou na aba Doadores)
+  // Fallback para massa de demonstração (somente quando DATABASE_URL não está configurada)
   const seedState = (seedFixture as any).seed
     ? (seedFixture as any).seed()
     : (D as any).createEmptyState();

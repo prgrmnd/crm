@@ -1,5 +1,6 @@
 export const LIMITE_TENTATIVAS = 5;
-const JANELA_MS = 15 * 60 * 1000;
+export const LIMITE_TENTATIVAS_REDEFINICAO = 20;
+export const JANELA_RATE_LIMIT_MS = 15 * 60 * 1000;
 const MAX_CHAVES = 10000;
 
 type Contador = { total: number; expiraEm: number };
@@ -12,23 +13,45 @@ function limparExpirados(agora: number) {
   }
 }
 
-function registrar(chave: string, agora: number): boolean {
+export function permitirTentativaPorChave(
+  chave: string,
+  limite = LIMITE_TENTATIVAS,
+  janelaMs = JANELA_RATE_LIMIT_MS,
+  agora = Date.now(),
+): { permitido: boolean; retryAfterSeconds: number } {
   if (contadores.size > MAX_CHAVES) limparExpirados(agora);
 
   const atual = contadores.get(chave);
   if (!atual || atual.expiraEm <= agora) {
-    contadores.set(chave, { total: 1, expiraEm: agora + JANELA_MS });
-    return true;
+    contadores.set(chave, { total: 1, expiraEm: agora + janelaMs });
+    return { permitido: true, retryAfterSeconds: 0 };
   }
 
   atual.total += 1;
-  return atual.total <= LIMITE_TENTATIVAS;
+  if (atual.total <= limite) {
+    return { permitido: true, retryAfterSeconds: 0 };
+  }
+
+  return {
+    permitido: false,
+    retryAfterSeconds: Math.max(1, Math.ceil((atual.expiraEm - agora) / 1000)),
+  };
 }
 
 export function permitirTentativa(ip: string, email: string, agora = Date.now()): boolean {
-  const porIp = registrar(`ip:${ip}`, agora);
-  const porEmail = registrar(`email:${email}`, agora);
-  return porIp && porEmail;
+  const porIp = permitirTentativaPorChave(
+    `ip:${ip}`,
+    LIMITE_TENTATIVAS,
+    JANELA_RATE_LIMIT_MS,
+    agora,
+  );
+  const porEmail = permitirTentativaPorChave(
+    `email:${email}`,
+    LIMITE_TENTATIVAS,
+    JANELA_RATE_LIMIT_MS,
+    agora,
+  );
+  return porIp.permitido && porEmail.permitido;
 }
 
 export function limparRateLimit() {

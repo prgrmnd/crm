@@ -1,22 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "node:crypto";
 import { getPrismaClient } from "@/lib/prisma.ts";
-import { permitirTentativa } from "@/lib/rate-limit.ts";
+import {
+  JANELA_RATE_LIMIT_MS,
+  LIMITE_TENTATIVAS,
+  permitirTentativa,
+} from "@/lib/rate-limit.ts";
 import { recordAuditEvent } from "@/lib/audit-service.ts";
+import { getTrustedClientIp } from "@/lib/request-security.ts";
 
 const MENSAGEM_NEUTRA = "Se o e-mail estiver cadastrado, você receberá as instruções.";
 const EMAIL_VALIDO = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const TTL_TOKEN_MS = 15 * 60 * 1000;
 
 function obterIp(request: NextRequest): string {
-  const encaminhado = request.headers.get("x-forwarded-for");
-  if (encaminhado) {
-    const ip = encaminhado.split(",")[0].trim();
-    if (ip) return ip;
-  }
-  const realIp = request.headers.get("x-real-ip");
-  if (realIp) return realIp.trim();
-  return "127.0.0.1";
+  return getTrustedClientIp(request.headers) ?? "127.0.0.1";
 }
 
 export async function POST(request: NextRequest) {
@@ -38,13 +36,25 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "E-mail inválido" }, { status: 400 });
   }
 
-  // 2. Rate limit por IP e por e-mail normalizado
+  // 2. Rate limit por IP confiável e por e-mail normalizado
   if (!permitirTentativa(obterIp(request), email)) {
-    return NextResponse.json({ error: "Muitas tentativas. Aguarde." }, { status: 429 });
+    return NextResponse.json(
+      { error: "Muitas tentativas. Aguarde." },
+      {
+        status: 429,
+        headers: {
+          "retry-after": String(Math.ceil(JANELA_RATE_LIMIT_MS / 1000)),
+        },
+      },
+    );
   }
 
   try {
     const prisma = getPrismaClient();
+
+    // Trabalho criptográfico uniforme independentemente da existência da conta
+    const token = crypto.randomBytes(32).toString("hex");
+    const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
 
     // 3. Apenas usuários ativos recebem token
     const usuario = await prisma.usuario.findFirst({
@@ -55,46 +65,56 @@ export async function POST(request: NextRequest) {
     });
 
     if (usuario) {
-      const token = crypto.randomBytes(32).toString("hex");
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
       const agora = new Date();
+      const inicioJanela = new Date(agora.getTime() - JANELA_RATE_LIMIT_MS);
       const expiracao = new Date(agora.getTime() + TTL_TOKEN_MS);
 
-      // 4. Invalida apenas tokens pendentes, cria o novo e audita de forma atômica
-      const correlationId = crypto.randomUUID();
-      await prisma.$transaction(async (tx) => {
-        await tx.tokenRecuperacao.updateMany({
-          where: {
-            usuarioId: usuario.id,
-            consumidoEm: null,
-            invalidadoEm: null,
-          },
-          data: { invalidadoEm: agora },
-        });
-        await tx.tokenRecuperacao.create({
-          data: {
-            usuarioId: usuario.id,
-            tokenHash,
-            criadoEm: agora,
-            expiraEm: expiracao,
-          },
-        });
-        await recordAuditEvent(
-          {
-            actorType: "sistema",
-            action: "Recuperação de senha solicitada",
-            entityType: "Autenticação",
-            entityId: usuario.id,
-            correlationId,
-            after: { resultado: "token_emitido" },
-          },
-          tx,
-        );
+      // 4. Proteção persistente no PostgreSQL contra abuso entre instâncias serverless:
+      // se o usuário já atingiu o limite de emissões na janela, suprime nova emissão
+      // preservando a mesma resposta neutra anti-enumeração.
+      const recentes = await prisma.tokenRecuperacao.count({
+        where: {
+          usuarioId: usuario.id,
+          criadoEm: { gte: inicioJanela },
+        },
       });
 
-      // Simulação do envio de e-mail em desenvolvimento
-      if (process.env.NODE_ENV === "development") {
-        console.log(`[DEV E-MAIL] Recuperação para: ${email} | Token (link): ${token}`);
+      if (recentes < LIMITE_TENTATIVAS) {
+        const correlationId = crypto.randomUUID();
+        await prisma.$transaction(async (tx) => {
+          await tx.tokenRecuperacao.updateMany({
+            where: {
+              usuarioId: usuario.id,
+              consumidoEm: null,
+              invalidadoEm: null,
+            },
+            data: { invalidadoEm: agora },
+          });
+          await tx.tokenRecuperacao.create({
+            data: {
+              usuarioId: usuario.id,
+              tokenHash,
+              criadoEm: agora,
+              expiraEm: expiracao,
+            },
+          });
+          await recordAuditEvent(
+            {
+              actorType: "sistema",
+              action: "Recuperação de senha solicitada",
+              entityType: "Autenticação",
+              entityId: usuario.id,
+              correlationId,
+              after: { resultado: "token_emitido" },
+            },
+            tx,
+          );
+        });
+
+        // Simulação do envio de e-mail em desenvolvimento
+        if (process.env.NODE_ENV === "development") {
+          console.log(`[DEV E-MAIL] Recuperação para: ${email} | Token (link): ${token}`);
+        }
       }
     }
 

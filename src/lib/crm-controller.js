@@ -135,13 +135,29 @@ export function createCRMController(model) {
             : "gray",
       )
       : badge("Potencial doador", "gold");
+  const isEnrolled = (c) => {
+    if (!c?.plan) return false;
+    if (typeof c.socioInscrito === "boolean") {
+      if (!c.socioInscrito) return false;
+      return !state.payments.some((p) => p.contactId === c.id && p.amount > 0);
+    }
+    if (typeof c.receivedCount === "number") {
+      if (c.receivedCount > 0) return false;
+      return !state.payments.some((p) => p.contactId === c.id && p.amount > 0);
+    }
+    return D.enrolled(state, c);
+  };
+  const receivedAmount = (c) => {
+    if (typeof c?.totalReceived === "number") return c.totalReceived;
+    return total(state.payments.filter((p) => p.contactId === c.id));
+  };
   const statusBadge = (c) =>
     donorBadge(c) +
-    (D.enrolled(state, c) ? " " + badge("Sócio Inscrito", "gold") : "") +
+    (isEnrolled(c) ? " " + badge("Sócio Inscrito", "gold") : "") +
     (D.outsideCadence(c) ? " " + badge("Fora da cadência", "red") : "");
   const avatar = (c) => `<span class="avatar">${esc(initials(c.name))}</span>`;
   const contactCell = (c) =>
-    `<div class="contact-cell">${avatar(c)}<div><button class="contact-name" data-action="profile" data-id="${c.id}">${esc(c.name)}</button><small>${esc(c.email || c.phone)}</small>${D.enrolled(state, c) ? '<small class="enrolled-alert">Nenhuma doação financeira registrada</small>' : ""}</div></div>`;
+    `<div class="contact-cell">${avatar(c)}<div><button class="contact-name" data-action="profile" data-id="${c.id}">${esc(c.name)}</button><small>${esc(c.email || c.phone)}</small>${isEnrolled(c) ? '<small class="enrolled-alert">Nenhuma doação financeira registrada</small>' : ""}</div></div>`;
   const empty = (msg) => `<div class="empty">${icon("leaf")}${esc(msg)}</div>`;
   const select = (name, options, value = "", placeholder = "Todos") =>
     `<select name="${name}" aria-label="${esc(name)}">${placeholder ? `<option value="">${placeholder}</option>` : ""}${options
@@ -244,6 +260,9 @@ export function createCRMController(model) {
     }
   }
 
+  function isContactsListingPage() {
+    return page === "contacts" || page === "donors";
+  }
   function effectiveContactsTab() {
     return page === "donors" ? "donors" : tab;
   }
@@ -256,6 +275,7 @@ export function createCRMController(model) {
       period: filters.period || "",
       funnel: filters.funnel || "",
       status: filters.status || "",
+      ...(filters.mode ? { mode: filters.mode } : {}),
       stage: filters.stage !== undefined ? String(filters.stage) : "",
     };
   }
@@ -338,7 +358,7 @@ export function createCRMController(model) {
   async function fetchServerContacts(force = false) {
     if (!user || typeof fetch !== "function") return;
     const effectiveTab = effectiveContactsTab();
-    const reqKey = `${contactPage}|${effectiveTab}|${page}|${filters.q}|${filters.origin}|${filters.owner}|${filters.period}|${filters.funnel}|${filters.status}|${filters.stage}`;
+    const reqKey = `${contactPage}|${effectiveTab}|${page}|${filters.q}|${filters.origin}|${filters.owner}|${filters.period}|${filters.funnel}|${filters.status}|${filters.mode}|${filters.stage}`;
     if (!force && reqKey === lastContactsRequestKey && serverContacts !== null && !contactsError) {
       return;
     }
@@ -512,7 +532,7 @@ export function createCRMController(model) {
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelError = null;
-    if (page === "contacts") {
+    if (isContactsListingPage()) {
       fetchServerContacts();
     } else if (page === "funnel") {
       fetchServerFunnel();
@@ -655,7 +675,7 @@ export function createCRMController(model) {
         (!filters.funnel || c.funnel === filters.funnel) &&
         (!filters.status ||
           (filters.status === "Sócio Inscrito"
-            ? D.enrolled(state, c)
+            ? isEnrolled(c)
             : (c.plan?.status || "Potencial doador") === filters.status)) &&
         (!filters.stage || String(c.stage) === filters.stage),
     );
@@ -1479,8 +1499,7 @@ export function createCRMController(model) {
         });
         return true;
       case "select-filtered": {
-        const isDonors = page === "donors";
-        if (!isDonors && serverContacts !== null && typeof fetch === "function") {
+        if (serverContacts !== null && typeof fetch === "function") {
           const checked = b.checked;
           const params = new URLSearchParams({
             page: "1",
@@ -1515,9 +1534,8 @@ export function createCRMController(model) {
         return true;
       }
       case "select-page": {
-        const isDonors = page === "donors";
         const currentItems =
-          !isDonors && serverContacts !== null
+          serverContacts !== null
             ? serverContacts
             : visibleContacts().slice((contactPage - 1) * 10, contactPage * 10);
         const eligible = currentItems.filter(emailEligible);
@@ -1551,7 +1569,7 @@ export function createCRMController(model) {
   }
   function selectionToolbar(pageContacts = []) {
     cleanContactSelection();
-    const isUsingServer = page !== "donors" && serverContacts !== null;
+    const isUsingServer = serverContacts !== null;
     const pageEligible = pageContacts.filter(emailEligible),
       allPageSelected =
         pageEligible.length > 0 &&
@@ -1652,7 +1670,7 @@ export function createCRMController(model) {
     }
 
     const localVisible = visibleContacts();
-    const isUsingServer = !isDonors && serverContacts !== null;
+    const isUsingServer = serverContacts !== null;
     const pageItems = isUsingServer
       ? serverContacts
       : localVisible.slice((contactPage - 1) * 10, contactPage * 10);
@@ -1708,7 +1726,7 @@ export function createCRMController(model) {
         ? `<div class="table-wrap"><table><thead><tr><th class="checkbox-cell"><input type="checkbox" data-action="select-page" aria-label="Selecionar todos os contatos da página atual" ${allPageSelected ? "checked" : ""} ${pageEligible.length ? "" : "disabled"}><span class="sr-only">Selecionar destinatário</span></th><th>Relacionamento</th><th>Origem</th><th>${isDonors ? "Compromisso / recebido" : "Etapa / compromisso"}</th><th>Status</th><th>Responsável</th><th></th></tr></thead><tbody>${pageItems
           .map(
             (c) =>
-              `<tr class="${selectedContacts.has(c.id) ? "selected-row" : ""}"><td class="checkbox-cell"><input type="checkbox" data-action="select-contact" data-id="${c.id}" aria-label="Selecionar ${esc(c.name)} para enviar e-mail" ${selectedContacts.has(c.id) ? "checked" : ""} ${emailEligible(c) ? "" : `disabled title="${c.optOut ? "Contato descadastrado de e-mails" : "Sem e-mail válido"}"`}></td><td>${contactCell(c)}</td><td>${esc(c.origin)}<small style="display:block">${c.funnel}</small></td><td>${c.plan ? "Compromisso: " + money(c.plan.amount) + '<small style="display:block">' + c.plan.mode + " · Recebido: " + money(total(state.payments.filter((p) => p.contactId === c.id))) + "</small>" : esc(D.STAGES[c.stage])}</td><td>${statusBadge(c)} ${c.optOut ? badge("Descadastrado", "gray") : ""}</td><td>${esc(resolveOwnerName(c))}</td><td><button class="icon-button" data-action="profile" data-id="${c.id}" aria-label="Abrir ficha de ${esc(c.name)}">${icon("arrow")}</button></td></tr>`,
+              `<tr class="${selectedContacts.has(c.id) ? "selected-row" : ""}"><td class="checkbox-cell"><input type="checkbox" data-action="select-contact" data-id="${c.id}" aria-label="Selecionar ${esc(c.name)} para enviar e-mail" ${selectedContacts.has(c.id) ? "checked" : ""} ${emailEligible(c) ? "" : `disabled title="${c.optOut ? "Contato descadastrado de e-mails" : "Sem e-mail válido"}"`}></td><td>${contactCell(c)}</td><td>${esc(c.origin)}<small style="display:block">${c.funnel}</small></td><td>${c.plan ? "Compromisso: " + money(c.plan.amount) + '<small style="display:block">' + c.plan.mode + " · Recebido: " + money(receivedAmount(c)) + "</small>" : esc(D.STAGES[c.stage])}</td><td>${statusBadge(c)} ${c.optOut ? badge("Descadastrado", "gray") : ""}</td><td>${esc(resolveOwnerName(c))}</td><td><button class="icon-button" data-action="profile" data-id="${c.id}" aria-label="Abrir ficha de ${esc(c.name)}">${icon("arrow")}</button></td></tr>`,
           )
           .join(
             "",
@@ -2064,7 +2082,7 @@ export function createCRMController(model) {
         contactPage = 1;
         serverContacts = null;
         lastContactsRequestKey = "";
-        if (page === "contacts") fetchServerContacts();
+        if (isContactsListingPage()) fetchServerContacts();
         if (page === "funnel") fetchServerFunnel();
         const pos = e.target.selectionStart;
         $("#main").markup = content() + pageFooter();
@@ -2079,7 +2097,7 @@ export function createCRMController(model) {
         contactPage = 1;
         serverContacts = null;
         lastContactsRequestKey = "";
-        if (page === "contacts") fetchServerContacts();
+        if (isContactsListingPage()) fetchServerContacts();
         if (page === "funnel") fetchServerFunnel();
         render();
       }),
@@ -2308,7 +2326,7 @@ export function createCRMController(model) {
         lastContactsRequestKey = "";
         closeModal();
         if (page === "funnel") fetchServerFunnel();
-        if (page === "contacts") {
+        if (isContactsListingPage()) {
           await fetchServerContacts(true);
         } else {
           render();
@@ -2351,7 +2369,10 @@ export function createCRMController(model) {
 
   function renderProfileModal(c) {
     const id = c.id;
-    const ps = state.payments.filter((p) => p.contactId === id);
+    const ps =
+      Array.isArray(c.payments) && c.payments.length > 0
+        ? c.payments
+        : state.payments.filter((p) => p.contactId === id);
     const optOutRec = c.optOutDetails || getActiveOptOutRec(state, id);
     const hasOptOut = !!(c.optOut || optOutRec);
     const optOutAt = optOutRec?.at || optOutRec?.data_hora;
@@ -2393,7 +2414,7 @@ export function createCRMController(model) {
   async function profile(id) {
     const shouldUseApi =
       typeof fetch === "function" &&
-      (page === "contacts" || isUuid(id) || serverContactCache.has(id));
+      (isContactsListingPage() || isUuid(id) || serverContactCache.has(id));
 
     if (shouldUseApi) {
       try {
@@ -2541,6 +2562,7 @@ export function createCRMController(model) {
           save();
           closeModal();
           if (page === "funnel") fetchServerFunnel();
+          if (isContactsListingPage()) await fetchServerContacts(true);
           render();
           renderProfileModal(updated);
           toast("Adesão formalizada sem lançamento financeiro antecipado.");
@@ -2690,7 +2712,7 @@ export function createCRMController(model) {
         if (isOptOut) {
           selectedContacts.delete(id);
           lastContactsRequestKey = "";
-          if (page === "contacts") await fetchServerContacts(true);
+          if (isContactsListingPage()) await fetchServerContacts(true);
         }
         closeModal();
         await profile(id);
@@ -2738,7 +2760,7 @@ export function createCRMController(model) {
         selectedContacts.delete(id);
         lastContactsRequestKey = "";
         closeModal();
-        if (page === "contacts") await fetchServerContacts(true);
+        if (isContactsListingPage()) await fetchServerContacts(true);
         await profile(id);
         toast("Opt-out registrado com sucesso.");
       },
@@ -2902,7 +2924,7 @@ export function createCRMController(model) {
     );
   }
   function enrollmentInfo(c) {
-    if (!D.enrolled(state, c)) return "";
+    if (!isEnrolled(c)) return "";
     const since = c.plan.adheredAt,
       days = since
         ? Math.max(0, Math.floor((Date.now() - Date.parse(since)) / 86400000))
@@ -3585,7 +3607,7 @@ export function createCRMController(model) {
     // A exportação filtrada considera todos os resultados do servidor. A
     // exportação selecionada envia apenas os IDs marcados, inclusive os que
     // foram escolhidos em outras páginas.
-    if (page === "contacts" && typeof fetch === "function") {
+    if (isContactsListingPage() && typeof fetch === "function") {
       try {
         const params = new URLSearchParams({
           export: "csv",
@@ -3651,7 +3673,7 @@ export function createCRMController(model) {
           c.funnel,
           D.STAGES[c.stage],
           c.plan?.status || "Potencial doador",
-          D.enrolled(state, c) ? "Sócio Inscrito" : "",
+          isEnrolled(c) ? "Sócio Inscrito" : "",
         ]),
       ]),
     );
@@ -3966,7 +3988,7 @@ export function createCRMController(model) {
           contactPage = 1;
           serverContacts = null;
           lastContactsRequestKey = "";
-          if (page === "contacts") fetchServerContacts();
+          if (isContactsListingPage()) fetchServerContacts();
           render();
           break;
         case "finance-tab":
@@ -3989,7 +4011,7 @@ export function createCRMController(model) {
           contactPage = 1;
           serverContacts = null;
           lastContactsRequestKey = "";
-          if (page === "contacts") fetchServerContacts();
+          if (isContactsListingPage()) fetchServerContacts();
           if (page === "funnel") fetchServerFunnel();
           render();
           break;
@@ -3997,14 +4019,14 @@ export function createCRMController(model) {
           contactPage--;
           serverContacts = null;
           lastContactsRequestKey = "";
-          if (page === "contacts") fetchServerContacts();
+          if (isContactsListingPage()) fetchServerContacts();
           render();
           break;
         case "next":
           contactPage++;
           serverContacts = null;
           lastContactsRequestKey = "";
-          if (page === "contacts") fetchServerContacts();
+          if (isContactsListingPage()) fetchServerContacts();
           render();
           break;
         case "list":
@@ -4141,7 +4163,7 @@ export function createCRMController(model) {
               lastContactsRequestKey = "";
               closeModal();
               if (page === "funnel") fetchServerFunnel();
-              if (page === "contacts") {
+              if (isContactsListingPage()) {
                 await fetchServerContacts(true);
               } else {
                 render();

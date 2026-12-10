@@ -29,13 +29,6 @@ function resolveExpectedHost(request: { headers: Headers; url: string }): string
   const host = request.headers.get("host")?.trim().toLowerCase();
   if (host) return host;
 
-  const forwardedHost = request.headers
-    .get("x-forwarded-host")
-    ?.split(",")[0]
-    ?.trim()
-    .toLowerCase();
-  if (forwardedHost) return forwardedHost;
-
   try {
     return new URL(request.url).host.toLowerCase();
   } catch {
@@ -43,10 +36,28 @@ function resolveExpectedHost(request: { headers: Headers; url: string }): string
   }
 }
 
+function isSameOriginUrl(rawUrl: string, expectedHost: string | null): boolean {
+  if (!expectedHost) return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+
+  return parsed.host.toLowerCase() === expectedHost;
+}
+
 /**
  * Defense-in-depth CSRF check for state-changing browser requests.
- * Rejects cross-origin `Origin` headers (including `"null"`) and explicit
- * `Sec-Fetch-Site: cross-site` headers on POST/PUT/PATCH/DELETE requests.
+ * Rejects explicit `Sec-Fetch-Site: cross-site`, cross-origin/invalid `Origin`
+ * (including `"null"`), and cross-origin/invalid `Referer` when `Origin` is
+ * absent, while allowing server-to-server calls that omit all three headers.
  */
 export function isCrossSiteMutation(request: {
   method: string;
@@ -61,23 +72,19 @@ export function isCrossSiteMutation(request: {
     return true;
   }
 
-  const origin = request.headers.get("origin")?.trim();
-  if (!origin) return false;
-  if (origin.toLowerCase() === "null") return true;
-
-  let originUrl: URL;
-  try {
-    originUrl = new URL(origin);
-  } catch {
-    return true;
+  const rawOrigin = request.headers.get("origin");
+  if (rawOrigin !== null) {
+    const origin = rawOrigin.trim();
+    if (!origin || origin.toLowerCase() === "null") return true;
+    return !isSameOriginUrl(origin, resolveExpectedHost(request));
   }
 
-  if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") {
-    return true;
+  const rawReferer = request.headers.get("referer");
+  if (rawReferer !== null) {
+    const referer = rawReferer.trim();
+    if (!referer) return true;
+    return !isSameOriginUrl(referer, resolveExpectedHost(request));
   }
 
-  const expectedHost = resolveExpectedHost(request);
-  if (!expectedHost) return true;
-
-  return originUrl.host.toLowerCase() !== expectedHost;
+  return false;
 }

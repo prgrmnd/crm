@@ -57,6 +57,47 @@ function makePostRequest(url: string, token: string, body: unknown) {
   });
 }
 
+async function cleanupTestRecords(
+  contactIds: string[],
+  suspensionIds: string[],
+  actorId: string,
+) {
+  const prisma = getPrismaClient();
+
+  // 1. Remover suspensões criadas no teste
+  if (suspensionIds.length > 0) {
+    await prisma.suspensaoPlano.deleteMany({
+      where: { id: { in: suspensionIds } },
+    });
+  }
+
+  // 2. Remover planos sem recebimentos (recebimentos é append-only)
+  if (contactIds.length > 0) {
+    await prisma.planoAdesao.deleteMany({
+      where: {
+        contatoId: { in: contactIds },
+        recebimentos: { none: {} },
+      },
+    });
+
+    // 3. Soft-delete de todos os contatos criados para não vazar em outras suítes
+    await prisma.contato.updateMany({
+      where: {
+        id: { in: contactIds },
+        excluidoEm: null,
+      },
+      data: { excluidoEm: new Date() },
+    });
+  }
+
+  // 4. Remover chaves de idempotência registradas no teste
+  if (actorId) {
+    await prisma.requisicaoIdempotente.deleteMany({
+      where: { usuarioId: actorId },
+    });
+  }
+}
+
 describe("Issue #44 [PB-018]: Integração PostgreSQL - Consulta de Doadores e tag dinâmica Sócio Inscrito", () => {
   let sessionToken = "";
   let actorId = "";
@@ -78,12 +119,30 @@ describe("Issue #44 [PB-018]: Integração PostgreSQL - Consulta de Doadores e t
   });
 
   after(async () => {
-    await getPrismaClient().$disconnect();
+    const prisma = getPrismaClient();
+    if (actorId) {
+      await prisma.requisicaoIdempotente.deleteMany({
+        where: { usuarioId: actorId },
+      });
+      await prisma.sessao.deleteMany({
+        where: { usuarioId: actorId },
+      });
+      await prisma.usuario.updateMany({
+        where: { id: actorId },
+        data: { ativo: false },
+      });
+    }
+    await prisma.$disconnect();
   });
 
-  async function criarContato(nome: string, batchTag: string, inbound = true) {
+  async function criarContato(
+    nome: string,
+    batchTag: string,
+    contactIds: string[],
+    inbound = true,
+  ) {
     const prisma = getPrismaClient();
-    return prisma.contato.create({
+    const created = await prisma.contato.create({
       data: {
         nome: `${nome} ${batchTag}`,
         tipoPessoa: "PF",
@@ -97,16 +156,39 @@ describe("Issue #44 [PB-018]: Integração PostgreSQL - Consulta de Doadores e t
         dataCadastro: new Date(),
       },
     });
+    contactIds.push(created.id);
+    return created;
   }
 
-  test("consulta dedicada de doadores no PostgreSQL, tag dinâmica Sócio Inscrito e remoção automática no primeiro pagamento", async () => {
+  test("consulta dedicada de doadores no PostgreSQL, tag dinâmica Sócio Inscrito e remoção automática no primeiro pagamento", async (t) => {
     const prisma = getPrismaClient();
+    const contactIds: string[] = [];
+    const suspensionIds: string[] = [];
+    t.after(async () => {
+      await cleanupTestRecords(contactIds, suspensionIds, actorId);
+    });
+
     const batchTag = `pb018-${randomUUID().slice(0, 8)}`;
 
-    const lead = await criarContato("Potencial", batchTag, true);
-    const doadorRecorrente = await criarContato("Maria Recorrente", batchTag, true);
-    const doadorPontual = await criarContato("Carlos Pontual", batchTag, false);
-    const doadorExcluido = await criarContato("Doador Removido", batchTag, true);
+    const lead = await criarContato("Potencial", batchTag, contactIds, true);
+    const doadorRecorrente = await criarContato(
+      "Maria Recorrente",
+      batchTag,
+      contactIds,
+      true,
+    );
+    const doadorPontual = await criarContato(
+      "Carlos Pontual",
+      batchTag,
+      contactIds,
+      false,
+    );
+    const doadorExcluido = await criarContato(
+      "Doador Removido",
+      batchTag,
+      contactIds,
+      true,
+    );
 
     // 1. Converte os doadores via rota oficial PB-019 (sem pagamento financeiro)
     const convRec = await convertContactRoute(
@@ -339,39 +421,104 @@ describe("Issue #44 [PB-018]: Integração PostgreSQL - Consulta de Doadores e t
     assert.equal(secondPaymentContact.totalReceived, 200.5);
   });
 
-  test("integração com suspensão ativa (PB-021) e rejeição de filtros contraditórios", async () => {
+  test("integração com fronteiras temporais de suspensão (PB-021) e rejeição de filtros contraditórios", async (t) => {
     const prisma = getPrismaClient();
+    const contactIds: string[] = [];
+    const suspensionIds: string[] = [];
+    t.after(async () => {
+      await cleanupTestRecords(contactIds, suspensionIds, actorId);
+    });
+
     const batchTag = `pb018-susp-${randomUUID().slice(0, 8)}`;
 
-    const doadorSuspenso = await criarContato("Ana Suspensa", batchTag, true);
-    const doadorAtivo = await criarContato("João Ativo", batchTag, true);
+    const doadorSuspenso = await criarContato(
+      "Ana Suspensa",
+      batchTag,
+      contactIds,
+      true,
+    );
+    const doadorSuspensoSemFim = await criarContato(
+      "Paula Indeterminada",
+      batchTag,
+      contactIds,
+      true,
+    );
+    const doadorSuspensaoEncerrada = await criarContato(
+      "Lucas Encerrada",
+      batchTag,
+      contactIds,
+      true,
+    );
+    const doadorSuspensaoFutura = await criarContato(
+      "Renata Futura",
+      batchTag,
+      contactIds,
+      true,
+    );
+    const doadorAtivo = await criarContato(
+      "João Ativo",
+      batchTag,
+      contactIds,
+      true,
+    );
 
-    const planoSuspenso = await prisma.planoAdesao.create({
-      data: {
-        contatoId: doadorSuspenso.id,
-        modalidade: "Recorrente",
-        valorPactuado: 90,
-        diaVencimento: 15,
-        dataAdesao: new Date(Date.now() - 86_400_000),
-      },
-    });
-    await prisma.suspensaoPlano.create({
+    const nowMs = Date.now();
+    const criarPlano = (contatoId: string) =>
+      prisma.planoAdesao.create({
+        data: {
+          contatoId,
+          modalidade: "Recorrente",
+          valorPactuado: 90,
+          diaVencimento: 15,
+          dataAdesao: new Date(nowMs - 86_400_000 * 30),
+        },
+      });
+
+    const planoSuspenso = await criarPlano(doadorSuspenso.id);
+    const planoSuspensoSemFim = await criarPlano(doadorSuspensoSemFim.id);
+    const planoEncerrada = await criarPlano(doadorSuspensaoEncerrada.id);
+    const planoFutura = await criarPlano(doadorSuspensaoFutura.id);
+    await criarPlano(doadorAtivo.id);
+
+    // Suspensão vigente com fim futuro: inicio_em <= now < fim_em -> Suspenso
+    const suspAtiva = await prisma.suspensaoPlano.create({
       data: {
         planoAdesaoId: planoSuspenso.id,
-        inicioEm: new Date(Date.now() - 3_600_000),
-        fimEm: new Date(Date.now() + 86_400_000 * 30),
+        inicioEm: new Date(nowMs - 3_600_000),
+        fimEm: new Date(nowMs + 86_400_000 * 30),
       },
     });
+    suspensionIds.push(suspAtiva.id);
 
-    await prisma.planoAdesao.create({
+    // Suspensão vigente por prazo indeterminado: inicio_em <= now, fim_em = null -> Suspenso
+    const suspSemFim = await prisma.suspensaoPlano.create({
       data: {
-        contatoId: doadorAtivo.id,
-        modalidade: "Recorrente",
-        valorPactuado: 90,
-        diaVencimento: 15,
-        dataAdesao: new Date(Date.now() - 86_400_000),
+        planoAdesaoId: planoSuspensoSemFim.id,
+        inicioEm: new Date(nowMs - 3_600_000),
+        fimEm: null,
       },
     });
+    suspensionIds.push(suspSemFim.id);
+
+    // Suspensão encerrada (fronteira fim_em <= now): deve permanecer Ativo
+    const suspEncerrada = await prisma.suspensaoPlano.create({
+      data: {
+        planoAdesaoId: planoEncerrada.id,
+        inicioEm: new Date(nowMs - 86_400_000 * 10),
+        fimEm: new Date(nowMs - 1_000),
+      },
+    });
+    suspensionIds.push(suspEncerrada.id);
+
+    // Suspensão agendada no futuro (fronteira inicio_em > now): deve permanecer Ativo
+    const suspFutura = await prisma.suspensaoPlano.create({
+      data: {
+        planoAdesaoId: planoFutura.id,
+        inicioEm: new Date(nowMs + 86_400_000),
+        fimEm: new Date(nowMs + 86_400_000 * 15),
+      },
+    });
+    suspensionIds.push(suspFutura.id);
 
     const resSuspenso = await listContactsRoute(
       makeGetRequest(
@@ -380,10 +527,15 @@ describe("Issue #44 [PB-018]: Integração PostgreSQL - Consulta de Doadores e t
       ),
     );
     const bodySuspenso = await resSuspenso.json();
-    assert.equal(bodySuspenso.total, 1);
-    assert.equal(bodySuspenso.contacts[0].id, doadorSuspenso.id);
-    assert.equal(bodySuspenso.contacts[0].plan.status, "Suspenso");
-    assert.equal(bodySuspenso.contacts[0].socioInscrito, true);
+    assert.equal(bodySuspenso.total, 2);
+    const suspensoIds = new Set(bodySuspenso.contacts.map((c: any) => c.id));
+    assert.ok(suspensoIds.has(doadorSuspenso.id));
+    assert.ok(suspensoIds.has(doadorSuspensoSemFim.id));
+    assert.ok(
+      bodySuspenso.contacts.every(
+        (c: any) => c.plan.status === "Suspenso" && c.socioInscrito === true,
+      ),
+    );
 
     const resAtivo = await listContactsRoute(
       makeGetRequest(
@@ -392,9 +544,12 @@ describe("Issue #44 [PB-018]: Integração PostgreSQL - Consulta de Doadores e t
       ),
     );
     const bodyAtivo = await resAtivo.json();
-    assert.equal(bodyAtivo.total, 1);
-    assert.equal(bodyAtivo.contacts[0].id, doadorAtivo.id);
-    assert.equal(bodyAtivo.contacts[0].plan.status, "Ativo");
+    assert.equal(bodyAtivo.total, 3);
+    const ativoIds = new Set(bodyAtivo.contacts.map((c: any) => c.id));
+    assert.ok(ativoIds.has(doadorAtivo.id));
+    assert.ok(ativoIds.has(doadorSuspensaoEncerrada.id));
+    assert.ok(ativoIds.has(doadorSuspensaoFutura.id));
+    assert.ok(bodyAtivo.contacts.every((c: any) => c.plan.status === "Ativo"));
 
     // Filtros contraditórios retornam lista vazia sem erro
     for (const query of [

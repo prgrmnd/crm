@@ -571,4 +571,272 @@ describe("Issue #44 [PB-018]: Interface da tela Doadores integrada ao servidor",
 
     model.dispose();
   });
+
+  test("tela Doadores suporta paginação no servidor e seleção em lote preservada entre páginas", async () => {
+    const requests: string[] = [];
+    const donors: Contact[] = Array.from({ length: 12 }, (_, idx) => ({
+      id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+      name: `Doador Pagina ${idx + 1}`,
+      email: `doador${idx + 1}@luz.example`,
+      phone: "86999887766",
+      document: "",
+      type: "PF",
+      origin: "Site",
+      funnel: "Inbound",
+      stage: 3,
+      owner: "admin",
+      ownerName: "Marina Costa",
+      version: 2,
+      created: "2026-01-10T10:00:00.000Z",
+      optOut: false,
+      socioInscrito: idx % 2 === 0,
+      receivedCount: idx % 2 === 0 ? 0 : 1,
+      totalReceived: idx % 2 === 0 ? 0 : 100,
+      plan: {
+        mode: "Recorrente",
+        amount: 100,
+        due: 10,
+        since: "2026-01-10",
+        status: "Ativo",
+      },
+      history: [],
+    }));
+
+    globalThis.fetch = (async (url: string) => {
+      if (url.includes("/api/auth/session")) {
+        return {
+          ok: true,
+          json: async () => ({
+            user: {
+              id: "admin",
+              name: "Marina Costa",
+              email: "marina@exemplo.com",
+              profile: "administrador",
+            },
+          }),
+        };
+      }
+      if (url.includes("/api/users")) {
+        return {
+          ok: true,
+          json: async () => ({
+            users: [
+              {
+                id: "admin",
+                name: "Marina Costa",
+                role: "Administrador",
+                active: true,
+              },
+            ],
+          }),
+        };
+      }
+      if (url.includes("/api/contacts")) {
+        requests.push(url);
+        const u = new URL(url, "http://localhost");
+        const page = Number(u.searchParams.get("page") || "1");
+        const pageSize = Number(u.searchParams.get("pageSize") || "10");
+        return {
+          ok: true,
+          json: async () => ({
+            contacts: donors.slice((page - 1) * pageSize, page * pageSize),
+            total: donors.length,
+            page,
+            pageSize,
+            totalPages: Math.ceil(donors.length / pageSize),
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    }) as any;
+
+    const model = createViewState(() => {});
+    createCRMController(model);
+    await new Promise((r) => setTimeout(r, 50));
+
+    model.dispatch(
+      model.view.find('[data-action="nav"][data-id="donors"]'),
+      "click",
+    );
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Seleciona primeiro doador da página 1
+    const firstCheckbox = model.view.find(
+      `[data-action="select-contact"][data-id="${donors[0].id}"]`,
+    );
+    assert.ok(firstCheckbox);
+    firstCheckbox.checked = true;
+    model.dispatch(firstCheckbox, "change");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.match(
+      model.view.find(".selection-count")?.textContent || "",
+      /1 selecionado/,
+    );
+
+    // Avança para página 2 e seleciona um doador da página 2
+    model.dispatch(model.view.find('[data-action="next"]'), "click");
+    await new Promise((r) => setTimeout(r, 50));
+    const page2Req = new URL(requests.at(-1)!, "http://localhost");
+    assert.equal(page2Req.searchParams.get("tab"), "donors");
+    assert.equal(page2Req.searchParams.get("page"), "2");
+
+    const page2Checkbox = model.view.find(
+      `[data-action="select-contact"][data-id="${donors[10].id}"]`,
+    );
+    assert.ok(page2Checkbox);
+    page2Checkbox.checked = true;
+    model.dispatch(page2Checkbox, "change");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.match(
+      model.view.find(".selection-count")?.textContent || "",
+      /2 selecionados/,
+    );
+
+    // Selecionar todos do filtro consulta a API com tab=donors&pageSize=1000
+    const selectFiltered = model.view.find('[data-action="select-filtered"]');
+    assert.ok(selectFiltered);
+    selectFiltered.checked = true;
+    model.dispatch(selectFiltered, "change");
+    await new Promise((r) => setTimeout(r, 50));
+
+    const filteredReq = new URL(requests.at(-1)!, "http://localhost");
+    assert.equal(filteredReq.searchParams.get("tab"), "donors");
+    assert.equal(filteredReq.searchParams.get("pageSize"), "1000");
+    assert.match(
+      model.view.find(".selection-count")?.textContent || "",
+      /12 selecionados/,
+    );
+
+    model.dispose();
+  });
+
+  test("logout e navigate invalidam requisições em voo da tela Doadores sem repovoar dados autenticados", async () => {
+    const pendingResolvers: Array<(value: any) => void> = [];
+    const secretDonorName = "Doador Confidencial Pós-Logout";
+    const secretDonor: Contact = {
+      id: randomUUID(),
+      name: secretDonorName,
+      email: "sigilo@luz.example",
+      phone: "86999887766",
+      document: "",
+      type: "PF",
+      origin: "Site",
+      funnel: "Inbound",
+      stage: 3,
+      owner: "admin",
+      ownerName: "Marina Costa",
+      version: 1,
+      created: "2026-01-10T10:00:00.000Z",
+      optOut: false,
+      socioInscrito: true,
+      receivedCount: 0,
+      totalReceived: 0,
+      plan: {
+        mode: "Pontual",
+        amount: 300,
+        due: null,
+        since: "2026-01-10",
+        status: "Ativo",
+      },
+      history: [],
+    };
+
+    globalThis.fetch = (async (url: string) => {
+      if (url.includes("/api/auth/session")) {
+        return {
+          ok: true,
+          json: async () => ({
+            user: {
+              id: "admin",
+              name: "Marina Costa",
+              email: "marina@exemplo.com",
+              profile: "administrador",
+            },
+          }),
+        };
+      }
+      if (url.includes("/api/auth/logout")) {
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+      if (url.includes("/api/users")) {
+        return { ok: true, json: async () => ({ users: [] }) };
+      }
+      if (url.includes("/api/contacts")) {
+        return new Promise((resolve) => {
+          pendingResolvers.push(resolve);
+        });
+      }
+      return { ok: false, status: 404 };
+    }) as any;
+
+    const model = createViewState(() => {});
+    createCRMController(model);
+    await new Promise((r) => setTimeout(r, 50));
+
+    // 1. Dispara navegação para Doadores (deixando a requisição em voo) e muda para Dashboard
+    model.dispatch(
+      model.view.find('[data-action="nav"][data-id="donors"]'),
+      "click",
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const resolveNavRace = pendingResolvers.shift();
+    assert.ok(resolveNavRace, "Requisição de doadores deve estar em voo");
+
+    model.dispatch(
+      model.view.find('[data-action="nav"][data-id="dashboard"]'),
+      "click",
+    );
+    resolveNavRace({
+      ok: true,
+      json: async () => ({
+        contacts: [secretDonor],
+        total: 1,
+        page: 1,
+        pageSize: 10,
+        totalPages: 1,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.doesNotMatch(
+      model.view.find("#app")?.textContent || "",
+      new RegExp(secretDonorName),
+    );
+
+    // 2. Dispara navegação para Doadores novamente e realiza logout com a requisição ainda pendente
+    model.dispatch(
+      model.view.find('[data-action="nav"][data-id="donors"]'),
+      "click",
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const resolveLogoutRace = pendingResolvers.shift();
+    assert.ok(resolveLogoutRace, "Requisição de doadores deve estar em voo");
+
+    model.dispatch(model.view.find('[data-action="logout"]'), "click");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(model.view.find("#auth-form"), "Tela de login deve estar visível após logout");
+
+    // Resolve a requisição antiga após o logout -> não deve renderizar nem repovoar estado
+    resolveLogoutRace({
+      ok: true,
+      json: async () => ({
+        contacts: [secretDonor],
+        total: 1,
+        page: 1,
+        pageSize: 10,
+        totalPages: 1,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.ok(
+      model.view.find("#auth-form"),
+      "Tela de login deve permanecer intacta após resolução tardia",
+    );
+    assert.doesNotMatch(
+      model.view.find("#app")?.textContent || "",
+      new RegExp(secretDonorName),
+    );
+
+    model.dispose();
+  });
 });

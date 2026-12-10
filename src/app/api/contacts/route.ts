@@ -25,6 +25,14 @@ function positiveInt(value: string | null, fallback: number) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function parseOptionalBoolean(value: string | null): boolean | undefined {
+  if (value === null || value === "") return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (["true", "1", "yes", "sim"].includes(normalized)) return true;
+  if (["false", "0", "no", "nao", "não"].includes(normalized)) return false;
+  return undefined;
+}
+
 function resolveCorrelationId(request: NextRequest): string {
   const requested = request.headers?.get?.("x-correlation-id");
   return requested && STRICT_UUID_REGEX.test(requested)
@@ -61,6 +69,16 @@ export async function GET(request: NextRequest) {
     10,
   );
   const tab = searchParams.get("tab") || searchParams.get("category") || "all";
+  const donorsOnly =
+    parseOptionalBoolean(
+      searchParams.get("donorsOnly") ?? searchParams.get("donor"),
+    ) === true
+      ? true
+      : undefined;
+  const enrolled = parseOptionalBoolean(
+    searchParams.get("enrolled") ?? searchParams.get("socioInscrito"),
+  );
+  const mode = searchParams.get("mode") || searchParams.get("modalidade") || "";
   const q = searchParams.get("q") || "";
   const origin = searchParams.get("origin") || "";
   const owner = searchParams.get("owner") || "";
@@ -78,6 +96,9 @@ export async function GET(request: NextRequest) {
     page,
     pageSize,
     tab,
+    donorsOnly,
+    enrolled,
+    mode,
     q,
     origin,
     owner,
@@ -89,10 +110,8 @@ export async function GET(request: NextRequest) {
   };
 
   // Quando DATABASE_URL está configurada, PostgreSQL é a única fonte de verdade
-  // para contatos/potenciais (inclusive quando a tabela estiver vazia — empty state real).
-  // Apenas a aba "donors" mantém fallback de demonstração até a entrega de PB-060/PB-061.
-  const isDonorsTab = tab === "donors" || tab === "Doadores";
-  if (process.env.DATABASE_URL && !isDonorsTab) {
+  // para contatos, potenciais e doadores (incluindo cálculo dinâmico de Sócio Inscrito).
+  if (process.env.DATABASE_URL) {
     try {
       const prisma = getPrismaClient();
       if (isExport) {

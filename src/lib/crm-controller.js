@@ -204,6 +204,7 @@ export function createCRMController(model) {
     activeProfileContact = null,
     serverContactCache = new Map(),
     currentContactsReqId = 0,
+    currentAdherenceReqId = 0,
     lastContactsRequestKey = "",
     lastActivity = Date.now(),
     lastSessionTouch = 0;
@@ -491,6 +492,7 @@ export function createCRMController(model) {
     contactsLoading = false;
     contactsError = null;
     currentContactsReqId++;
+    currentAdherenceReqId++;
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelLoading = false;
@@ -535,6 +537,7 @@ export function createCRMController(model) {
     contactsLoading = false;
     contactsError = null;
     currentContactsReqId++;
+    currentAdherenceReqId++;
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelError = null;
@@ -2148,6 +2151,7 @@ export function createCRMController(model) {
   }
   let returnFocus;
   function closeModal() {
+    currentAdherenceReqId++;
     const m = $("#modal");
     if (m.open) m.close();
     m.markup = "";
@@ -2606,13 +2610,111 @@ export function createCRMController(model) {
     };
   }
   function adherence(id) {
-    const c = state.contacts.find((c) => c.id === id);
+    const c = findContactById(id);
+    if (!c || !c.plan) {
+      throw Error("Este contato não possui plano de adesão confirmado.");
+    }
+    const canUseServerPdf =
+      typeof fetch === "function" &&
+      (isUuid(c.id) || serverContactCache.has(c.id));
+    const receiptFile = c.plan.receiptFile;
+    const integrityNote = receiptFile
+      ? `<p class="muted" style="font-size:11px;margin-top:8px">Arquivo registrado: <code>${esc(receiptFile.nomeOriginal)}</code> · SHA-256: <code>${esc(String(receiptFile.hashSha256 || "").slice(0, 16))}…</code></p>`
+      : "";
     modal(
       "Comprovante de adesão",
-      `<div class="receipt">${brand()}<div class="eyebrow">Cuidar, contribuir, transformar</div><h2>Compromisso de contribuição</h2><p>${esc(c.name)} · ${esc(c.email || c.phone)}</p><strong class="amount">${money(c.plan.amount)}</strong><dl class="details"><div><dt>Modalidade</dt><dd>${c.plan.mode}</dd></div><div><dt>Adesão</dt><dd>${monthLabel(c.plan.since)}</dd></div><div><dt>Vencimento</dt><dd>${c.plan.due ? "Todo dia " + c.plan.due : "Contribuição única"}</dd></div><div><dt>Situação</dt><dd>${c.plan.status}</dd></div></dl><p>Obrigado por caminhar com a Luz da Esperança.</p><small>Comprovante de adesão · Não representa confirmação de pagamento.</small></div>`,
+      `<div class="receipt">${brand()}<div class="eyebrow">Cuidar, contribuir, transformar</div><h2>Compromisso de contribuição</h2><p>${esc(c.name)} · ${esc(c.type || "PF")}${c.document ? " · " + esc(c.document) : ""}</p><p>${esc(c.email || c.phone || "Sem contato informado")}</p><strong class="amount">${money(c.plan.amount)}</strong><dl class="details"><div><dt>Modalidade</dt><dd>${esc(c.plan.mode)}</dd></div><div><dt>Adesão</dt><dd>${monthLabel(c.plan.since)}</dd></div><div><dt>Vencimento</dt><dd>${c.plan.due ? "Todo dia " + c.plan.due : "Contribuição única"}</dd></div><div><dt>Situação</dt><dd>${esc(c.plan.status)}</dd></div></dl><p>Obrigado por caminhar com a Luz da Esperança.</p><small>Aviso legal: este termo de adesão institucional não comprova liquidação financeira de doação.</small>${integrityNote}</div>`,
       button("Fechar", "close") +
-      button("Imprimir / salvar PDF", "print", "", "", "download"),
+        (canUseServerPdf
+          ? button("Imprimir", "print", "", "secondary") +
+            button(
+              "Baixar comprovante PDF",
+              "download-adherence-pdf",
+              c.id,
+              "",
+              "download",
+            )
+          : button("Imprimir / salvar PDF", "print", "", "", "download")),
     );
+  }
+  async function downloadAdherencePdf(id) {
+    const c = findContactById(id);
+    if (!c || !c.plan) {
+      toast("Este contato não possui plano de adesão confirmado.", "error");
+      return;
+    }
+    if (typeof fetch !== "function") {
+      window.print();
+      return;
+    }
+    const reqId = ++currentAdherenceReqId;
+    try {
+      const genRes = await fetch(`/api/contacts/${id}/comprovante-adesao`, {
+        method: "POST",
+        headers: {
+          "Idempotency-Key": generateIdempotencyKey(),
+        },
+        cache: "no-store",
+      });
+      if (!user || reqId !== currentAdherenceReqId) return;
+      if (genRes.status === 401) {
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      const meta = await genRes.json().catch(() => ({}));
+      if (!user || reqId !== currentAdherenceReqId) return;
+      if (!genRes.ok || !meta.arquivo) {
+        toast(
+          meta.error || "Não foi possível gerar o comprovante de adesão em PDF.",
+          "error",
+        );
+        return;
+      }
+
+      const updatedPlan = { ...c.plan, receiptFile: meta.arquivo };
+      const updatedContact = { ...c, plan: updatedPlan };
+      serverContactCache.set(id, updatedContact);
+      if (activeProfileContact && activeProfileContact.id === id) {
+        activeProfileContact = updatedContact;
+      }
+      if (Array.isArray(serverContacts)) {
+        const idx = serverContacts.findIndex((x) => x.id === id);
+        if (idx >= 0) serverContacts[idx] = updatedContact;
+      }
+
+      const pdfRes = await fetch(`/api/contacts/${id}/comprovante-adesao`, {
+        cache: "no-store",
+      });
+      if (!user || reqId !== currentAdherenceReqId) return;
+      if (pdfRes.status === 401) {
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      if (!pdfRes.ok) {
+        const errData = await pdfRes.json().catch(() => ({}));
+        toast(
+          errData.error || "Não foi possível baixar o PDF do comprovante de adesão.",
+          "error",
+        );
+        return;
+      }
+      const pdfBytes = await pdfRes.arrayBuffer();
+      if (!user || reqId !== currentAdherenceReqId) return;
+
+      download(
+        meta.arquivo.nomeOriginal || "comprovante-adesao.pdf",
+        pdfBytes,
+        "application/pdf",
+      );
+      adherence(id);
+      toast("Comprovante institucional de adesão gerado e baixado em PDF.");
+    } catch (err) {
+      if (!user || reqId !== currentAdherenceReqId) return;
+      toast(
+        err?.message || "Não foi possível baixar o comprovante de adesão.",
+        "error",
+      );
+    }
   }
   function interactionForm(id) {
     const nowLocal = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
@@ -3796,6 +3898,9 @@ export function createCRMController(model) {
         case "adherence":
           adherence(id);
           break;
+        case "download-adherence-pdf":
+          downloadAdherencePdf(id);
+          break;
         case "interaction":
           interactionForm(id);
           break;
@@ -4422,7 +4527,11 @@ export function createCRMController(model) {
     emailComposeForm(draft);
   }
 
+  $("#modal").on("cancel", () => {
+    currentAdherenceReqId++;
+  });
   $("#modal").on("close", () => {
+    currentAdherenceReqId++;
     if (!$("#modal").open && user && ["contacts", "donors"].includes(page))
       render();
   });

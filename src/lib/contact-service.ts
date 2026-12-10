@@ -2,6 +2,7 @@ import type { Prisma } from "@/generated/prisma/client.ts";
 import type { AuthenticatedUser } from "@/lib/auth-service.ts";
 import { recordAuditEvent } from "@/lib/audit-service.ts";
 import type {
+  AdhesionReceiptFile,
   CanDeleteContactResult,
   Contact,
   ContactOptOutDetails,
@@ -276,6 +277,25 @@ function summarizeRecebimentosRows(rows: any[] | undefined): DatabasePaymentSumm
   return { count, total: Math.round(total * 100) / 100 };
 }
 
+function mapDatabaseArquivoToReceiptFile(
+  arquivo: any,
+): AdhesionReceiptFile | null {
+  if (!arquivo) return null;
+  return {
+    id: arquivo.id,
+    nomeOriginal: arquivo.nomeOriginal,
+    mimeType: arquivo.mimeType,
+    tamanhoBytes: Number(arquivo.tamanhoBytes),
+    caminho: arquivo.caminho,
+    hashSha256: arquivo.hashSha256,
+    categoria: arquivo.categoria,
+    criadoEm:
+      arquivo.criadoEm instanceof Date
+        ? arquivo.criadoEm.toISOString()
+        : String(arquivo.criadoEm),
+  };
+}
+
 function mapDatabasePlanToDonationPlan(plan: any): DonationPlan | undefined {
   if (!plan) return undefined;
   const amount = toNumericAmount(plan.valorPactuado);
@@ -286,12 +306,16 @@ function mapDatabasePlanToDonationPlan(plan: any): DonationPlan | undefined {
   const hasActiveSuspension =
     Array.isArray(plan.suspensoes) && plan.suspensoes.length > 0;
   return {
+    ...(plan.id ? { id: plan.id } : {}),
     mode: plan.modalidade === "Pontual" ? "Pontual" : "Recorrente",
     amount,
     due: plan.diaVencimento ?? null,
     since: date.slice(0, 10),
     adheredAt: date,
     status: hasActiveSuspension ? "Suspenso" : "Ativo",
+    ...(plan.comprovanteArquivo !== undefined
+      ? { receiptFile: mapDatabaseArquivoToReceiptFile(plan.comprovanteArquivo) }
+      : {}),
   };
 }
 
@@ -830,6 +854,7 @@ export async function queryContactsFromDatabase(
       planosAdesao: {
         orderBy: { criadoEm: "desc" },
         include: {
+          comprovanteArquivo: true,
           suspensoes: {
             where: activeSuspensionWhere,
             select: { id: true },
@@ -1240,6 +1265,7 @@ export async function updateContactInDatabase(
       planosAdesao: {
         orderBy: { criadoEm: "desc" },
         include: {
+          comprovanteArquivo: true,
           suspensoes: {
             where: {
               inicioEm: { lte: now },
@@ -1317,6 +1343,7 @@ export async function getContact360FromDatabase(
       planosAdesao: {
         orderBy: { criadoEm: "desc" },
         include: {
+          comprovanteArquivo: true,
           suspensoes: {
             where: {
               inicioEm: { lte: now },

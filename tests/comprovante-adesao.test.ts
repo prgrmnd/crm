@@ -63,7 +63,7 @@ describe("Issue #46 [PB-020]: Geração de PDF institucional e storage seguro", 
         uf: "PI",
       },
       contato: {
-        nome: "João da Conceição (Filho) \\ Teste",
+        nome: "João da Conceição (Filho) \\ Teste".normalize("NFD"),
         tipoPessoa: "PF",
         documento: "52998224725",
         email: "joao.conceicao@luz.example",
@@ -589,6 +589,148 @@ describe("Issue #46 [PB-020]: Interface de emissão e download do Comprovante de
 
     assert.equal(downloadCount, 1, "Download não deve ocorrer após logout");
     assert.ok(model.view.find("#auth-form"), "Tela de login deve permanecer ativa");
+
+    URL.createObjectURL = originalCreateObjectURL;
+    URL.revokeObjectURL = originalRevokeObjectURL;
+    model.dispose();
+  });
+
+  test("fechamento nativo do dialog via ESC (cancel/close) invalida download de PDF em voo", async () => {
+    const donorId = randomUUID();
+    const fileId = randomUUID();
+    const deferredPosts: Array<(res: any) => void> = [];
+
+    const donor: Contact = {
+      id: donorId,
+      name: "Doador ESC",
+      email: "esc@luz.example",
+      phone: "86999887766",
+      document: "",
+      type: "PF",
+      origin: "Site",
+      funnel: "Inbound",
+      stage: 3,
+      owner: "admin",
+      ownerName: "Marina Costa",
+      version: 1,
+      created: "2026-12-09T12:00:00.000Z",
+      optOut: false,
+      socioInscrito: true,
+      receivedCount: 0,
+      totalReceived: 0,
+      plan: {
+        mode: "Pontual",
+        amount: 50,
+        due: null,
+        since: "2026-12-09",
+        status: "Ativo",
+        receiptFile: null,
+      },
+      payments: [],
+      history: [],
+    };
+
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      const method = (init?.method || "GET").toUpperCase();
+      if (url.includes("/api/auth/session")) {
+        return {
+          ok: true,
+          json: async () => ({
+            user: {
+              id: "admin",
+              name: "Marina Costa",
+              email: "marina@exemplo.com",
+              profile: "administrador",
+            },
+          }),
+        };
+      }
+      if (url.includes("/api/users")) {
+        return { ok: true, json: async () => ({ users: [] }) };
+      }
+      if (url.includes(`/api/contacts/${donorId}/comprovante-adesao`) && method === "POST") {
+        return new Promise((resolve) => {
+          deferredPosts.push(resolve);
+        });
+      }
+      if (url.includes(`/api/contacts/${donorId}`)) {
+        return { ok: true, json: async () => ({ contact: donor }) };
+      }
+      if (url.includes("/api/contacts")) {
+        return {
+          ok: true,
+          json: async () => ({
+            contacts: [donor],
+            total: 1,
+            page: 1,
+            pageSize: 10,
+            totalPages: 1,
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    }) as any;
+
+    let downloadCount = 0;
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = (() => {
+      downloadCount++;
+      return "blob:esc-pdf";
+    }) as any;
+    URL.revokeObjectURL = (() => {}) as any;
+
+    const model = createViewState(() => {});
+    createCRMController(model);
+    await new Promise((r) => setTimeout(r, 50));
+
+    model.dispatch(model.view.find('[data-action="nav"][data-id="donors"]'), "click");
+    await new Promise((r) => setTimeout(r, 50));
+    model.dispatch(
+      model.view.find(`[data-action="profile"][data-id="${donorId}"]`),
+      "click",
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    model.dispatch(
+      model.view.find(`[data-action="adherence"][data-id="${donorId}"]`),
+      "click",
+    );
+    await new Promise((r) => setTimeout(r, 30));
+
+    model.dispatch(
+      model.view.find(`[data-action="download-adherence-pdf"][data-id="${donorId}"]`),
+      "click",
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const resolveInFlight = deferredPosts.shift();
+    assert.ok(resolveInFlight);
+
+    // Simula fechamento nativo via ESC (eventos cancel/close no <dialog id="modal">)
+    const modalEl = model.view.find("#modal");
+    assert.ok(modalEl);
+    model.dispatch(modalEl, "cancel");
+    model.dispatch(modalEl, "close");
+
+    resolveInFlight({
+      ok: true,
+      status: 201,
+      json: async () => ({
+        arquivo: {
+          id: fileId,
+          nomeOriginal: "comprovante-adesao-esc.pdf",
+          mimeType: "application/pdf",
+          tamanhoBytes: 100,
+          caminho: `comprovantes-adesao/plan/${fileId}.pdf`,
+          hashSha256: "a".repeat(64),
+          categoria: "comprovante_adesao",
+          criadoEm: "2026-12-10T12:00:00.000Z",
+        },
+        alreadyGenerated: false,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(downloadCount, 0, "Download não deve disparar após fechamento via ESC");
 
     URL.createObjectURL = originalCreateObjectURL;
     URL.revokeObjectURL = originalRevokeObjectURL;

@@ -4527,7 +4527,11 @@ export function createCRMController(model) {
     emailComposeForm(draft);
   }
 
+  $("#modal").on("cancel", () => {
+    currentAdherenceReqId++;
+  });
   $("#modal").on("close", () => {
+    currentAdherenceReqId++;
     if (!$("#modal").open && user && ["contacts", "donors"].includes(page))
       render();
   });

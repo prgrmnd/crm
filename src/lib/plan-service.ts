@@ -130,6 +130,18 @@ export async function convertContactToDonor(
       );
     }
 
+    const activeLoss = await tx.episodioPerda.findFirst({
+      where: { contatoId: id, encerradoEm: null },
+      select: { id: true },
+    });
+    if (activeLoss) {
+      throw new PlanServiceError(
+        409,
+        "Retome a cadência antes de converter em doador.",
+        "OUTSIDE_CADENCE",
+      );
+    }
+
     const existingPlan = await tx.planoAdesao.findFirst({
       where: { contatoId: id },
     });

@@ -112,6 +112,9 @@ test("painel mostra a etapa de captação registrada na saída em desktop e mobi
     await page.route("**/api/users?*", (route) =>
       route.fulfill({ json: { users: [] } }),
     );
+    await page.route("**/api/contacts?tab=perdas&*", (route) =>
+      route.fulfill({ json: { contacts: [], totalPages: 1 } }),
+    );
     await page.goto(browserUrl);
     await page.locator('[data-action="nav"][data-id="losses"]').click();
 

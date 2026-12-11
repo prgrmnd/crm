@@ -327,12 +327,16 @@ export function createCRMController(model) {
     }
     if (page === "funnel") render();
   }
-  async function moveOnServer(id, stage, note = "") {
+  async function moveOnServer(id, stage, note, idempotencyKey) {
     const current = serverFunnel?.find((c) => c.id === id);
     if (!current) throw Error("Contato não encontrado no funil.");
     const res = await fetch(`/api/contacts/${id}/etapa`, {
       method: "PATCH",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        // PB-013: a mesma chave em reenvios do mesmo modal evita evento duplicado.
+        "Idempotency-Key": idempotencyKey,
+      },
       body: JSON.stringify({ stage, version: current.version, note }),
     });
     const data = await res.json().catch(() => ({}));
@@ -2473,6 +2477,9 @@ export function createCRMController(model) {
   function moveForm(id, targetStage) {
     const c = funnelContact(id);
     if (!c) throw Error("Contato não encontrado.");
+    const onServer =
+      serverFunnel !== null && serverFunnel.some((x) => x.id === id);
+    const idempotencyKey = onServer ? generateIdempotencyKey() : "";
     formModal(
       "Um novo passo no relacionamento",
       `<p class="muted" style="margin-bottom:20px">${esc(c.name)}</p>${selectField(
@@ -2480,11 +2487,16 @@ export function createCRMController(model) {
         "stage",
         D.STAGES.map((s, i) => [i, s]),
         Number.isInteger(targetStage) ? targetStage : c.stage,
-      )}<div class="field"><label for="f-note">Anotações da mudança</label><textarea id="f-note" name="note" placeholder="O que motivou este novo passo?" maxlength="1500"></textarea></div>`,
+      )}<div class="field"><label for="f-note">Anotações da mudança${onServer ? " *" : ""}</label><textarea id="f-note" name="note" placeholder="O que motivou este novo passo?" maxlength="1500" ${onServer ? "required" : ""}></textarea></div>`,
       async (d) => {
-        if (serverFunnel !== null && serverFunnel.some((x) => x.id === id)) {
+        if (onServer) {
+          if (!String(d.note || "").trim())
+            throw Error("Descreva o que motivou a mudança de etapa.");
           try {
-            if (!(await moveOnServer(id, Number(d.stage), d.note))) return;
+            if (
+              !(await moveOnServer(id, Number(d.stage), d.note, idempotencyKey))
+            )
+              return;
           } catch (err) {
             // Conflito de concorrência: o quadro já foi recarregado.
             if (err.status !== 409) throw err;

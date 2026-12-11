@@ -3,6 +3,12 @@ import crypto from "node:crypto";
 import argon2 from "argon2";
 import { getPrismaClient } from "@/lib/prisma.ts";
 import { recordAuditEvent } from "@/lib/audit-service.ts";
+import {
+  JANELA_RATE_LIMIT_MS,
+  LIMITE_TENTATIVAS_REDEFINICAO,
+  permitirTentativaPorChave,
+} from "@/lib/rate-limit.ts";
+import { getTrustedClientIp } from "@/lib/request-security.ts";
 
 const TOKEN_SHA256 = /^[0-9a-f]{64}$/;
 
@@ -68,6 +74,22 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(
       { valid: false, error: "Token de recuperação inválido." },
       { status: 400 },
+    );
+  }
+
+  const clientIp = getTrustedClientIp(request.headers) ?? "127.0.0.1";
+  const rateCheck = permitirTentativaPorChave(
+    `redefinir:get:ip:${clientIp}`,
+    LIMITE_TENTATIVAS_REDEFINICAO,
+    JANELA_RATE_LIMIT_MS,
+  );
+  if (!rateCheck.permitido) {
+    return NextResponse.json(
+      { valid: false, error: "Muitas tentativas. Aguarde antes de tentar novamente." },
+      {
+        status: 429,
+        headers: { "retry-after": String(rateCheck.retryAfterSeconds) },
+      },
     );
   }
 
@@ -140,6 +162,22 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: validacao.erro }, { status: 400 });
   }
   const novaSenha = senha as string;
+
+  const clientIp = getTrustedClientIp(request.headers) ?? "127.0.0.1";
+  const rateCheck = permitirTentativaPorChave(
+    `redefinir:post:ip:${clientIp}`,
+    LIMITE_TENTATIVAS_REDEFINICAO,
+    JANELA_RATE_LIMIT_MS,
+  );
+  if (!rateCheck.permitido) {
+    return NextResponse.json(
+      { error: "Muitas tentativas. Aguarde antes de tentar novamente." },
+      {
+        status: 429,
+        headers: { "retry-after": String(rateCheck.retryAfterSeconds) },
+      },
+    );
+  }
 
   try {
     const prisma = getPrismaClient();

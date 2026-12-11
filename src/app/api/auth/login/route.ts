@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   authenticate,
+  revokeSession,
   SESSION_COOKIE,
   SESSION_IDLE_LIMIT_MS,
 } from "@/lib/auth-service.ts";
@@ -53,6 +54,11 @@ export async function POST(request: NextRequest) {
         response.headers.set("retry-after", String(result.retryAfter));
       }
       return response;
+    }
+
+    const existingToken = request.cookies.get(SESSION_COOKIE)?.value;
+    if (existingToken && existingToken !== result.token) {
+      await revokeSession(existingToken).catch(() => {});
     }
 
     const response = NextResponse.json({ user: result.user });

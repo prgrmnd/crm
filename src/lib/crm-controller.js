@@ -482,6 +482,7 @@ export function createCRMController(model) {
   }
   function logout(message) {
     const hadSession = Boolean(user);
+    const isServerUser = Boolean(user && isUuid(user.id));
     selectedContacts.clear();
     serverContacts = null;
     serverTotal = null;
@@ -499,6 +500,12 @@ export function createCRMController(model) {
     funnelError = null;
     currentFunnelReqId++;
     user = null;
+    if (isServerUser) {
+      state = D.createEmptyState();
+      try {
+        localStorage.removeItem(KEY);
+      } catch {}
+    }
     closeModal();
     render();
     if (message) toast(message);
@@ -3680,7 +3687,7 @@ export function createCRMController(model) {
               (v) =>
                 '"' +
                 String(v ?? "")
-                  .replace(/^[=+@-]/, "'$&")
+                  .replace(/^(?:[\t\r\n ]*[=+\-@]|[\t\r])/, "'$&")
                   .replace(/"/g, '""') +
                 '"',
             )

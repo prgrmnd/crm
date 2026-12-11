@@ -54,6 +54,8 @@ export interface DonationPlan {
 }
 
 export interface CadenceExit {
+  episodeId?: string;
+  captureStageName?: string;
   reason: string;
   note: string;
   date: string;

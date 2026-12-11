@@ -162,3 +162,101 @@ test("painel mostra a etapa de captação registrada na saída em desktop e mobi
     await browser.close();
   }
 });
+
+test("opera o ciclo de perdas pela interface com Next e PostgreSQL reais", {
+  skip: !process.env.DATABASE_URL_TEST,
+  timeout: 45000,
+}, async (t) => {
+  if (!process.env.CRM_BROWSER_URL) {
+    assert.equal(process.env.DATABASE_URL, process.env.DATABASE_URL_TEST,
+      "O servidor Next do teste deve usar o PostgreSQL de teste.");
+  }
+  const { createLossFixture } = await import("./helpers/loss-fixture.mjs");
+  const { nextLossCivilDate } = await import("../src/lib/loss-dates.mjs");
+  const fixture = await createLossFixture(t);
+  const originalHistory = await fixture.history();
+  const browserUrl = process.env.CRM_BROWSER_URL || (await startServer(t));
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_PATH || (process.platform === "win32"
+      ? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+      : undefined),
+  });
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    await context.addCookies([{ name: "luz_crm_session", value: fixture.token, url: browserUrl }]);
+    const page = await context.newPage();
+    const lossesNav = page.locator('[data-action="nav"][data-id="losses"]');
+    const board = page.locator(".losses-kanban");
+    const lossCard = board.getByRole("button", {
+      name: `Ver detalhes de ${fixture.contactName}. Última etapa de captação: Reconhecimento do problema`,
+    });
+    const dialog = page.getByRole("dialog");
+    const openLossProfile = async () => {
+      await lossCard.focus();
+      await lossCard.press("Enter");
+      await dialog.getByRole("heading", { name: fixture.contactName }).waitFor();
+    };
+    const waitForProfile = () => dialog.getByRole("heading", { name: fixture.contactName }).waitFor();
+    const closeProfile = () => page.keyboard.press("Escape");
+
+    await page.goto(browserUrl);
+    await page.locator(`[data-action="profile"][data-id="${fixture.contactId}"]`).first().click();
+    await waitForProfile();
+    await dialog.getByRole("button", { name: "Registrar perda" }).click();
+    await dialog.locator('select[name="reason"]').selectOption("Sem retorno");
+    await page.route(`**/api/contacts/${fixture.contactId}/perdas`, (route) =>
+      route.fulfill({ status: 503, json: { error: "Falha temporária de teste." } }), { times: 1 });
+    await dialog.getByRole("button", { name: "Confirmar saída" }).click();
+    await dialog.getByText("Falha temporária de teste.").waitFor();
+    assert.equal((await fixture.episodes()).length, 0);
+    await dialog.getByRole("button", { name: "Confirmar saída" }).click();
+    await waitForProfile();
+    await closeProfile();
+    await lossesNav.click();
+    await lossCard.waitFor();
+    assert.equal(await board.locator(".column:visible").count(), 5);
+
+    await page.reload();
+    await lossesNav.click();
+    await lossCard.waitFor();
+    await page.setViewportSize({ width: 390, height: 900 });
+    await lossCard.waitFor();
+    assert.equal(await board.locator(".column:visible").count(), 5);
+    await page.locator('select[name="lossReason"]').selectOption("Outros");
+    await lossCard.waitFor({ state: "detached" });
+    await page.locator('select[name="lossReason"]').selectOption("Sem retorno");
+    await openLossProfile();
+    await dialog.getByRole("button", { name: "Mover etapa de perdas" }).click();
+    await dialog.locator('select[name="lossStage"]').selectOption("2");
+    const input = dialog.locator('input[name="followUpDate"]');
+    assert.equal(await input.getAttribute("min"), nextLossCivilDate());
+    await input.fill(nextLossCivilDate());
+    await dialog.getByRole("button", { name: "Salvar etapa" }).click();
+    await waitForProfile();
+    await dialog.getByText(/Retomada agendada:/).waitFor();
+    await closeProfile();
+    await board.getByRole("region", { name: "Perdas em Retomada agendada" })
+      .getByRole("button", { name: new RegExp(fixture.contactName) }).waitFor();
+    await openLossProfile();
+    await dialog.getByRole("button", { name: "Mover etapa de perdas" }).click();
+    await dialog.locator('select[name="lossStage"]').selectOption("1");
+    await dialog.getByRole("button", { name: "Salvar etapa" }).click();
+    await waitForProfile();
+    assert.equal((await fixture.episodes())[0].data_retomada, null);
+    await dialog.getByRole("button", { name: "Retomar cadência" }).click();
+    await dialog.locator('textarea[name="reason"]').fill("Retomada pelo operador");
+    await dialog.getByRole("button", { name: "Retomar cadência", exact: true }).click();
+    await waitForProfile();
+    await dialog.getByRole("button", { name: "Registrar perda" }).waitFor();
+    assert.ok((await fixture.episodes())[0].encerrado_em);
+    assert.deepEqual(await fixture.history(), originalHistory);
+    await closeProfile();
+    await lossCard.waitFor({ state: "detached" });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.reload();
+    await page.locator(`[data-action="profile"][data-id="${fixture.contactId}"]`).first().waitFor();
+  } finally {
+    await browser.close();
+  }
+});

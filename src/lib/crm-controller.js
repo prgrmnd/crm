@@ -1,4 +1,12 @@
 import D from "./domain.cjs";
+import {
+  buildCampaignConfirmationRequest,
+  buildCampaignPreviewRequest,
+  campaignPreviewMaxPages,
+  campaignPreviewPageSize,
+  groupCampaignRecipients,
+  mergeCampaignPreviewPages,
+} from "./campaign-editor.js";
 
 export function createCRMController(model) {
   const { view, runtime } = model;
@@ -431,6 +439,28 @@ export function createCRMController(model) {
         "error",
       );
     }
+  }
+
+  async function campaignApi(path, payload, headers = {}) {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(payload),
+    });
+    if (response.status === 401) {
+      logout("Sua sessão expirou. Entre novamente.");
+      throw Error("Sua sessão expirou. Entre novamente.");
+    }
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = Error(
+        result.error || "Não foi possível concluir a operação da campanha.",
+      );
+      error.status = response.status;
+      error.code = result.code;
+      throw error;
+    }
+    return result;
   }
   function toast(msg, tone = "") {
     const node = view.createElement("div");
@@ -3504,58 +3534,243 @@ export function createCRMController(model) {
       "Importar contatos",
     );
   }
-  function campaignForm(listId = "", contactId = "") {
-    if (!state.lists.length && !contactId)
+  function campaignForm(listId = "", contactId = "", draft = {}) {
+    const selectedContact = contactId ? findContactById(contactId) : null;
+    if (contactId && !selectedContact)
+      throw Error("Contato não encontrado para a campanha.");
+    if (!contactId && !state.lists.length)
       throw Error("Crie uma lista de contatos antes da campanha.");
+
+    const initialListId = listId || state.lists[0]?.id || "";
+    const individualList = contactId
+      ? {
+        id: D.uid(),
+        name: `Mensagem para ${selectedContact.name}`,
+        category: "Mensagem individual",
+        description: "",
+      }
+      : null;
+
     formModal(
       "Uma mensagem pode aproximar",
       `${contactId
-        ? `<div class="notice green">Para ${esc(state.contacts.find((c) => c.id === contactId).name)}</div>`
+        ? `<div class="notice green">Para ${esc(selectedContact.name)}</div>`
         : selectField(
           "Lista de destinatários *",
           "listId",
           state.lists.map((l) => [l.id, l.name]),
-          listId || state.lists[0]?.id,
+          initialListId,
         )
-      }${field("Assunto da mensagem *", "subject", "", "text", 'required maxlength="180"')}<div class="field"><label for="f-body">Mensagem *</label><textarea id="f-body" name="body" required maxlength="10000" rows="6" placeholder="Olá! Queremos compartilhar um pouco do que estamos construindo juntos…"></textarea></div><small>Contatos descadastrados ou sem e-mail ficam fora do envio.</small>`,
-      (d) => {
-        const ids = contactId
+      }${field("Assunto da mensagem *", "subject", draft.subject || "", "text", 'required maxlength="180"')}<div class="field"><label for="f-body">Mensagem *</label><textarea id="f-body" name="body" required maxlength="10000" rows="6" placeholder="Olá! Queremos compartilhar um pouco do que estamos construindo juntos…">${esc(draft.body || "")}</textarea></div><small>O público é calculado no servidor. Contatos descadastrados, sem e-mail válido ou sem preferência vigente aparecem como bloqueados antes da aprovação.</small>`,
+      async (d) => {
+        const targetList = contactId
+          ? individualList
+          : state.lists.find((l) => l.id === d.listId);
+        if (!targetList) throw Error("Lista de contatos não encontrada.");
+        const contactIds = contactId
           ? [contactId]
-          : state.lists.find((l) => l.id === d.listId).contacts;
-        const eligible = ids.filter((id) => {
-          const c = state.contacts.find((c) => c.id === id);
-          return c?.email && !c.optOut;
+          : Array.isArray(targetList.contacts)
+            ? targetList.contacts
+            : [];
+        await campaignPreview(targetList, contactIds, d.subject, d.body, {
+          contactId,
+          sourceListId: contactId ? "" : targetList.id,
         });
-        if (!eligible.length)
-          throw Error("Nenhum destinatário elegível nesta lista.");
-        modal(
-          "Revise a mensagem",
-          `<div class="notice green">${eligible.length} destinatário(s) elegível(is) · ${ids.length - eligible.length} excluído(s)</div><h3 style="margin-bottom:15px">${esc(d.subject)}</h3><div class="campaign-preview">${esc(d.body)}</div>`,
-          button("Voltar", "campaign-back") +
-          button("Confirmar envio", "campaign-send", "", "", "mail"),
-        );
-        $("[data-action=campaign-send]").onclick = (e) => {
-          e.stopPropagation();
-          try {
-            activeUser();
-            const n = D.send(state, user, ids, d.subject, d.body);
-            save();
-            closeModal();
-            render();
-            toast(n + " mensagens registradas nas linhas do tempo.");
-          } catch (err) {
-            toast(err.message, "error");
-          }
-        };
-        $("[data-action=campaign-back]").onclick = (e) => {
-          e.stopPropagation();
-          campaignForm(d.listId, contactId);
-          $("[name=subject]").value = d.subject;
-          $("[name=body]").value = d.body;
-        };
       },
-      "Revisar mensagem",
+      "Revisar público",
+      true,
     );
+  }
+
+  async function campaignPreview(
+    targetList,
+    contactIds,
+    subject,
+    body,
+    context,
+  ) {
+    const pages = [];
+    let page = 1;
+    let totalPages = 1;
+
+    do {
+      const request = buildCampaignPreviewRequest({
+        list: targetList,
+        contactIds,
+        subject,
+        body,
+        page,
+        pageSize: campaignPreviewPageSize(),
+      });
+      const preview = await campaignApi(
+        `/api/lists/${encodeURIComponent(targetList.id)}/campaigns/preview`,
+        request,
+      );
+      pages.push(preview);
+      totalPages = Number(preview.totalPages) || 1;
+      page++;
+    } while (page <= totalPages && page <= campaignPreviewMaxPages());
+
+    const preview = mergeCampaignPreviewPages(pages);
+    if (!preview) throw Error("Não foi possível carregar o público da campanha.");
+
+    campaignReview(preview, {
+      ...context,
+      list: targetList,
+      contactIds,
+      subject,
+      body,
+    });
+  }
+
+  function campaignRecipientRows(recipients, emptyMessage) {
+    if (!recipients.length) return `<p class="muted">${esc(emptyMessage)}</p>`;
+    return `<div class="review-recipient-list">${recipients
+      .map(
+        (recipient) =>
+          `<div class="review-recipient"><b>${esc(recipient.name)}</b><small>${esc(recipient.email || "Sem e-mail")}${recipient.reasonLabel ? " · " + esc(recipient.reasonLabel) : " · Elegível"}</small></div>`,
+      )
+      .join("")}</div>`;
+  }
+
+  function campaignReview(preview, context) {
+    const { eligible, blocked } = groupCampaignRecipients(preview.recipients);
+    const canConfirm = preview.eligibleCount > 0;
+
+    modal(
+      "Revisar e aprovar campanha",
+      `<p class="notice green">${preview.total} analisados · ${preview.eligibleCount} elegíveis · ${preview.blockedCount} bloqueados</p><p class="muted"><b>${esc(context.list.name)}</b>${preview.totalPages && preview.totalPages > 1 ? " · relação completa consolidada" : ""}</p><h3>${esc(preview.subject)}</h3><div class="campaign-preview">${esc(context.body)}</div><h3 style="margin-top:22px">Elegíveis (${eligible.length})</h3>${campaignRecipientRows(eligible, "Nenhum destinatário elegível nesta lista.")}<h3 style="margin-top:22px">Bloqueados (${blocked.length})</h3>${campaignRecipientRows(blocked, "Nenhum contato bloqueado.")}<p class="notice">A aprovação grava no banco o conteúdo e a relação nominal dos destinatários elegíveis. Inclusões ou remoções posteriores na lista não alteram esta campanha.</p>`,
+      button("Voltar", "campaign-back") +
+      (canConfirm
+        ? button(
+          "Aprovar e congelar público",
+          "campaign-freeze",
+          "",
+          "",
+          "check",
+        )
+        : ""),
+      true,
+    );
+
+    $("[data-action=campaign-back]").onclick = (e) => {
+      e.stopPropagation();
+      campaignForm(context.sourceListId, context.contactId, {
+        subject: preview.subject,
+        body: context.body,
+      });
+    };
+
+    const freezeButton = $("[data-action=campaign-freeze]");
+    if (!freezeButton) return;
+    freezeButton.onclick = async (e) => {
+      e.stopPropagation();
+      freezeButton.disabled = true;
+      try {
+        activeUser();
+        const result = await campaignApi(
+          "/api/campaigns",
+          buildCampaignConfirmationRequest({
+            listId: context.list.id,
+            previewToken: preview.previewToken,
+            subject: preview.subject,
+            body: context.body,
+          }),
+          { "Idempotency-Key": generateIdempotencyKey() },
+        );
+        const campaign = result.campaign;
+        if (!campaign)
+          throw Error("O servidor não retornou a campanha confirmada.");
+
+        const entry = {
+          id: campaign.id,
+          subject: campaign.subject,
+          body: campaign.body,
+          contacts: (campaign.recipients || []).map(
+            (recipient) => recipient.contactId,
+          ),
+          at: campaign.confirmedAt,
+          serverCampaignId: campaign.id,
+        };
+        const existing = state.campaigns.findIndex(
+          (item) => item.id === campaign.id,
+        );
+        if (existing >= 0) state.campaigns[existing] = entry;
+        else state.campaigns.unshift(entry);
+        save();
+
+        closeModal();
+        render();
+        await campaignDetail(campaign.id);
+        toast(
+          `${campaign.eligibleCount} destinatário(s) congelado(s) nesta campanha.`,
+        );
+      } catch (err) {
+        freezeButton.disabled = false;
+        toast(err.message, "error");
+        if (err.status === 409) {
+          campaignForm(context.sourceListId, context.contactId, {
+            subject: preview.subject,
+            body: context.body,
+          });
+        }
+      }
+    };
+  }
+
+  async function campaignDetail(id) {
+    const local = state.campaigns.find((campaign) => campaign.id === id);
+
+    if (!local?.serverCampaignId) {
+      if (!local) throw Error("Campanha não encontrada.");
+      modal(
+        esc(local.subject),
+        `<p class="muted" style="margin-bottom:18px">${time(local.at)} · ${local.contacts.length} destinatários</p><div class="campaign-preview">${esc(local.body)}</div><h3 style="margin:22px 0 10px">Destinatários</h3><p style="font-size:12px">${local.contacts.map((contactId) => esc(state.contacts.find((c) => c.id === contactId)?.name || "Contato removido")).join(", ")}</p>`,
+      );
+      return;
+    }
+
+    try {
+      const response = await fetch(`/api/campaigns/${local.serverCampaignId}`, {
+        cache: "no-store",
+      });
+      if (response.status === 401) {
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || !result.campaign)
+        throw Error(result.error || "Não foi possível consultar a campanha.");
+      const campaign = result.campaign;
+      const canClone = state.lists.length > 0;
+      modal(
+        esc(campaign.subject),
+        `<p class="notice green">Campanha ${esc(campaign.status)} · ${campaign.eligibleCount} destinatário(s) congelado(s) · ${campaign.blockedCount} bloqueado(s) na revisão</p><p class="muted" style="margin-bottom:14px">Lista de origem: <b>${esc(campaign.listName)}</b> · Aprovada por ${esc(campaign.createdByName)} em ${date(campaign.confirmedAt)} ${time(campaign.confirmedAt)}</p><div class="campaign-preview">${esc(campaign.body)}</div><h3 style="margin-top:22px">Relação nominal congelada</h3><div class="review-recipient-list">${campaign.recipients
+          .map(
+            (recipient) =>
+              `<div class="review-recipient"><b>${esc(recipient.name)}</b><small>${esc(recipient.email)} · ${esc(recipient.status)}</small></div>`,
+          )
+          .join("") || `<p class="muted">Nenhum destinatário congelado.</p>`}</div><p class="notice">Esta relação foi gravada no momento da aprovação. Inclusões, remoções ou alterações de cadastro posteriores na lista não modificam esta campanha.</p>`,
+        button("Fechar", "close") +
+          (canClone ? button("Nova versão", "campaign-new-version", "", "secondary") : ""),
+        true,
+      );
+      const cloneButton = $("[data-action=campaign-new-version]");
+      if (cloneButton) {
+        cloneButton.onclick = (e) => {
+          e.stopPropagation();
+          const sourceListId = state.lists.some((l) => l.id === campaign.listId)
+            ? campaign.listId
+            : "";
+          campaignForm(sourceListId, "", {
+            subject: campaign.subject,
+            body: campaign.body,
+          });
+        };
+      }
+    } catch (err) {
+      toast(err.message, "error");
+    }
   }
   function userForm(id = "") {
     admin();
@@ -4175,14 +4390,9 @@ export function createCRMController(model) {
         case "contact-mail":
           campaignForm("", id);
           break;
-        case "campaign-detail": {
-          const c = state.campaigns.find((c) => c.id === id);
-          modal(
-            esc(c.subject),
-            `<p class="muted" style="margin-bottom:18px">${time(c.at)} · ${c.contacts.length} destinatários</p><div class="campaign-preview">${esc(c.body)}</div><h3 style="margin:22px 0 10px">Destinatários</h3><p style="font-size:12px">${c.contacts.map((id) => esc(state.contacts.find((c) => c.id === id)?.name || "Contato removido")).join(", ")}</p>`,
-          );
+        case "campaign-detail":
+          campaignDetail(id);
           break;
-        }
         case "remove-list-contact": {
           const [l, c] = id.split("|"),
             list = state.lists.find((x) => x.id === l);

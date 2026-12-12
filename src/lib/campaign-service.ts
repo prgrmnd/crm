@@ -44,6 +44,7 @@ export class CampaignServiceError extends Error {
 
 type CampaignDatabase = Pick<
   Prisma.TransactionClient,
+  | "contato"
   | "listaContato"
   | "listaContatoVinculo"
   | "campanhaPrevia"
@@ -90,6 +91,8 @@ export interface CampaignPreviewInput {
   body?: unknown;
   page?: unknown;
   pageSize?: unknown;
+  list?: unknown;
+  contactIds?: unknown;
 }
 
 export interface CampaignPreviewResult {
@@ -300,6 +303,163 @@ async function requireList(client: CampaignDatabase, listId: string) {
   return list;
 }
 
+interface CampaignListMetadata {
+  name: string;
+  category: string;
+  description: string | null;
+  compatibility: boolean;
+}
+
+function normalizeListMetadata(raw: unknown): CampaignListMetadata | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const meta = raw as Record<string, unknown>;
+  const name = typeof meta.name === "string" ? meta.name.trim() : "";
+  if (!name) return null;
+
+  const category =
+    typeof meta.category === "string" && meta.category.trim()
+      ? meta.category.trim().slice(0, 100)
+      : "Sem categoria";
+  const description =
+    typeof meta.description === "string" && meta.description.trim()
+      ? meta.description.trim().slice(0, 2000)
+      : null;
+
+  return {
+    name: name.slice(0, 180),
+    category,
+    description,
+    // Somente listas explicitamente marcadas pela UI legada podem ter os
+    // vínculos reconciliados. Listas gerenciadas pelo servidor são soberanas.
+    compatibility: meta.compatibility === true,
+  };
+}
+
+function normalizeContactIds(raw: unknown): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || !isValidUuid(item)) continue;
+    const id = item.trim().toLowerCase();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
+async function syncCompatibilityListLinks(
+  client: CampaignDatabase,
+  listId: string,
+  actorId: string,
+  rawContactIds: unknown,
+) {
+  const contactIds = normalizeContactIds(rawContactIds);
+  if (contactIds === null) return;
+
+  const contacts =
+    contactIds.length > 0
+      ? await client.contato.findMany({
+          where: { id: { in: contactIds }, excluidoEm: null },
+          select: { id: true },
+        })
+      : [];
+  const validIds = contacts.map((contact) => contact.id);
+
+  await client.listaContatoVinculo.deleteMany({
+    where: {
+      listaId: listId,
+      ...(validIds.length > 0 ? { contatoId: { notIn: validIds } } : {}),
+    },
+  });
+
+  if (validIds.length > 0) {
+    await client.listaContatoVinculo.createMany({
+      data: validIds.map((contatoId) => ({
+        listaId: listId,
+        contatoId,
+        adicionadoPorId: actorId,
+      })),
+      skipDuplicates: true,
+    });
+  }
+}
+
+/**
+ * Compatibilidade temporária com o editor legado, que mantém listas no
+ * localStorage. Quando a UI envia os metadados de uma lista ainda inexistente,
+ * criamos o registro mínimo e sincronizamos os vínculos informados. A
+ * elegibilidade continua sendo recalculada pelo servidor na prévia.
+ */
+async function ensureCampaignPreviewList(
+  client: CampaignDatabase,
+  actor: AuthenticatedUser,
+  listId: string,
+  input: CampaignPreviewInput,
+) {
+  if (!isValidUuid(listId)) {
+    throw new CampaignServiceError(400, "Lista de contatos inválida.");
+  }
+
+  let list = await client.listaContato.findUnique({
+    where: { id: listId },
+    select: { id: true, nome: true, criadoPorId: true },
+  });
+  const metadata = normalizeListMetadata(input.list);
+  let created = false;
+
+  if (!list) {
+    if (!metadata) {
+      throw new CampaignServiceError(
+        404,
+        "Lista de contatos não encontrada.",
+        "LISTA_NAO_ENCONTRADA",
+      );
+    }
+
+    try {
+      list = await client.listaContato.create({
+        data: {
+          id: listId,
+          nome: metadata.name,
+          categoria: metadata.category,
+          descricao: metadata.description,
+          criadoPorId: actor.id,
+        },
+        select: { id: true, nome: true, criadoPorId: true },
+      });
+      created = true;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "P2002") throw error;
+      list = await client.listaContato.findUnique({
+        where: { id: listId },
+        select: { id: true, nome: true, criadoPorId: true },
+      });
+    }
+  }
+
+  if (!list) {
+    throw new CampaignServiceError(
+      404,
+      "Lista de contatos não encontrada.",
+      "LISTA_NAO_ENCONTRADA",
+    );
+  }
+
+  // A reconciliação de vínculos é exclusiva da lista criada/gerida pelo
+  // próprio usuário; listas de terceiros permanecem somente leitura.
+  if (
+    metadata?.compatibility &&
+    (created || input.contactIds !== undefined) &&
+    (created || list.criadoPorId === actor.id)
+  ) {
+    await syncCompatibilityListLinks(client, list.id, actor.id, input.contactIds);
+  }
+
+  return list;
+}
+
 async function loadListRecipients(
   client: CampaignDatabase,
   listId: string,
@@ -387,8 +547,8 @@ export async function createCampaignPreview(
   listId: string,
   input: CampaignPreviewInput,
 ): Promise<CampaignPreviewResult> {
-  const list = await requireList(client, listId);
   const { subject, body } = validateCampaignContent(input.subject, input.body);
+  const list = await ensureCampaignPreviewList(client, actor, listId, input);
   const now = new Date();
   const recipients = await loadListRecipients(client, listId, now);
   const summary = summarizeRecipients(recipients);

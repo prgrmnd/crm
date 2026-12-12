@@ -122,6 +122,8 @@ model Usuario {
   eventosDominio          EventoDominio[]
   contatosEtapas            ContatoEtapa[]
   episodiosPerdaRegistrados EpisodioPerda[]
+  listasContatosCriadas     ListaContato[]       @relation("ListaContatoCriadaPor")
+  listasContatosAdicoes     ListaContatoVinculo[] @relation("ListaContatoVinculoAdicionadoPor")
   @@index([criadoPorId], map: "usuarios_criado_por_idx")
   @@map("usuarios")
 }
@@ -226,6 +228,7 @@ model Contato {
   planosAdesao            PlanoAdesao[]
   contatosEtapas ContatoEtapa[]
   episodiosPerda EpisodioPerda[]
+  listasVinculos ListaContatoVinculo[]
 
   @@index([responsavelId, dataCadastro], map: "contatos_responsavel_data_cadastro_idx")
   @@index([origemId, classificacao], map: "contatos_origem_classificacao_idx")
@@ -419,4 +422,35 @@ model EpisodioPerda {
   @@index([etapaCaptacaoSaidaId], map: "episodios_perda_etapa_captacao_saida_idx")
   @@index([usuarioRegistroId], map: "episodios_perda_usuario_registro_idx")
   @@map("episodios_perda")
+}
+model ListaContato {
+  id          String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm    DateTime              @default(now()) @map("criado_em") @db.Timestamptz(6)
+  atualizadoEm DateTime             @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  nome        String                @db.VarChar(180)
+  categoria   String                @default("Sem categoria") @db.VarChar(100)
+  descricao   String?               @db.VarChar(2000)
+  criadoPorId String?               @map("criado_por_id") @db.Uuid
+  criadoPor   Usuario?              @relation("ListaContatoCriadaPor", fields: [criadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "listas_contatos_criado_por_id_fkey")
+  vinculos    ListaContatoVinculo[]
+
+  @@index([criadoPorId], map: "listas_contatos_criado_por_idx")
+  @@map("listas_contatos")
+}
+
+model ListaContatoVinculo {
+  id             String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm       DateTime     @default(now()) @map("criado_em") @db.Timestamptz(6)
+  listaId        String       @map("lista_id") @db.Uuid
+  contatoId      String       @map("contato_id") @db.Uuid
+  adicionadoPorId String?     @map("adicionado_por_id") @db.Uuid
+  lista          ListaContato @relation(fields: [listaId], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "listas_contatos_vinculos_lista_id_fkey")
+  contato        Contato      @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "listas_contatos_vinculos_contato_id_fkey")
+  adicionadoPor  Usuario?     @relation("ListaContatoVinculoAdicionadoPor", fields: [adicionadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "listas_contatos_vinculos_adicionado_por_id_fkey")
+
+  @@unique([listaId, contatoId], map: "listas_contatos_vinculos_lista_contato_unico")
+  @@index([contatoId], map: "listas_contatos_vinculos_contato_idx")
+  @@index([listaId], map: "listas_contatos_vinculos_lista_idx")
+  @@index([adicionadoPorId], map: "listas_contatos_vinculos_adicionado_por_idx")
+  @@map("listas_contatos_vinculos")
 }

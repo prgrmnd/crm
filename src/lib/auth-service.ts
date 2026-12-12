@@ -1,9 +1,9 @@
 import argon2 from "argon2";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { isIP } from "node:net";
 import type { Prisma, PrismaClient } from "@/generated/prisma/client.ts";
 import { getPrismaClient } from "@/lib/prisma.ts";
 import { recordAuditEvent } from "@/lib/audit-service.ts";
+import { getTrustedClientIp } from "@/lib/request-security.ts";
 
 const LOCK_LIMIT = 5;
 const LOCK_DURATION_MS = 60_000;
@@ -33,15 +33,7 @@ function sha256(value: string): string {
 }
 
 function requestIp(headers: Headers): string | null {
-  const realIp = headers.get("x-real-ip")?.trim();
-  if (realIp && isIP(realIp)) return realIp;
-
-  const forwardedIps = headers
-    .get("x-forwarded-for")
-    ?.split(",")
-    .map((value) => value.trim());
-  const proxyIp = forwardedIps?.at(-1);
-  return proxyIp && isIP(proxyIp) ? proxyIp : null;
+  return getTrustedClientIp(headers);
 }
 
 function mapUser(user: {

@@ -31,16 +31,31 @@ export type DonorStatus =
 
 export type DonationMode = "Recorrente" | "Pontual";
 
+export interface AdhesionReceiptFile {
+  id: string;
+  nomeOriginal: string;
+  mimeType: string;
+  tamanhoBytes: number;
+  caminho: string;
+  hashSha256: string;
+  categoria: string;
+  criadoEm: string;
+}
+
 export interface DonationPlan {
+  id?: string;
   mode: DonationMode;
   amount: number;
   due: number | null;
   since: string;
   adheredAt?: string;
   status: DonorStatus;
+  receiptFile?: AdhesionReceiptFile | null;
 }
 
 export interface CadenceExit {
+  episodeId?: string;
+  captureStageName?: string;
   reason: string;
   note: string;
   date: string;
@@ -100,6 +115,10 @@ export interface Contact {
   optOut: boolean;
   optOutDetails?: ContactOptOutDetails | null;
   plan?: DonationPlan;
+  socioInscrito?: boolean;
+  receivedCount?: number;
+  totalReceived?: number;
+  payments?: Payment[];
   cadenceExit?: CadenceExit;
   history: HistoryEvent[];
 }

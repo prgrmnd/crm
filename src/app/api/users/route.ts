@@ -27,7 +27,17 @@ export async function GET(request: NextRequest) {
   try {
     const prisma = getPrismaClient();
     const { searchParams } = new URL(request.url);
-    const onlyActive = searchParams.get("ativo") !== "false";
+    const requestedInactive = searchParams.get("ativo") === "false";
+    const isAdmin = authenticatedUser.profile === "administrador";
+
+    if (requestedInactive && !isAdmin) {
+      return NextResponse.json(
+        { error: "Somente administradores podem listar usuários inativos." },
+        { status: 403 },
+      );
+    }
+
+    const onlyActive = !requestedInactive;
 
     const rows = await prisma.usuario.findMany({
       where: onlyActive ? { ativo: true } : undefined,
@@ -41,17 +51,27 @@ export async function GET(request: NextRequest) {
       },
     });
 
-    const users = rows.map((u) => ({
-      id: u.id,
-      name: u.nome,
-      email: u.email,
-      profile: u.perfil,
-      role:
-        u.perfil === "administrador"
-          ? "Administrador"
-          : "Operador de Captação",
-      active: u.ativo,
-    }));
+    // Operadores recebem apenas o conjunto mínimo (id, nome, ativo) necessário
+    // para filtros e atribuição, evitando exposição de e-mails e perfis administrativos.
+    const users = rows.map((u) =>
+      isAdmin
+        ? {
+            id: u.id,
+            name: u.nome,
+            email: u.email,
+            profile: u.perfil,
+            role:
+              u.perfil === "administrador"
+                ? "Administrador"
+                : "Operador de Captação",
+            active: u.ativo,
+          }
+        : {
+            id: u.id,
+            name: u.nome,
+            active: u.ativo,
+          },
+    );
 
     return NextResponse.json({ users });
   } catch (error) {

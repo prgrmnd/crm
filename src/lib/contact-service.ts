@@ -2,6 +2,7 @@ import type { Prisma } from "@/generated/prisma/client.ts";
 import type { AuthenticatedUser } from "@/lib/auth-service.ts";
 import { recordAuditEvent } from "@/lib/audit-service.ts";
 import type {
+  AdhesionReceiptFile,
   CanDeleteContactResult,
   Contact,
   ContactOptOutDetails,
@@ -62,10 +63,14 @@ export interface ContactQueryParams {
   page?: number;
   pageSize?: number;
   tab?: "all" | "leads" | "donors" | string;
+  donorsOnly?: boolean;
+  enrolled?: boolean;
+  mode?: string;
   q?: string;
   origin?: string;
   owner?: string;
   period?: string;
+  lossReason?: string;
   funnel?: string;
   status?: string;
   stage?: string | number;
@@ -200,23 +205,149 @@ export function normalizeResponseClassificationInput(
   return null;
 }
 
+function normalizeDonationMode(raw: unknown): "Pontual" | "Recorrente" | null {
+  if (typeof raw !== "string") return null;
+  const normalized = raw
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+  if (normalized === "pontual") return "Pontual";
+  if (normalized === "recorrente") return "Recorrente";
+  return null;
+}
+
+function normalizeStatusFilter(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  const normalized = trimmed
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+  if (normalized === "socio inscrito") return "Sócio Inscrito";
+  if (normalized === "potencial doador") return "Potencial doador";
+  if (normalized === "ativo") return "Ativo";
+  if (normalized === "suspenso") return "Suspenso";
+  if (normalized === "inadimplente") return "Inadimplente";
+  if (normalized === "pausado") return "Pausado";
+  if (normalized === "cancelado") return "Cancelado";
+  return trimmed;
+}
+
+function toNumericAmount(value: unknown): number {
+  if (value && typeof value === "object" && "toNumber" in value) {
+    const num = (value as { toNumber: () => number }).toNumber();
+    return Number.isFinite(num) ? num : 0;
+  }
+  const num = Number(value);
+  return Number.isFinite(num) ? num : 0;
+}
+
+export function isContactSocioInscrito(
+  contact: Contact | null | undefined,
+  payments: Payment[] = [],
+): boolean {
+  if (!contact?.plan) return false;
+  if (typeof contact.socioInscrito === "boolean") {
+    return contact.socioInscrito;
+  }
+  if (typeof contact.receivedCount === "number") {
+    return contact.receivedCount === 0;
+  }
+  return !payments.some((p) => p.contactId === contact.id && p.amount > 0);
+}
+
+interface DatabasePaymentSummary {
+  count: number;
+  total: number;
+}
+
+function summarizeRecebimentosRows(rows: any[] | undefined): DatabasePaymentSummary {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return { count: 0, total: 0 };
+  }
+  let count = 0;
+  let total = 0;
+  for (const row of rows) {
+    const amount = toNumericAmount(row?.valorRecebido);
+    if (amount > 0) {
+      count += 1;
+      total += amount;
+    }
+  }
+  return { count, total: Math.round(total * 100) / 100 };
+}
+
+function mapDatabaseArquivoToReceiptFile(
+  arquivo: any,
+): AdhesionReceiptFile | null {
+  if (!arquivo) return null;
+  return {
+    id: arquivo.id,
+    nomeOriginal: arquivo.nomeOriginal,
+    mimeType: arquivo.mimeType,
+    tamanhoBytes: Number(arquivo.tamanhoBytes),
+    caminho: arquivo.caminho,
+    hashSha256: arquivo.hashSha256,
+    categoria: arquivo.categoria,
+    criadoEm:
+      arquivo.criadoEm instanceof Date
+        ? arquivo.criadoEm.toISOString()
+        : String(arquivo.criadoEm),
+  };
+}
+
 function mapDatabasePlanToDonationPlan(plan: any): DonationPlan | undefined {
   if (!plan) return undefined;
-  const amount =
-    plan.valorPactuado instanceof Object && "toNumber" in plan.valorPactuado
-      ? plan.valorPactuado.toNumber()
-      : Number(plan.valorPactuado);
+  const amount = toNumericAmount(plan.valorPactuado);
   const date =
     plan.dataAdesao instanceof Date
       ? plan.dataAdesao.toISOString()
       : String(plan.dataAdesao);
+  const hasActiveSuspension =
+    Array.isArray(plan.suspensoes) && plan.suspensoes.length > 0;
   return {
+    ...(plan.id ? { id: plan.id } : {}),
     mode: plan.modalidade === "Pontual" ? "Pontual" : "Recorrente",
-    amount: Number.isFinite(amount) ? amount : 0,
+    amount,
     due: plan.diaVencimento ?? null,
     since: date.slice(0, 10),
     adheredAt: date,
-    status: "Ativo",
+    status: hasActiveSuspension ? "Suspenso" : "Ativo",
+    ...(plan.comprovanteArquivo !== undefined
+      ? { receiptFile: mapDatabaseArquivoToReceiptFile(plan.comprovanteArquivo) }
+      : {}),
+  };
+}
+
+function mapDatabaseRecebimentoToPayment(rec: any): Payment {
+  const dataPagamento =
+    rec.dataPagamento instanceof Date
+      ? rec.dataPagamento.toISOString().slice(0, 10)
+      : String(rec.dataPagamento).slice(0, 10);
+  const period = rec.competencia?.competencia
+    ? (rec.competencia.competencia instanceof Date
+        ? rec.competencia.competencia.toISOString()
+        : String(rec.competencia.competencia)
+      ).slice(0, 7)
+    : dataPagamento.slice(0, 7);
+  return {
+    id: rec.id,
+    contactId: rec.contatoId,
+    amount: toNumericAmount(rec.valorRecebido),
+    date: dataPagamento,
+    period,
+    mode: rec.planoAdesao?.modalidade === "Pontual" ? "Pontual" : "Recorrente",
+    pix: rec.referenciaPix || "",
+    destination: "",
+    attachment: rec.comprovanteArquivoId ?? null,
+    at:
+      rec.criadoEm instanceof Date
+        ? rec.criadoEm.toISOString()
+        : String(rec.criadoEm),
+    actor: rec.registradoPorId,
+    actorName: rec.registradoPor?.nome || "—",
+    receipt: rec.recibo?.codigo || "",
   };
 }
 
@@ -233,13 +364,29 @@ function mapPreferenceToOptOutDetails(pref: any): ContactOptOutDetails | null {
   };
 }
 
+const activeLossEpisode = {
+  where: { encerradoEm: null },
+  include: {
+    motivo: true,
+    etapaPerda: true,
+    etapaCaptacaoSaida: true,
+    usuarioRegistro: { select: { nome: true } },
+  },
+} satisfies Prisma.Contato$episodiosPerdaArgs;
+
 function mapDatabaseRowToContact(
   r: any,
   history: HistoryEvent[] = [],
+  paymentSummary?: DatabasePaymentSummary,
 ): Contact {
   const activeDescadastro = (r.preferenciasComunicacao || []).find(
     (p: any) => p.situacao === "descadastrado",
   );
+  const plan = mapDatabasePlanToDonationPlan(r.planosAdesao?.[0]);
+  const summary =
+    paymentSummary ?? summarizeRecebimentosRows(r.recebimentos);
+  const socioInscrito = Boolean(plan && summary.count === 0);
+  const episode = r.episodiosPerda?.[0];
   return {
     id: r.id,
     name: r.nome,
@@ -261,7 +408,23 @@ function mapDatabaseRowToContact(
         : String(r.dataCadastro),
     optOut: Boolean(activeDescadastro),
     optOutDetails: mapPreferenceToOptOutDetails(activeDescadastro),
-    plan: mapDatabasePlanToDonationPlan(r.planosAdesao?.[0]),
+    plan,
+    ...(episode && {
+      cadenceExit: {
+        episodeId: episode.id,
+        reason: episode.motivo.nome,
+        note: episode.observacao ?? "",
+        date: episode.dataSaida.toISOString().slice(0, 10),
+        actorName: episode.usuarioRegistro.nome,
+        stage: (episode.etapaCaptacaoSaida?.ordem ?? 0) - 1,
+        captureStageName: episode.etapaCaptacaoSaida?.nome || "Não informada",
+        lossStage: episode.etapaPerda.ordem - 1,
+        followUpDate: episode.dataRetomada?.toISOString().slice(0, 10),
+      },
+    }),
+    socioInscrito,
+    receivedCount: summary.count,
+    totalReceived: summary.total,
     history,
   };
 }
@@ -377,16 +540,36 @@ export function filterContactsList(
 ): Contact[] {
   const q = (params.q || "").trim().toLocaleLowerCase("pt-BR");
   const tab = params.tab || "all";
+  const normalizedStatus = normalizeStatusFilter(params.status);
+  const normalizedMode = params.mode ? normalizeDonationMode(params.mode) : null;
+  if (params.mode && !normalizedMode) return [];
 
   return contacts.filter((c) => {
     if (params.ids && params.ids.length > 0) {
       if (!params.ids.includes(c.id)) return false;
     }
 
-    if (tab === "leads" || tab === "Potenciais" || tab === "Potenciais doadores") {
+    if (params.donorsOnly && !c.plan) {
+      return false;
+    }
+
+    if (tab === "captacao") {
+      if (c.plan || c.cadenceExit) return false;
+    } else if (tab === "perdas") {
+      if (!c.cadenceExit || (params.lossReason && c.cadenceExit.reason !== params.lossReason)) return false;
+    } else if (tab === "leads" || tab === "Potenciais" || tab === "Potenciais doadores") {
       if (c.plan) return false;
     } else if (tab === "donors" || tab === "Doadores") {
       if (!c.plan) return false;
+    }
+
+    if (normalizedMode) {
+      if (!c.plan || c.plan.mode !== normalizedMode) return false;
+    }
+
+    if (typeof params.enrolled === "boolean") {
+      const isEnrolled = isContactSocioInscrito(c, payments);
+      if (params.enrolled !== isEnrolled) return false;
     }
 
     if (q) {
@@ -408,15 +591,12 @@ export function filterContactsList(
       return false;
     }
 
-    if (params.status) {
-      if (params.status === "Sócio Inscrito") {
-        const isEnrolled = Boolean(
-          c.plan && !payments.some((p) => p.contactId === c.id && p.amount > 0),
-        );
-        if (!isEnrolled) return false;
+    if (normalizedStatus) {
+      if (normalizedStatus === "Sócio Inscrito") {
+        if (!isContactSocioInscrito(c, payments)) return false;
       } else {
         const contactStatus = c.plan?.status || "Potencial doador";
-        if (contactStatus !== params.status) return false;
+        if (contactStatus !== normalizedStatus) return false;
       }
     }
 
@@ -463,7 +643,9 @@ export function exportContactsToCSV(
 ): string {
   const escapeCSVValue = (val: unknown): string => {
     const str = String(val ?? "");
-    const sanitized = str.replace(/^[=+@-]/, "'$&").replace(/"/g, '""');
+    const sanitized = str
+      .replace(/^(?:[\t\r\n ]*[=+\-@]|[\t\r])/, "'$&")
+      .replace(/"/g, '""');
     return `"${sanitized}"`;
   };
 
@@ -480,9 +662,7 @@ export function exportContactsToCSV(
   ];
 
   const rows = contacts.map((c) => {
-    const isEnrolled = Boolean(
-      c.plan && !payments.some((p) => p.contactId === c.id && p.amount > 0),
-    );
+    const isEnrolled = isContactSocioInscrito(c, payments);
     const stageName = OFFICIAL_STAGES[c.stage] || "";
     const status = c.plan?.status || "Potencial doador";
     const identificacao = isEnrolled ? "Sócio Inscrito" : "";
@@ -508,24 +688,124 @@ export interface ContactFilterBuildResult {
   empty: boolean;
 }
 
-export function buildContactWhere(params: ContactQueryParams = {}): ContactFilterBuildResult {
+export function buildContactWhere(
+  params: ContactQueryParams = {},
+  now: Date = new Date(),
+): ContactFilterBuildResult {
+  const activeSuspensionWhere = {
+    inicioEm: { lte: now },
+    OR: [{ fimEm: null }, { fimEm: { gt: now } }],
+  };
+  const positivePaymentWhere = { valorRecebido: { gt: 0 } };
+  const emptyResult = (): ContactFilterBuildResult => ({ where: {}, empty: true });
   const where: any = {
     excluidoEm: null,
   };
+  const andClauses: any[] = [];
 
-  if (params.tab === "donors" || params.tab === "Doadores") {
-    where.planosAdesao = { some: {} };
-  } else if (
+  const isCaptacao = params.tab === "captacao";
+  const isLosses = params.tab === "perdas";
+  const lossFilter: Prisma.EpisodioPerdaWhereInput = { encerradoEm: null };
+  if (isLosses) {
+    where.episodiosPerda = { some: lossFilter };
+    if (params.lossReason) lossFilter.motivo = { nome: params.lossReason };
+  }
+  const isLeadsTab =
     params.tab === "leads" ||
     params.tab === "Potenciais" ||
-    params.tab === "Potenciais doadores"
-  ) {
+    params.tab === "Potenciais doadores";
+  const isDonorsTab =
+    params.tab === "donors" ||
+    params.tab === "Doadores" ||
+    params.donorsOnly === true;
+
+  if (params.donorsOnly === true && (isCaptacao || isLeadsTab)) {
+    return emptyResult();
+  }
+
+  const normalizedMode = params.mode ? normalizeDonationMode(params.mode) : null;
+  if (params.mode && !normalizedMode) {
+    return emptyResult();
+  }
+
+  const normalizedStatus = normalizeStatusFilter(params.status);
+
+  let requiresPlan = isDonorsTab || Boolean(normalizedMode);
+  let requiresNoPlan = isCaptacao || isLeadsTab;
+  let requiresNoPayments = false;
+  let requiresPayments = false;
+  const planSome: any = {};
+
+  if (normalizedMode) {
+    planSome.modalidade = normalizedMode;
+  }
+
+  if (params.enrolled === true) {
+    requiresPlan = true;
+    requiresNoPayments = true;
+  } else if (params.enrolled === false) {
+    if (normalizedStatus === "Sócio Inscrito") {
+      return emptyResult();
+    }
+    if (requiresPlan) {
+      requiresPayments = true;
+    } else if (!requiresNoPlan) {
+      andClauses.push({
+        OR: [
+          { planosAdesao: { none: {} } },
+          { recebimentos: { some: positivePaymentWhere } },
+        ],
+      });
+    }
+  }
+
+  if (normalizedStatus) {
+    if (isCaptacao && normalizedStatus !== "Potencial doador") {
+      return emptyResult();
+    }
+    if (normalizedStatus === "Potencial doador") {
+      requiresNoPlan = true;
+    } else if (normalizedStatus === "Sócio Inscrito") {
+      requiresPlan = true;
+      requiresNoPayments = true;
+    } else if (normalizedStatus === "Ativo") {
+      requiresPlan = true;
+      planSome.suspensoes = { none: activeSuspensionWhere };
+    } else if (normalizedStatus === "Suspenso") {
+      requiresPlan = true;
+      planSome.suspensoes = { some: activeSuspensionWhere };
+    } else {
+      return emptyResult();
+    }
+  }
+
+  if (requiresPlan && requiresNoPlan) {
+    return emptyResult();
+  }
+  if (requiresNoPayments && requiresPayments) {
+    return emptyResult();
+  }
+
+  if (isCaptacao) {
+    // Funil de captação (PB-012): potenciais doadores dentro da cadência, isto é,
+    // sem plano de adesão e sem episódio de perda aberto.
     where.planosAdesao = { none: {} };
+    where.episodiosPerda = { none: { encerradoEm: null } };
+  } else if (requiresNoPlan) {
+    where.planosAdesao = { none: {} };
+  } else if (requiresPlan) {
+    where.planosAdesao = { some: planSome };
+  }
+
+  if (requiresNoPayments) {
+    where.recebimentos = { none: positivePaymentWhere };
+  } else if (requiresPayments) {
+    where.recebimentos = { some: positivePaymentWhere };
   }
 
   if (params.ids && params.ids.length > 0) {
-    const validIds = params.ids.filter(isValidUuid);
-    if (validIds.length === 0) return { where, empty: true };
+    const validIds = params.ids.slice(0, 1000).filter(isValidUuid);
+    if (validIds.length === 0) return emptyResult();
     where.id = { in: validIds };
   }
 
@@ -579,29 +859,17 @@ export function buildContactWhere(params: ContactQueryParams = {}): ContactFilte
   if (params.period) {
     const [year, month] = params.period.split("-").map(Number);
     if (Number.isFinite(year) && Number.isFinite(month) && month >= 1 && month <= 12) {
-      where.dataCadastro = {
+      const dateRange = {
         gte: new Date(Date.UTC(year, month - 1, 1)),
         lt: new Date(Date.UTC(year, month, 1)),
       };
+      if (isLosses) lossFilter.dataSaida = dateRange;
+      else where.dataCadastro = dateRange;
     }
   }
 
-  if (params.status) {
-    if (params.status === "Potencial doador") {
-      if (params.tab === "donors" || params.tab === "Doadores") return { where, empty: true };
-      where.planosAdesao = { none: {} };
-    } else if (
-      ["Ativo", "Sócio Inscrito"].includes(params.status) &&
-      !(
-        params.tab === "leads" ||
-        params.tab === "Potenciais" ||
-        params.tab === "Potenciais doadores"
-      )
-    ) {
-      where.planosAdesao = { some: {} };
-    } else {
-      return { where, empty: true };
-    }
+  if (andClauses.length > 0) {
+    where.AND = andClauses;
   }
 
   return { where, empty: false };
@@ -612,7 +880,7 @@ export async function queryContactsFromDatabase(
   params: ContactQueryParams = {},
 ): Promise<PaginatedContactsResult> {
   const page = Math.max(1, Number(params.page) || 1);
-  const pageSize = Math.max(1, Number(params.pageSize) || 10);
+  const pageSize = Math.min(1000, Math.max(1, Number(params.pageSize) || 10));
   const emptyPage = (): PaginatedContactsResult => ({
     contacts: [],
     total: 0,
@@ -621,11 +889,14 @@ export async function queryContactsFromDatabase(
     totalPages: 1,
   });
 
-  const built = buildContactWhere(params);
+  const now = new Date();
+  const activeSuspensionWhere = {
+    inicioEm: { lte: now },
+    OR: [{ fimEm: null }, { fimEm: { gt: now } }],
+  };
+  const built = buildContactWhere(params, now);
   if (built.empty) return emptyPage();
   const where = built.where;
-
-  const now = new Date();
   const total = await prisma.contato.count({ where });
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.max(1, Math.min(page, totalPages));
@@ -635,8 +906,18 @@ export async function queryContactsFromDatabase(
     include: {
       origem: true,
       etapaCaptacao: true,
+      episodiosPerda: activeLossEpisode,
       responsavel: { select: { id: true, nome: true, email: true } },
-      planosAdesao: { orderBy: { criadoEm: "desc" } },
+      planosAdesao: {
+        orderBy: { criadoEm: "desc" },
+        include: {
+          comprovanteArquivo: true,
+          suspensoes: {
+            where: activeSuspensionWhere,
+            select: { id: true },
+          },
+        },
+      },
       preferenciasComunicacao: {
         where: {
           canal: "email",
@@ -649,10 +930,36 @@ export async function queryContactsFromDatabase(
     },
     skip: (safePage - 1) * pageSize,
     take: pageSize,
-    orderBy: [{ dataCadastro: "desc" }, { criadoEm: "desc" }, { id: "desc" }],
+    orderBy: [{ dataCadastro: "desc" }, { criadoEm: "desc" }, { id: "asc" }],
   });
 
-  const contacts: Contact[] = rows.map((r: any) => mapDatabaseRowToContact(r));
+  const paymentSummaryByContactId = new Map<string, DatabasePaymentSummary>();
+  const rowIds = rows.map((r: any) => r.id);
+  if (rowIds.length > 0 && typeof prisma.recebimento?.groupBy === "function") {
+    const grouped = await prisma.recebimento.groupBy({
+      by: ["contatoId"],
+      where: {
+        contatoId: { in: rowIds },
+        valorRecebido: { gt: 0 },
+      },
+      _count: { _all: true },
+      _sum: { valorRecebido: true },
+    });
+    for (const g of grouped) {
+      paymentSummaryByContactId.set(g.contatoId, {
+        count: Number(g._count?._all ?? 0),
+        total: Math.round(toNumericAmount(g._sum?.valorRecebido) * 100) / 100,
+      });
+    }
+  }
+
+  const contacts: Contact[] = rows.map((r: any) =>
+    mapDatabaseRowToContact(
+      r,
+      [],
+      paymentSummaryByContactId.get(r.id) ?? { count: 0, total: 0 },
+    ),
+  );
 
   return {
     contacts,
@@ -677,7 +984,7 @@ export async function resolveContactIdsByFilters(
     const rows = await prisma.contato.findMany({
       where: built.where,
       select: { id: true },
-      orderBy: [{ dataCadastro: "desc" }, { criadoEm: "desc" }, { id: "desc" }],
+      orderBy: [{ dataCadastro: "desc" }, { criadoEm: "desc" }, { id: "asc" }],
       skip: (page - 1) * pageSize,
       take: pageSize,
     });
@@ -1031,12 +1338,30 @@ export async function updateContactInDatabase(
     );
   }
 
+  const now = new Date();
   const updated = await tx.contato.findUniqueOrThrow({
     where: { id },
     include: {
       origem: true,
       etapaCaptacao: true,
       responsavel: { select: { id: true, nome: true, email: true } },
+      planosAdesao: {
+        orderBy: { criadoEm: "desc" },
+        include: {
+          comprovanteArquivo: true,
+          suspensoes: {
+            where: {
+              inicioEm: { lte: now },
+              OR: [{ fimEm: null }, { fimEm: { gt: now } }],
+            },
+            select: { id: true },
+          },
+        },
+      },
+      recebimentos: {
+        where: { valorRecebido: { gt: 0 } },
+        select: { valorRecebido: true },
+      },
       preferenciasComunicacao: {
         where: { canal: "email", vigenteAte: null },
         include: { autor: { select: { id: true, nome: true } } },
@@ -1097,8 +1422,31 @@ export async function getContact360FromDatabase(
     include: {
       origem: true,
       etapaCaptacao: true,
+      episodiosPerda: activeLossEpisode,
       responsavel: { select: { id: true, nome: true, email: true } },
-      planosAdesao: { orderBy: { criadoEm: "desc" } },
+      planosAdesao: {
+        orderBy: { criadoEm: "desc" },
+        include: {
+          comprovanteArquivo: true,
+          suspensoes: {
+            where: {
+              inicioEm: { lte: now },
+              OR: [{ fimEm: null }, { fimEm: { gt: now } }],
+            },
+            select: { id: true },
+          },
+        },
+      },
+      recebimentos: {
+        where: { valorRecebido: { gt: 0 } },
+        include: {
+          planoAdesao: { select: { modalidade: true } },
+          competencia: { select: { competencia: true } },
+          registradoPor: { select: { id: true, nome: true } },
+          recibo: { select: { codigo: true } },
+        },
+        orderBy: [{ dataPagamento: "desc" }, { criadoEm: "desc" }],
+      },
       interacoes: {
         include: { autor: { select: { id: true, nome: true } } },
         orderBy: [{ ocorridoEm: "desc" }, { criadoEm: "desc" }],
@@ -1209,9 +1557,11 @@ export async function getContact360FromDatabase(
   history.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 
   const contact = mapDatabaseRowToContact(row, history);
+  const payments = (row.recebimentos || []).map(mapDatabaseRecebimentoToPayment);
 
   return {
     ...contact,
+    payments,
     interactions: (row.interacoes || []).map((i: any) => ({
       id: i.id,
       canal: i.canal,
@@ -1698,4 +2048,124 @@ export function deleteContact(
   state.tasks = (state.tasks || []).filter((task) => task.contactId !== contactId);
 
   return contact;
+}
+
+export interface CaptureStageMoveInput {
+  stage?: unknown;
+  version?: unknown;
+}
+
+/**
+ * Move o contato entre as 4 etapas oficiais do funil de captação (PB-012) com
+ * controle de concorrência otimista: a gravação só ocorre se `versao` ainda for
+ * a lida pelo operador. Outro operador que tenha movido ou editado o contato
+ * antes provoca 409 `VERSION_CONFLICT`, sem sobrescrever a alteração alheia.
+ */
+export async function moveContactStageInDatabase(
+  tx: Prisma.TransactionClient,
+  actor: AuthenticatedUser,
+  id: string,
+  input: CaptureStageMoveInput,
+  correlationId: string,
+): Promise<Contact> {
+  if (!isValidUuid(id)) {
+    throw new ContactServiceError(404, "Contato não encontrado.");
+  }
+  // Aceita apenas número ou texto numérico: booleanos e listas não podem ser
+  // convertidos silenciosamente em etapa/versão (ex.: `true` viraria 1).
+  const isNumericInput = (value: unknown) =>
+    (typeof value === "number" && Number.isFinite(value)) ||
+    (typeof value === "string" && /^\d+$/.test(value.trim()));
+  if (!isNumericInput(input.stage)) {
+    throw new ContactServiceError(400, "Selecione uma etapa de captação válida.");
+  }
+  const expectedVersion = Number(input.version);
+  if (
+    !isNumericInput(input.version) ||
+    !Number.isInteger(expectedVersion) ||
+    expectedVersion <= 0
+  ) {
+    throw new ContactServiceError(400, "Versão do registro inválida.");
+  }
+  const etapa = await resolveStageByZeroBasedIndex(tx, input.stage);
+
+  const existing = await tx.contato.findFirst({
+    where: { id, excluidoEm: null },
+    include: {
+      origem: true,
+      etapaCaptacao: true,
+      responsavel: { select: { id: true, nome: true, email: true } },
+      planosAdesao: { select: { id: true }, take: 1 },
+      episodiosPerda: { where: { encerradoEm: null }, select: { id: true } },
+    },
+  });
+  if (!existing) {
+    throw new ContactServiceError(404, "Contato não encontrado.");
+  }
+  if (existing.versao !== expectedVersion) {
+    throw new ContactServiceError(
+      409,
+      "Este contato foi movido ou alterado por outro operador. O quadro foi atualizado; confira a etapa atual antes de tentar novamente.",
+      "VERSION_CONFLICT",
+    );
+  }
+  if (existing.planosAdesao.length > 0) {
+    throw new ContactServiceError(
+      409,
+      "Doadores não são movidos no funil de captação.",
+      "CONTACT_IS_DONOR",
+    );
+  }
+  if (existing.episodiosPerda.length > 0) {
+    throw new ContactServiceError(
+      409,
+      "Retome a cadência antes de mover a etapa.",
+      "OUTSIDE_CADENCE",
+    );
+  }
+  if (existing.etapaCaptacaoId === etapa.id) {
+    throw new ContactServiceError(
+      409,
+      "O contato já está nesta etapa.",
+      "SAME_STAGE",
+    );
+  }
+
+  const result = await tx.contato.updateMany({
+    where: { id, excluidoEm: null, versao: expectedVersion },
+    data: { etapaCaptacaoId: etapa.id, versao: { increment: 1 } },
+  });
+  if (result.count === 0) {
+    throw new ContactServiceError(
+      409,
+      "Este contato foi movido ou alterado por outro operador. O quadro foi atualizado; confira a etapa atual antes de tentar novamente.",
+      "VERSION_CONFLICT",
+    );
+  }
+
+  const updated = await tx.contato.findUniqueOrThrow({
+    where: { id },
+    include: {
+      origem: true,
+      etapaCaptacao: true,
+      responsavel: { select: { id: true, nome: true, email: true } },
+    },
+  });
+
+  await recordAuditEvent(
+    {
+      actorType: "usuario",
+      actorId: actor.id,
+      contactId: id,
+      action: "contato.etapa_alterada",
+      entityType: "Contato",
+      entityId: id,
+      correlationId,
+      before: { etapa: existing.etapaCaptacao.codigo, versao: existing.versao },
+      after: { etapa: etapa.codigo, versao: updated.versao },
+    },
+    tx,
+  );
+
+  return mapDatabaseRowToContact(updated);
 }

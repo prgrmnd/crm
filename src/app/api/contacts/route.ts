@@ -20,9 +20,21 @@ import type { Contact, Payment } from "@/types/crm.ts";
 import D from "@/lib/domain.cjs";
 import seedFixture from "../../../../tests/fixtures/seed.cjs";
 
-function positiveInt(value: string | null, fallback: number) {
+const MAX_CONTACTS_PAGE_SIZE = 1000;
+const MAX_CONTACTS_IDS = 1000;
+
+function positiveInt(value: string | null, fallback: number, max?: number) {
   const parsed = Number.parseInt(value || "", 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return typeof max === "number" ? Math.min(parsed, max) : parsed;
+}
+
+function parseOptionalBoolean(value: string | null): boolean | undefined {
+  if (value === null || value === "") return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (["true", "1", "yes", "sim"].includes(normalized)) return true;
+  if (["false", "0", "no", "nao", "não"].includes(normalized)) return false;
+  return undefined;
 }
 
 function resolveCorrelationId(request: NextRequest): string {
@@ -59,8 +71,19 @@ export async function GET(request: NextRequest) {
   const pageSize = positiveInt(
     searchParams.get("pageSize") || searchParams.get("limit"),
     10,
+    MAX_CONTACTS_PAGE_SIZE,
   );
   const tab = searchParams.get("tab") || searchParams.get("category") || "all";
+  const donorsOnly =
+    parseOptionalBoolean(
+      searchParams.get("donorsOnly") ?? searchParams.get("donor"),
+    ) === true
+      ? true
+      : undefined;
+  const enrolled = parseOptionalBoolean(
+    searchParams.get("enrolled") ?? searchParams.get("socioInscrito"),
+  );
+  const mode = searchParams.get("mode") || searchParams.get("modalidade") || "";
   const q = searchParams.get("q") || "";
   const origin = searchParams.get("origin") || "";
   const owner = searchParams.get("owner") || "";
@@ -69,7 +92,9 @@ export async function GET(request: NextRequest) {
   const status = searchParams.get("status") || "";
   const stage = searchParams.get("stage") || "";
   const idsParam = searchParams.get("ids");
-  const ids = idsParam ? idsParam.split(",").filter(Boolean) : undefined;
+  const ids = idsParam
+    ? idsParam.split(",").filter(Boolean).slice(0, MAX_CONTACTS_IDS)
+    : undefined;
   const isExport =
     searchParams.get("export") === "csv" ||
     searchParams.get("export") === "true";
@@ -78,10 +103,14 @@ export async function GET(request: NextRequest) {
     page,
     pageSize,
     tab,
+    donorsOnly,
+    enrolled,
+    mode,
     q,
     origin,
     owner,
     period,
+    lossReason: searchParams.get("lossReason") || "",
     funnel,
     status,
     stage,
@@ -89,10 +118,8 @@ export async function GET(request: NextRequest) {
   };
 
   // Quando DATABASE_URL está configurada, PostgreSQL é a única fonte de verdade
-  // para contatos/potenciais (inclusive quando a tabela estiver vazia — empty state real).
-  // Apenas a aba "donors" mantém fallback de demonstração até a entrega de PB-060/PB-061.
-  const isDonorsTab = tab === "donors" || tab === "Doadores";
-  if (process.env.DATABASE_URL && !isDonorsTab) {
+  // para contatos, potenciais e doadores (incluindo cálculo dinâmico de Sócio Inscrito).
+  if (process.env.DATABASE_URL) {
     try {
       const prisma = getPrismaClient();
       if (isExport) {
@@ -121,7 +148,7 @@ export async function GET(request: NextRequest) {
     }
   }
 
-  // Fallback para massa de demonstração (somente sem DATABASE_URL ou na aba Doadores)
+  // Fallback para massa de demonstração (somente quando DATABASE_URL não está configurada)
   const seedState = (seedFixture as any).seed
     ? (seedFixture as any).seed()
     : (D as any).createEmptyState();

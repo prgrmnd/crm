@@ -1,4 +1,5 @@
 import D from "./domain.cjs";
+import { lossCivilDate, nextLossCivilDate } from "./loss-dates.mjs";
 
 export function createCRMController(model) {
   const { view, runtime } = model;
@@ -135,13 +136,29 @@ export function createCRMController(model) {
             : "gray",
       )
       : badge("Potencial doador", "gold");
+  const isEnrolled = (c) => {
+    if (!c?.plan) return false;
+    if (typeof c.socioInscrito === "boolean") {
+      if (!c.socioInscrito) return false;
+      return !state.payments.some((p) => p.contactId === c.id && p.amount > 0);
+    }
+    if (typeof c.receivedCount === "number") {
+      if (c.receivedCount > 0) return false;
+      return !state.payments.some((p) => p.contactId === c.id && p.amount > 0);
+    }
+    return D.enrolled(state, c);
+  };
+  const receivedAmount = (c) => {
+    if (typeof c?.totalReceived === "number") return c.totalReceived;
+    return total(state.payments.filter((p) => p.contactId === c.id));
+  };
   const statusBadge = (c) =>
     donorBadge(c) +
-    (D.enrolled(state, c) ? " " + badge("Sócio Inscrito", "gold") : "") +
+    (isEnrolled(c) ? " " + badge("Sócio Inscrito", "gold") : "") +
     (D.outsideCadence(c) ? " " + badge("Fora da cadência", "red") : "");
   const avatar = (c) => `<span class="avatar">${esc(initials(c.name))}</span>`;
   const contactCell = (c) =>
-    `<div class="contact-cell">${avatar(c)}<div><button class="contact-name" data-action="profile" data-id="${c.id}">${esc(c.name)}</button><small>${esc(c.email || c.phone)}</small>${D.enrolled(state, c) ? '<small class="enrolled-alert">Nenhuma doação financeira registrada</small>' : ""}</div></div>`;
+    `<div class="contact-cell">${avatar(c)}<div><button class="contact-name" data-action="profile" data-id="${c.id}">${esc(c.name)}</button><small>${esc(c.email || c.phone)}</small>${isEnrolled(c) ? '<small class="enrolled-alert">Nenhuma doação financeira registrada</small>' : ""}</div></div>`;
   const empty = (msg) => `<div class="empty">${icon("leaf")}${esc(msg)}</div>`;
   const select = (name, options, value = "", placeholder = "Todos") =>
     `<select name="${name}" aria-label="${esc(name)}">${placeholder ? `<option value="">${placeholder}</option>` : ""}${options
@@ -182,12 +199,18 @@ export function createCRMController(model) {
     funnelLoading = false,
     funnelError = null,
     currentFunnelReqId = 0,
+    serverLosses = [],
+    lossesLoading = false,
+    lossesError = null,
+    currentLossesReqId = 0,
+    pendingLosses = new Set(),
     serverTotal = null,
     serverTotalPages = 1,
     serverUsers = null,
     activeProfileContact = null,
     serverContactCache = new Map(),
     currentContactsReqId = 0,
+    currentAdherenceReqId = 0,
     lastContactsRequestKey = "",
     lastActivity = Date.now(),
     lastSessionTouch = 0;
@@ -244,6 +267,9 @@ export function createCRMController(model) {
     }
   }
 
+  function isContactsListingPage() {
+    return page === "contacts" || page === "donors";
+  }
   function effectiveContactsTab() {
     return page === "donors" ? "donors" : tab;
   }
@@ -256,6 +282,7 @@ export function createCRMController(model) {
       period: filters.period || "",
       funnel: filters.funnel || "",
       status: filters.status || "",
+      ...(filters.mode ? { mode: filters.mode } : {}),
       stage: filters.stage !== undefined ? String(filters.stage) : "",
     };
   }
@@ -306,6 +333,77 @@ export function createCRMController(model) {
     }
     if (page === "funnel") render();
   }
+  async function fetchServerLosses() {
+    if (!user) return;
+    const reqId = ++currentLossesReqId;
+    lossesLoading = true;
+    lossesError = null;
+    render();
+    try {
+      const contacts = new Map();
+      let totalPages = 1;
+      for (let pageNumber = 1; pageNumber <= totalPages; pageNumber++) {
+        const params = new URLSearchParams({
+          tab: "perdas", page: String(pageNumber), pageSize: "1000",
+        });
+        const response = await fetch(`/api/contacts?${params}`, { cache: "no-store" });
+        if (reqId !== currentLossesReqId) return;
+        if (response.status === 401) {
+          logout("Sua sessão expirou. Entre novamente.");
+          return;
+        }
+        if (!response.ok) throw Error("Não foi possível carregar o funil de perdas.");
+        const data = await response.json();
+        if (reqId !== currentLossesReqId) return;
+        totalPages = data.totalPages;
+        for (const contact of data.contacts) {
+          if (contact.cadenceExit?.episodeId) contacts.set(contact.id, contact);
+        }
+      }
+      serverLosses = [...contacts.values()];
+      for (const contact of serverLosses) serverContactCache.set(contact.id, contact);
+    } catch {
+      if (reqId === currentLossesReqId) lossesError = "Não foi possível carregar o funil de perdas.";
+    } finally {
+      if (reqId === currentLossesReqId) {
+        lossesLoading = false;
+        if (page === "losses") render();
+      }
+    }
+  }
+  function isServerLossContact(contact) {
+    return isUuid(contact.id) || serverContactCache.has(contact.id);
+  }
+  async function saveServerLoss(contact, action, fields, message) {
+    if (pendingLosses.has(contact.id)) throw Error("Aguarde a operação em andamento.");
+    pendingLosses.add(contact.id);
+    try {
+      const response = await fetch(`/api/contacts/${contact.id}/perdas`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...fields, action, version: contact.version, episodeId: contact.cadenceExit?.episodeId,
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.status === 401) {
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      if (!response.ok) throw Error(data.error || "Não foi possível atualizar o episódio de perda.");
+      serverContactCache.delete(contact.id);
+      if (activeProfileContact?.id === contact.id) activeProfileContact = null;
+      closeModal();
+      if (page === "losses") await fetchServerLosses();
+      if (page === "funnel") await fetchServerFunnel();
+      if (isContactsListingPage()) await fetchServerContacts(true);
+      await profile(contact.id);
+      toast(message);
+    } finally {
+      pendingLosses.delete(contact.id);
+    }
+  }
+
   async function moveOnServer(id, stage, note, idempotencyKey) {
     const current = serverFunnel?.find((c) => c.id === id);
     if (!current) throw Error("Contato não encontrado no funil.");
@@ -342,7 +440,7 @@ export function createCRMController(model) {
   async function fetchServerContacts(force = false) {
     if (!user || typeof fetch !== "function") return;
     const effectiveTab = effectiveContactsTab();
-    const reqKey = `${contactPage}|${effectiveTab}|${page}|${filters.q}|${filters.origin}|${filters.owner}|${filters.period}|${filters.funnel}|${filters.status}|${filters.stage}`;
+    const reqKey = `${contactPage}|${effectiveTab}|${page}|${filters.q}|${filters.origin}|${filters.owner}|${filters.period}|${filters.funnel}|${filters.status}|${filters.mode}|${filters.stage}`;
     if (!force && reqKey === lastContactsRequestKey && serverContacts !== null && !contactsError) {
       return;
     }
@@ -372,6 +470,7 @@ export function createCRMController(model) {
 
       if (res.ok) {
         const data = await res.json();
+        if (!user || reqId !== currentContactsReqId) return;
         serverContacts = data.contacts || [];
         serverTotal =
           typeof data.total === "number" ? data.total : serverContacts.length;
@@ -388,13 +487,14 @@ export function createCRMController(model) {
         render();
       } else {
         const errData = await res.json().catch(() => ({}));
+        if (!user || reqId !== currentContactsReqId) return;
         contactsLoading = false;
         contactsError =
           errData.error || "Erro ao carregar contatos do servidor.";
         render();
       }
     } catch (err) {
-      if (reqId !== currentContactsReqId) return;
+      if (!user || reqId !== currentContactsReqId) return;
       contactsLoading = false;
       contactsError =
         err.message || "Não foi possível carregar os contatos do servidor.";
@@ -463,6 +563,7 @@ export function createCRMController(model) {
   }
   function logout(message) {
     const hadSession = Boolean(user);
+    const isServerUser = Boolean(user && isUuid(user.id));
     selectedContacts.clear();
     serverContacts = null;
     serverTotal = null;
@@ -470,12 +571,26 @@ export function createCRMController(model) {
     serverUsers = null;
     activeProfileContact = null;
     serverContactCache.clear();
+    contactsLoading = false;
+    contactsError = null;
+    currentContactsReqId++;
+    currentAdherenceReqId++;
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelLoading = false;
     funnelError = null;
     currentFunnelReqId++;
+    currentLossesReqId++;
+    serverLosses = [];
+    lossesLoading = false;
+    lossesError = null;
     user = null;
+    if (isServerUser) {
+      state = D.createEmptyState();
+      try {
+        localStorage.removeItem(KEY);
+      } catch {}
+    }
     closeModal();
     render();
     if (message) toast(message);
@@ -513,13 +628,17 @@ export function createCRMController(model) {
     serverTotalPages = 1;
     contactsLoading = false;
     contactsError = null;
+    currentContactsReqId++;
+    currentAdherenceReqId++;
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelError = null;
-    if (page === "contacts") {
+    if (isContactsListingPage()) {
       fetchServerContacts();
     } else if (page === "funnel") {
       fetchServerFunnel();
+    } else if (page === "losses") {
+      fetchServerLosses();
     }
     render();
     if (typeof window !== "undefined") window.scrollTo(0, 0);
@@ -643,9 +762,9 @@ export function createCRMController(model) {
       }<div class="list-row"><span class="avatar">${icon("users")}</span><div><p>${state.contacts.filter((c) => !c.plan && !D.outsideCadence(c) && c.stage === 3).length} contatos prontos para doar</p><small>Na etapa de decisão de doação</small></div><button class="icon-button right" data-action="nav" data-id="funnel" aria-label="Ver funil">${icon("arrow")}</button></div></div></section></div>`
     );
   }
-  function filterContacts() {
+  function filterContacts(contacts = state.contacts) {
     const q = filters.q.toLocaleLowerCase("pt-BR");
-    return state.contacts.filter(
+    return contacts.filter(
       (c) =>
         (!q ||
           [c.name, c.email, c.phone, c.document].some((v) =>
@@ -659,7 +778,7 @@ export function createCRMController(model) {
         (!filters.funnel || c.funnel === filters.funnel) &&
         (!filters.status ||
           (filters.status === "Sócio Inscrito"
-            ? D.enrolled(state, c)
+            ? isEnrolled(c)
             : (c.plan?.status || "Potencial doador") === filters.status)) &&
         (!filters.stage || String(c.stage) === filters.stage),
     );
@@ -741,7 +860,10 @@ export function createCRMController(model) {
     );
   }
   function lossesFunnel() {
-    const cs = filterContacts().filter(
+    const cs = filterContacts([
+      ...serverLosses,
+      ...(isUuid(user.id) ? [] : state.contacts.filter((contact) => !isServerLossContact(contact))),
+    ]).filter(
       (c) =>
         D.outsideCadence(c) &&
         (!filters.lossReason || c.cadenceExit.reason === filters.lossReason),
@@ -767,18 +889,14 @@ export function createCRMController(model) {
         "Relacionamentos fora da cadência, em acompanhamento de recuperação. O status financeiro dos doadores é preservado.",
       ) +
       filtersBar +
+      (lossesLoading ? '<p role="status">Carregando o funil de perdas…</p>' : "") +
+      (lossesError ? `<div class="notice red" role="alert">${esc(lossesError)} ${button("Tentar novamente", "retry-losses")}</div>` : "") +
       `<div class="funnel-toolbar"><small>${cs.length} relacionamentos fora da cadência · incluindo doadores</small></div><div class="kanban compact-kanban losses-kanban">${D.LOSS_STAGES.map(
         (name, i) =>
           `<section class="column is-selected" aria-label="Perdas em ${esc(name)}"><div class="column-heading"><span class="stage-number">${i + 1}</span><h3>${esc(name)}</h3><span class="stage-count">${cs.filter((c) => D.lossStage(c) === i).length}</span></div><div class="column-cards" tabindex="0" role="region" aria-label="Perdas em ${esc(name)}">${cs
             .filter((c) => D.lossStage(c) === i)
             .map((c) => {
-              const stageAtExit = c.cadenceExit.stage;
-              const lastCaptureStage =
-                Number.isInteger(stageAtExit) &&
-                stageAtExit >= 0 &&
-                stageAtExit < D.STAGES.length
-                  ? D.STAGES[stageAtExit]
-                  : "Não informada";
+              const lastCaptureStage = lossCaptureStageName(c.cadenceExit);
               return `<button type="button" class="card compact-card loss-card" data-action="profile" data-id="${c.id}" aria-label="Ver detalhes de ${esc(c.name)}. Última etapa de captação: ${esc(lastCaptureStage)}"><span class="compact-contact">${avatar(c)}<span class="compact-card-info"><span class="contact-name">${esc(c.name)}</span><small>${esc(c.origin)} · ${esc(c.funnel)}</small></span><span class="card-move" aria-hidden="true">${icon("arrow")}</span></span><span class="loss-capture-stage"><span>Última etapa de captação</span><strong>${esc(lastCaptureStage)}</strong></span></button>`;
             })
             .join("") ||
@@ -787,14 +905,31 @@ export function createCRMController(model) {
       ).join("")}</div>`
     );
   }
+  function lossCaptureStageName(exit) {
+    if (exit.episodeId) return exit.captureStageName || "Não informada";
+    return Number.isInteger(exit.stage) && exit.stage >= 0 && exit.stage < D.STAGES.length
+      ? D.STAGES[exit.stage]
+      : "Não informada";
+  }
+  const lossReasonCodes = [
+    "sem_interesse", "sem_disponibilidade_financeira", "sem_retorno",
+    "momento_inadequado", "outros",
+  ];
   function exitCadenceForm(id) {
-    const c = state.contacts.find((c) => c.id === id);
+    const c = findContactById(id);
     if (!c || D.outsideCadence(c))
       throw Error("Contato inválido ou já fora da cadência.");
+    const persisted = isServerLossContact(c);
+    const today = persisted ? lossCivilDate() : D.today();
+    const registered = persisted ? lossCivilDate(new Date(c.created)) : c.created.slice(0, 10);
     formModal(
       "Registrar perda",
-      `<p class="notice">${esc(c.name)} sairá da cadência principal. Seu cadastro e histórico serão preservados${c.plan ? ", sem alteração do status financeiro" : ""}.</p>${selectField("Motivo da perda *", "reason", D.LOSS_REASONS)}${field("Data da saída *", "date", D.today(), "date", `required min="${esc(c.created.slice(0, 10))}" max="${D.today()}"`)}<div class="field"><label for="f-note">Observação (obrigatória em Outros)</label><textarea id="f-note" name="note" maxlength="2000"></textarea></div>`,
+      `<p class="notice">${esc(c.name)} sairá da cadência principal. Seu cadastro e histórico serão preservados${c.plan ? ", sem alteração do status financeiro" : ""}.</p>${selectField("Motivo da perda *", "reason", D.LOSS_REASONS)}${field("Data da saída *", "date", today, "date", `required min="${esc(registered)}" max="${today}"`)}<div class="field"><label for="f-note">Observação (obrigatória em Outros)</label><textarea id="f-note" name="note" maxlength="2000"></textarea></div>`,
       (d) => {
+        if (persisted) return saveServerLoss(c, "exit", {
+          reasonCode: lossReasonCodes[D.LOSS_REASONS.indexOf(d.reason)],
+          exitDate: d.date, note: d.note,
+        }, "Perda registrada. Relacionamento fora da cadência.");
         D.exitCadence(state, user, id, d);
         save();
         closeModal();
@@ -1382,9 +1517,11 @@ export function createCRMController(model) {
     update();
   }
   function moveLossForm(id) {
-    const c = state.contacts.find((c) => c.id === id);
+    const c = findContactById(id);
     if (!D.outsideCadence(c))
       throw Error("Contato não está no funil de perdas.");
+    const persisted = isServerLossContact(c);
+    const minimum = persisted ? nextLossCivilDate() : D.today();
     formModal(
       "Mover etapa de perdas",
       `<p class="notice green">${esc(c.name)} · ${esc(c.cadenceExit.reason)}</p>${selectField(
@@ -1392,8 +1529,15 @@ export function createCRMController(model) {
         "lossStage",
         D.LOSS_STAGES.map((name, i) => [i, name]),
         D.lossStage(c),
-      )}${field("Data da retomada *", "followUpDate", c.cadenceExit.followUpDate || D.today(), "date", `min="${D.today()}"`)}<div class="field"><label for="f-note">Observação da movimentação</label><textarea id="f-note" name="note" maxlength="2000"></textarea></div>`,
+      )}${field("Data da retomada *", "followUpDate", c.cadenceExit.followUpDate || minimum, "date", `min="${minimum}"`)}<div class="field"><label for="f-note">Observação da movimentação</label><textarea id="f-note" name="note" maxlength="2000"></textarea></div>`,
       (d) => {
+        if (persisted) {
+          const stage = Number(d.lossStage);
+          if (stage === 2 && (!D.validDate(d.followUpDate) || d.followUpDate < nextLossCivilDate())) {
+            throw Error("Informe uma data de retomada posterior a hoje.");
+          }
+          return saveServerLoss(c, "move", { stage, note: d.note, followUpDate: d.followUpDate }, "Etapa de perdas atualizada.");
+        }
         D.moveLoss(
           state,
           user,
@@ -1421,8 +1565,9 @@ export function createCRMController(model) {
     update();
   }
   function resumeCadenceForm(id) {
-    const c = state.contacts.find((c) => c.id === id);
+    const c = findContactById(id);
     if (!D.outsideCadence(c)) throw Error("Contato não está fora da cadência.");
+    const persisted = isServerLossContact(c);
     formModal(
       "Retomar cadência",
       `<p class="notice green">${esc(c.name)} · ${esc(c.cadenceExit.reason)}. A retomada preserva o histórico e o status financeiro.</p>${selectField(
@@ -1432,6 +1577,9 @@ export function createCRMController(model) {
         c.cadenceExit.stage,
       )}<div class="field"><label for="f-reason">Motivo da retomada *</label><textarea id="f-reason" name="reason" required maxlength="2000"></textarea></div>`,
       (d) => {
+        if (persisted) return saveServerLoss(c, "resume", {
+          stage: d.stage === "" ? undefined : Number(d.stage), reason: d.reason,
+        }, "Relacionamento retornou à cadência.");
         D.resumeCadence(state, user, id, Number(d.stage), d.reason);
         save();
         closeModal();
@@ -1483,9 +1631,9 @@ export function createCRMController(model) {
         });
         return true;
       case "select-filtered": {
-        const isDonors = page === "donors";
-        if (!isDonors && serverContacts !== null && typeof fetch === "function") {
+        if (serverContacts !== null && typeof fetch === "function") {
           const checked = b.checked;
+          const reqId = currentContactsReqId;
           const params = new URLSearchParams({
             page: "1",
             pageSize: "1000",
@@ -1494,7 +1642,7 @@ export function createCRMController(model) {
           fetch(`/api/contacts?${params.toString()}`, { cache: "no-store" })
             .then((res) => (res.ok ? res.json() : null))
             .then((data) => {
-              if (!data || !Array.isArray(data.contacts)) return;
+              if (!user || reqId !== currentContactsReqId || !data || !Array.isArray(data.contacts)) return;
               for (const sc of data.contacts) {
                 serverContactCache.set(sc.id, sc);
                 if (emailEligible(sc)) {
@@ -1519,9 +1667,8 @@ export function createCRMController(model) {
         return true;
       }
       case "select-page": {
-        const isDonors = page === "donors";
         const currentItems =
-          !isDonors && serverContacts !== null
+          serverContacts !== null
             ? serverContacts
             : visibleContacts().slice((contactPage - 1) * 10, contactPage * 10);
         const eligible = currentItems.filter(emailEligible);
@@ -1555,7 +1702,7 @@ export function createCRMController(model) {
   }
   function selectionToolbar(pageContacts = []) {
     cleanContactSelection();
-    const isUsingServer = page !== "donors" && serverContacts !== null;
+    const isUsingServer = serverContacts !== null;
     const pageEligible = pageContacts.filter(emailEligible),
       allPageSelected =
         pageEligible.length > 0 &&
@@ -1656,7 +1803,7 @@ export function createCRMController(model) {
     }
 
     const localVisible = visibleContacts();
-    const isUsingServer = !isDonors && serverContacts !== null;
+    const isUsingServer = serverContacts !== null;
     const pageItems = isUsingServer
       ? serverContacts
       : localVisible.slice((contactPage - 1) * 10, contactPage * 10);
@@ -1712,7 +1859,7 @@ export function createCRMController(model) {
         ? `<div class="table-wrap"><table><thead><tr><th class="checkbox-cell"><input type="checkbox" data-action="select-page" aria-label="Selecionar todos os contatos da página atual" ${allPageSelected ? "checked" : ""} ${pageEligible.length ? "" : "disabled"}><span class="sr-only">Selecionar destinatário</span></th><th>Relacionamento</th><th>Origem</th><th>${isDonors ? "Compromisso / recebido" : "Etapa / compromisso"}</th><th>Status</th><th>Responsável</th><th></th></tr></thead><tbody>${pageItems
           .map(
             (c) =>
-              `<tr class="${selectedContacts.has(c.id) ? "selected-row" : ""}"><td class="checkbox-cell"><input type="checkbox" data-action="select-contact" data-id="${c.id}" aria-label="Selecionar ${esc(c.name)} para enviar e-mail" ${selectedContacts.has(c.id) ? "checked" : ""} ${emailEligible(c) ? "" : `disabled title="${c.optOut ? "Contato descadastrado de e-mails" : "Sem e-mail válido"}"`}></td><td>${contactCell(c)}</td><td>${esc(c.origin)}<small style="display:block">${c.funnel}</small></td><td>${c.plan ? "Compromisso: " + money(c.plan.amount) + '<small style="display:block">' + c.plan.mode + " · Recebido: " + money(total(state.payments.filter((p) => p.contactId === c.id))) + "</small>" : esc(D.STAGES[c.stage])}</td><td>${statusBadge(c)} ${c.optOut ? badge("Descadastrado", "gray") : ""}</td><td>${esc(resolveOwnerName(c))}</td><td><button class="icon-button" data-action="profile" data-id="${c.id}" aria-label="Abrir ficha de ${esc(c.name)}">${icon("arrow")}</button></td></tr>`,
+              `<tr class="${selectedContacts.has(c.id) ? "selected-row" : ""}"><td class="checkbox-cell"><input type="checkbox" data-action="select-contact" data-id="${c.id}" aria-label="Selecionar ${esc(c.name)} para enviar e-mail" ${selectedContacts.has(c.id) ? "checked" : ""} ${emailEligible(c) ? "" : `disabled title="${c.optOut ? "Contato descadastrado de e-mails" : "Sem e-mail válido"}"`}></td><td>${contactCell(c)}</td><td>${esc(c.origin)}<small style="display:block">${c.funnel}</small></td><td>${c.plan ? "Compromisso: " + money(c.plan.amount) + '<small style="display:block">' + c.plan.mode + " · Recebido: " + money(receivedAmount(c)) + "</small>" : esc(D.STAGES[c.stage])}</td><td>${statusBadge(c)} ${c.optOut ? badge("Descadastrado", "gray") : ""}</td><td>${esc(resolveOwnerName(c))}</td><td><button class="icon-button" data-action="profile" data-id="${c.id}" aria-label="Abrir ficha de ${esc(c.name)}">${icon("arrow")}</button></td></tr>`,
           )
           .join(
             "",
@@ -2068,7 +2215,7 @@ export function createCRMController(model) {
         contactPage = 1;
         serverContacts = null;
         lastContactsRequestKey = "";
-        if (page === "contacts") fetchServerContacts();
+        if (isContactsListingPage()) fetchServerContacts();
         if (page === "funnel") fetchServerFunnel();
         const pos = e.target.selectionStart;
         $("#main").markup = content() + pageFooter();
@@ -2083,7 +2230,7 @@ export function createCRMController(model) {
         contactPage = 1;
         serverContacts = null;
         lastContactsRequestKey = "";
-        if (page === "contacts") fetchServerContacts();
+        if (isContactsListingPage()) fetchServerContacts();
         if (page === "funnel") fetchServerFunnel();
         render();
       }),
@@ -2127,6 +2274,7 @@ export function createCRMController(model) {
   }
   let returnFocus;
   function closeModal() {
+    currentAdherenceReqId++;
     const m = $("#modal");
     if (m.open) m.close();
     m.markup = "";
@@ -2312,7 +2460,7 @@ export function createCRMController(model) {
         lastContactsRequestKey = "";
         closeModal();
         if (page === "funnel") fetchServerFunnel();
-        if (page === "contacts") {
+        if (isContactsListingPage()) {
           await fetchServerContacts(true);
         } else {
           render();
@@ -2355,7 +2503,10 @@ export function createCRMController(model) {
 
   function renderProfileModal(c) {
     const id = c.id;
-    const ps = state.payments.filter((p) => p.contactId === id);
+    const ps =
+      Array.isArray(c.payments) && c.payments.length > 0
+        ? c.payments
+        : state.payments.filter((p) => p.contactId === id);
     const optOutRec = c.optOutDetails || getActiveOptOutRec(state, id);
     const hasOptOut = !!(c.optOut || optOutRec);
     const optOutAt = optOutRec?.at || optOutRec?.data_hora;
@@ -2379,7 +2530,7 @@ export function createCRMController(model) {
     const history = Array.isArray(c.history) ? c.history : [];
     modal(
       "Ficha de relacionamento",
-      `<div class="profile-hero">${avatar(c)}<div><h2>${esc(c.name)}</h2><p style="margin-top:7px">${statusBadge(c)} ${badge(c.type, "gold")}  ${hasOptOut ? badge("Descadastrado", "gray") : ""}</p></div></div>${hasOptOut ? `<div class="notice red" style="margin-bottom:18px"><strong>Contato com opt-out ativo</strong>${optOutAt ? " · " + date(optOutAt) + " " + time(optOutAt) : ""}${optOutActor ? " · " + esc(optOutActor) : ""}${optOutReason ? "<br><small>" + esc(optOutReason) + "</small>" : ""}</div>` : ""}<div class="profile-grid"><div><dl class="details"><div><dt>E-mail</dt><dd>${esc(c.email || "Não informado")}</dd></div><div><dt>Telefone</dt><dd>${esc(c.phone || "Não informado")}</dd></div><div><dt>CPF / CNPJ</dt><dd>${esc(c.document || "Não informado")}</dd></div><div><dt>Origem</dt><dd>${esc(c.origin)} · ${c.funnel}</dd></div><div><dt>Responsável</dt><dd>${esc(resolveOwnerName(c))}</dd></div><div><dt>Desde</dt><dd>${date(c.created)}</dd></div></dl><div class="notice green"><small>Etapa atual</small><p>${D.STAGES[c.stage]}</p>${D.outsideCadence(c) ? `<p>Etapa de perdas: ${esc(D.LOSS_STAGES[D.lossStage(c)])}</p>${c.cadenceExit.followUpDate ? `<p>Retomada agendada: ${date(c.cadenceExit.followUpDate)}</p>` : ""}<p><b>Fora da cadência</b> · ${esc(c.cadenceExit.reason)}</p><p>${esc(c.cadenceExit.note)}</p><p>Saída: ${date(c.cadenceExit.date)} · ${esc(c.cadenceExit.actorName)}</p><p>Última etapa: ${esc(D.STAGES[c.cadenceExit.stage])}</p>` : ""}${c.plan ? `<p style="margin-top:10px">Compromisso: <b>${money(c.plan.amount)}</b> · ${c.plan.mode}${c.plan.due ? " · Dia " + c.plan.due : ""}</p>` : ""}</div>${enrollmentInfo(c)}${intakeSummary(c)}${contactTasks(c)}<div class="profile-actions">${button("Editar", "contact", id, "secondary small", "edit")}${D.outsideCadence(c) ? button("Mover etapa de perdas", "loss-move", id, "secondary small") + button("Retomar cadência", "cadence-resume", id, "secondary small") : button("Registrar perda", "cadence-exit", id, "secondary small")}${!c.plan && !D.outsideCadence(c) ? button("Mover etapa", "move", id, "secondary small", "funnel") + button("Converter em doador", "convert", id, "small", "heart") : c.plan ? button("Registrar doação", "payment", id, "small", "plus") + button("Alterar status", "donor-status", id, "secondary small") : ""}${button("Registrar interação", "interaction", id, "secondary small", "plus")}${button("Registrar resposta", "response", id, "secondary small", "mail")}${c.plan ? button("Comprovante de adesão", "adherence", id, "quiet small", "file") : ""}${!hasOptOut && c.email ? button("Enviar mensagem", "contact-mail", id, "quiet small", "mail") : ""}${!hasOptOut ? button("Registrar opt-out", "optout", id, "secondary small") : ""}${user.role === "Administrador" ? button("Excluir contato", "delete-contact", id, "danger small") : ""}</div>${ps.length
+      `<div class="profile-hero">${avatar(c)}<div><h2>${esc(c.name)}</h2><p style="margin-top:7px">${statusBadge(c)} ${badge(c.type, "gold")}  ${hasOptOut ? badge("Descadastrado", "gray") : ""}</p></div></div>${hasOptOut ? `<div class="notice red" style="margin-bottom:18px"><strong>Contato com opt-out ativo</strong>${optOutAt ? " · " + date(optOutAt) + " " + time(optOutAt) : ""}${optOutActor ? " · " + esc(optOutActor) : ""}${optOutReason ? "<br><small>" + esc(optOutReason) + "</small>" : ""}</div>` : ""}<div class="profile-grid"><div><dl class="details"><div><dt>E-mail</dt><dd>${esc(c.email || "Não informado")}</dd></div><div><dt>Telefone</dt><dd>${esc(c.phone || "Não informado")}</dd></div><div><dt>CPF / CNPJ</dt><dd>${esc(c.document || "Não informado")}</dd></div><div><dt>Origem</dt><dd>${esc(c.origin)} · ${c.funnel}</dd></div><div><dt>Responsável</dt><dd>${esc(resolveOwnerName(c))}</dd></div><div><dt>Desde</dt><dd>${date(c.created)}</dd></div></dl><div class="notice green"><small>Etapa atual</small><p>${D.STAGES[c.stage]}</p>${D.outsideCadence(c) ? `<p>Etapa de perdas: ${esc(D.LOSS_STAGES[D.lossStage(c)])}</p>${c.cadenceExit.followUpDate ? `<p>Retomada agendada: ${date(c.cadenceExit.followUpDate)}</p>` : ""}<p><b>Fora da cadência</b> · ${esc(c.cadenceExit.reason)}</p><p>${esc(c.cadenceExit.note)}</p><p>Saída: ${date(c.cadenceExit.date)} · ${esc(c.cadenceExit.actorName)}</p><p>Última etapa: ${esc(lossCaptureStageName(c.cadenceExit))}</p>` : ""}${c.plan ? `<p style="margin-top:10px">Compromisso: <b>${money(c.plan.amount)}</b> · ${c.plan.mode}${c.plan.due ? " · Dia " + c.plan.due : ""}</p>` : ""}</div>${enrollmentInfo(c)}${intakeSummary(c)}${contactTasks(c)}<div class="profile-actions">${button("Editar", "contact", id, "secondary small", "edit")}${D.outsideCadence(c) ? button("Mover etapa de perdas", "loss-move", id, "secondary small") + button("Retomar cadência", "cadence-resume", id, "secondary small") : button("Registrar perda", "cadence-exit", id, "secondary small")}${!c.plan && !D.outsideCadence(c) ? button("Mover etapa", "move", id, "secondary small", "funnel") + button("Converter em doador", "convert", id, "small", "heart") : c.plan ? button("Registrar doação", "payment", id, "small", "plus") + button("Alterar status", "donor-status", id, "secondary small") : ""}${button("Registrar interação", "interaction", id, "secondary small", "plus")}${button("Registrar resposta", "response", id, "secondary small", "mail")}${c.plan ? button("Comprovante de adesão", "adherence", id, "quiet small", "file") : ""}${!hasOptOut && c.email ? button("Enviar mensagem", "contact-mail", id, "quiet small", "mail") : ""}${!hasOptOut ? button("Registrar opt-out", "optout", id, "secondary small") : ""}${user.role === "Administrador" ? button("Excluir contato", "delete-contact", id, "danger small") : ""}</div>${ps.length
         ? `<h3 style="margin:22px 0 8px">Contribuições · ${money(total(ps))}</h3>${ps
           .slice(0, 4)
           .map(
@@ -2397,7 +2548,7 @@ export function createCRMController(model) {
   async function profile(id) {
     const shouldUseApi =
       typeof fetch === "function" &&
-      (page === "contacts" || isUuid(id) || serverContactCache.has(id));
+      (isContactsListingPage() || isUuid(id) || serverContactCache.has(id));
 
     if (shouldUseApi) {
       try {
@@ -2553,6 +2704,7 @@ export function createCRMController(model) {
           save();
           closeModal();
           if (page === "funnel") fetchServerFunnel();
+          if (isContactsListingPage()) await fetchServerContacts(true);
           render();
           renderProfileModal(updated);
           toast("Adesão formalizada sem lançamento financeiro antecipado.");
@@ -2589,13 +2741,111 @@ export function createCRMController(model) {
     };
   }
   function adherence(id) {
-    const c = state.contacts.find((c) => c.id === id);
+    const c = findContactById(id);
+    if (!c || !c.plan) {
+      throw Error("Este contato não possui plano de adesão confirmado.");
+    }
+    const canUseServerPdf =
+      typeof fetch === "function" &&
+      (isUuid(c.id) || serverContactCache.has(c.id));
+    const receiptFile = c.plan.receiptFile;
+    const integrityNote = receiptFile
+      ? `<p class="muted" style="font-size:11px;margin-top:8px">Arquivo registrado: <code>${esc(receiptFile.nomeOriginal)}</code> · SHA-256: <code>${esc(String(receiptFile.hashSha256 || "").slice(0, 16))}…</code></p>`
+      : "";
     modal(
       "Comprovante de adesão",
-      `<div class="receipt">${brand()}<div class="eyebrow">Cuidar, contribuir, transformar</div><h2>Compromisso de contribuição</h2><p>${esc(c.name)} · ${esc(c.email || c.phone)}</p><strong class="amount">${money(c.plan.amount)}</strong><dl class="details"><div><dt>Modalidade</dt><dd>${c.plan.mode}</dd></div><div><dt>Adesão</dt><dd>${monthLabel(c.plan.since)}</dd></div><div><dt>Vencimento</dt><dd>${c.plan.due ? "Todo dia " + c.plan.due : "Contribuição única"}</dd></div><div><dt>Situação</dt><dd>${c.plan.status}</dd></div></dl><p>Obrigado por caminhar com a Luz da Esperança.</p><small>Comprovante de adesão · Não representa confirmação de pagamento.</small></div>`,
+      `<div class="receipt">${brand()}<div class="eyebrow">Cuidar, contribuir, transformar</div><h2>Compromisso de contribuição</h2><p>${esc(c.name)} · ${esc(c.type || "PF")}${c.document ? " · " + esc(c.document) : ""}</p><p>${esc(c.email || c.phone || "Sem contato informado")}</p><strong class="amount">${money(c.plan.amount)}</strong><dl class="details"><div><dt>Modalidade</dt><dd>${esc(c.plan.mode)}</dd></div><div><dt>Adesão</dt><dd>${monthLabel(c.plan.since)}</dd></div><div><dt>Vencimento</dt><dd>${c.plan.due ? "Todo dia " + c.plan.due : "Contribuição única"}</dd></div><div><dt>Situação</dt><dd>${esc(c.plan.status)}</dd></div></dl><p>Obrigado por caminhar com a Luz da Esperança.</p><small>Aviso legal: este termo de adesão institucional não comprova liquidação financeira de doação.</small>${integrityNote}</div>`,
       button("Fechar", "close") +
-      button("Imprimir / salvar PDF", "print", "", "", "download"),
+        (canUseServerPdf
+          ? button("Imprimir", "print", "", "secondary") +
+            button(
+              "Baixar comprovante PDF",
+              "download-adherence-pdf",
+              c.id,
+              "",
+              "download",
+            )
+          : button("Imprimir / salvar PDF", "print", "", "", "download")),
     );
+  }
+  async function downloadAdherencePdf(id) {
+    const c = findContactById(id);
+    if (!c || !c.plan) {
+      toast("Este contato não possui plano de adesão confirmado.", "error");
+      return;
+    }
+    if (typeof fetch !== "function") {
+      window.print();
+      return;
+    }
+    const reqId = ++currentAdherenceReqId;
+    try {
+      const genRes = await fetch(`/api/contacts/${id}/comprovante-adesao`, {
+        method: "POST",
+        headers: {
+          "Idempotency-Key": generateIdempotencyKey(),
+        },
+        cache: "no-store",
+      });
+      if (!user || reqId !== currentAdherenceReqId) return;
+      if (genRes.status === 401) {
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      const meta = await genRes.json().catch(() => ({}));
+      if (!user || reqId !== currentAdherenceReqId) return;
+      if (!genRes.ok || !meta.arquivo) {
+        toast(
+          meta.error || "Não foi possível gerar o comprovante de adesão em PDF.",
+          "error",
+        );
+        return;
+      }
+
+      const updatedPlan = { ...c.plan, receiptFile: meta.arquivo };
+      const updatedContact = { ...c, plan: updatedPlan };
+      serverContactCache.set(id, updatedContact);
+      if (activeProfileContact && activeProfileContact.id === id) {
+        activeProfileContact = updatedContact;
+      }
+      if (Array.isArray(serverContacts)) {
+        const idx = serverContacts.findIndex((x) => x.id === id);
+        if (idx >= 0) serverContacts[idx] = updatedContact;
+      }
+
+      const pdfRes = await fetch(`/api/contacts/${id}/comprovante-adesao`, {
+        cache: "no-store",
+      });
+      if (!user || reqId !== currentAdherenceReqId) return;
+      if (pdfRes.status === 401) {
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      if (!pdfRes.ok) {
+        const errData = await pdfRes.json().catch(() => ({}));
+        toast(
+          errData.error || "Não foi possível baixar o PDF do comprovante de adesão.",
+          "error",
+        );
+        return;
+      }
+      const pdfBytes = await pdfRes.arrayBuffer();
+      if (!user || reqId !== currentAdherenceReqId) return;
+
+      download(
+        meta.arquivo.nomeOriginal || "comprovante-adesao.pdf",
+        pdfBytes,
+        "application/pdf",
+      );
+      adherence(id);
+      toast("Comprovante institucional de adesão gerado e baixado em PDF.");
+    } catch (err) {
+      if (!user || reqId !== currentAdherenceReqId) return;
+      toast(
+        err?.message || "Não foi possível baixar o comprovante de adesão.",
+        "error",
+      );
+    }
   }
   function interactionForm(id) {
     const nowLocal = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
@@ -2702,7 +2952,7 @@ export function createCRMController(model) {
         if (isOptOut) {
           selectedContacts.delete(id);
           lastContactsRequestKey = "";
-          if (page === "contacts") await fetchServerContacts(true);
+          if (isContactsListingPage()) await fetchServerContacts(true);
         }
         closeModal();
         await profile(id);
@@ -2750,7 +3000,7 @@ export function createCRMController(model) {
         selectedContacts.delete(id);
         lastContactsRequestKey = "";
         closeModal();
-        if (page === "contacts") await fetchServerContacts(true);
+        if (isContactsListingPage()) await fetchServerContacts(true);
         await profile(id);
         toast("Opt-out registrado com sucesso.");
       },
@@ -2914,7 +3164,7 @@ export function createCRMController(model) {
     );
   }
   function enrollmentInfo(c) {
-    if (!D.enrolled(state, c)) return "";
+    if (!isEnrolled(c)) return "";
     const since = c.plan.adheredAt,
       days = since
         ? Math.max(0, Math.floor((Date.now() - Date.parse(since)) / 86400000))
@@ -3561,7 +3811,7 @@ export function createCRMController(model) {
               (v) =>
                 '"' +
                 String(v ?? "")
-                  .replace(/^[=+@-]/, "'$&")
+                  .replace(/^(?:[\t\r\n ]*[=+\-@]|[\t\r])/, "'$&")
                   .replace(/"/g, '""') +
                 '"',
             )
@@ -3597,7 +3847,7 @@ export function createCRMController(model) {
     // A exportação filtrada considera todos os resultados do servidor. A
     // exportação selecionada envia apenas os IDs marcados, inclusive os que
     // foram escolhidos em outras páginas.
-    if (page === "contacts" && typeof fetch === "function") {
+    if (isContactsListingPage() && typeof fetch === "function") {
       try {
         const params = new URLSearchParams({
           export: "csv",
@@ -3663,7 +3913,7 @@ export function createCRMController(model) {
           c.funnel,
           D.STAGES[c.stage],
           c.plan?.status || "Potencial doador",
-          D.enrolled(state, c) ? "Sócio Inscrito" : "",
+          isEnrolled(c) ? "Sócio Inscrito" : "",
         ]),
       ]),
     );
@@ -3779,6 +4029,9 @@ export function createCRMController(model) {
         case "adherence":
           adherence(id);
           break;
+        case "download-adherence-pdf":
+          downloadAdherencePdf(id);
+          break;
         case "interaction":
           interactionForm(id);
           break;
@@ -3892,6 +4145,9 @@ export function createCRMController(model) {
           render();
           automationRunDetail(id);
           break;
+        case "retry-losses":
+          fetchServerLosses();
+          break;
         case "cadence-exit":
           exitCadenceForm(id);
           break;
@@ -3978,7 +4234,7 @@ export function createCRMController(model) {
           contactPage = 1;
           serverContacts = null;
           lastContactsRequestKey = "";
-          if (page === "contacts") fetchServerContacts();
+          if (isContactsListingPage()) fetchServerContacts();
           render();
           break;
         case "finance-tab":
@@ -4001,7 +4257,7 @@ export function createCRMController(model) {
           contactPage = 1;
           serverContacts = null;
           lastContactsRequestKey = "";
-          if (page === "contacts") fetchServerContacts();
+          if (isContactsListingPage()) fetchServerContacts();
           if (page === "funnel") fetchServerFunnel();
           render();
           break;
@@ -4009,14 +4265,14 @@ export function createCRMController(model) {
           contactPage--;
           serverContacts = null;
           lastContactsRequestKey = "";
-          if (page === "contacts") fetchServerContacts();
+          if (isContactsListingPage()) fetchServerContacts();
           render();
           break;
         case "next":
           contactPage++;
           serverContacts = null;
           lastContactsRequestKey = "";
-          if (page === "contacts") fetchServerContacts();
+          if (isContactsListingPage()) fetchServerContacts();
           render();
           break;
         case "list":
@@ -4153,7 +4409,7 @@ export function createCRMController(model) {
               lastContactsRequestKey = "";
               closeModal();
               if (page === "funnel") fetchServerFunnel();
-              if (page === "contacts") {
+              if (isContactsListingPage()) {
                 await fetchServerContacts(true);
               } else {
                 render();
@@ -4405,7 +4661,11 @@ export function createCRMController(model) {
     emailComposeForm(draft);
   }
 
+  $("#modal").on("cancel", () => {
+    currentAdherenceReqId++;
+  });
   $("#modal").on("close", () => {
+    currentAdherenceReqId++;
     if (!$("#modal").open && user && ["contacts", "donors"].includes(page))
       render();
   });

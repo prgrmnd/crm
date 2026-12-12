@@ -559,4 +559,71 @@ describe("Issue #78: campanhas a partir de listas e snapshot congelado", () => {
     assert.equal(detail.response.status, 200);
     assert.equal(detail.body.campaign.recipients[0].status, "enviado");
   });
+
+  test("prévia compatibiliza lista do editor e confirma snapshot congelado", async () => {
+    const listId = randomUUID();
+    const eligible = await createContact("A Lista Compatível");
+    const noEmail = await createContact("B Lista Compatível Sem E-mail", null);
+
+    const preview = await requestPreview(listId, {
+      subject: "Assunto lista compatível",
+      body: "Corpo lista compatível",
+      list: {
+        name: `Lista local ${BATCH}`,
+        category: "Editor #80",
+        description: "Lista mantida pelo localStorage até a integração definitiva.",
+        compatibility: true,
+      },
+      contactIds: [eligible.id, noEmail.id, eligible.id, "id-invalido"],
+    });
+
+    assert.equal(preview.response.status, 201);
+    assert.equal(preview.body.listId, listId);
+    assert.equal(preview.body.total, 2);
+    assert.equal(preview.body.eligibleCount, 1);
+    assert.equal(preview.body.blockedCount, 1);
+
+    const persistedList = await prisma.listaContato.findUnique({
+      where: { id: listId },
+      include: { vinculos: true },
+    });
+    assert.ok(persistedList);
+    assert.equal(persistedList.nome, `Lista local ${BATCH}`);
+    assert.equal(persistedList.categoria, "Editor #80");
+    assert.deepEqual(
+      persistedList.vinculos.map((link) => link.contatoId).sort(),
+      [eligible.id, noEmail.id].sort(),
+    );
+
+    const confirmation = await requestConfirmation({
+      listId,
+      previewToken: preview.body.previewToken,
+      subject: "Assunto lista compatível",
+      body: "Corpo lista compatível",
+    });
+    assert.equal(confirmation.response.status, 201);
+    const campaign = confirmation.body.campaign;
+    assert.equal(campaign.recipients.length, 1);
+    assert.equal(campaign.recipients[0].contactId, eligible.id);
+    assert.equal(campaign.recipients[0].name, eligible.nome);
+    assert.equal(campaign.recipients[0].email, eligible.email);
+
+    const late = await createContact("C Adicionada Após Aprovação #80");
+    await addToList(listId, late.id);
+
+    const detail = await requestCampaign(campaign.id);
+    assert.equal(detail.response.status, 200);
+    assert.equal(detail.body.campaign.recipients.length, 1);
+    assert.equal(detail.body.campaign.recipients[0].contactId, eligible.id);
+    assert.equal(detail.body.campaign.recipients[0].email, eligible.email);
+  });
+
+  test("lista desconhecida sem metadados do editor continua retornando 404", async () => {
+    const preview = await requestPreview(randomUUID(), {
+      subject: "Assunto lista ausente",
+      body: "Corpo lista ausente",
+    });
+    assert.equal(preview.response.status, 404);
+    assert.equal(preview.body.code, "LISTA_NAO_ENCONTRADA");
+  });
 });

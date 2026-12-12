@@ -503,20 +503,12 @@ export function exportContactsToCSV(
   return "\uFEFF" + [headers.join(";"), ...rows].join("\r\n");
 }
 
-export async function queryContactsFromDatabase(
-  prisma: any,
-  params: ContactQueryParams = {},
-): Promise<PaginatedContactsResult> {
-  const page = Math.max(1, Number(params.page) || 1);
-  const pageSize = Math.max(1, Number(params.pageSize) || 10);
-  const emptyPage = (): PaginatedContactsResult => ({
-    contacts: [],
-    total: 0,
-    page: 1,
-    pageSize,
-    totalPages: 1,
-  });
+export interface ContactFilterBuildResult {
+  where: any;
+  empty: boolean;
+}
 
+export function buildContactWhere(params: ContactQueryParams = {}): ContactFilterBuildResult {
   const where: any = {
     excluidoEm: null,
   };
@@ -533,7 +525,7 @@ export async function queryContactsFromDatabase(
 
   if (params.ids && params.ids.length > 0) {
     const validIds = params.ids.filter(isValidUuid);
-    if (validIds.length === 0) return emptyPage();
+    if (validIds.length === 0) return { where, empty: true };
     where.id = { in: validIds };
   }
 
@@ -566,20 +558,20 @@ export async function queryContactsFromDatabase(
   }
 
   if (params.owner) {
-    if (!isValidUuid(params.owner)) return emptyPage();
+    if (!isValidUuid(params.owner)) return { where, empty: true };
     where.responsavelId = params.owner;
   }
 
   if (params.funnel) {
     const funnel = normalizeFunnel(params.funnel);
-    if (!funnel) return emptyPage();
+    if (!funnel) return { where, empty: true };
     where.classificacao = { equals: funnel };
   }
 
   if (params.stage !== undefined && params.stage !== "") {
     const stageIdx = Number(params.stage);
     if (!Number.isInteger(stageIdx) || stageIdx < 0 || stageIdx > 3) {
-      return emptyPage();
+      return { where, empty: true };
     }
     where.etapaCaptacao = { is: { ordem: stageIdx + 1 } };
   }
@@ -596,8 +588,7 @@ export async function queryContactsFromDatabase(
 
   if (params.status) {
     if (params.status === "Potencial doador") {
-      if (params.tab === "donors" || params.tab === "Doadores")
-        return emptyPage();
+      if (params.tab === "donors" || params.tab === "Doadores") return { where, empty: true };
       where.planosAdesao = { none: {} };
     } else if (
       ["Ativo", "Sócio Inscrito"].includes(params.status) &&
@@ -609,9 +600,30 @@ export async function queryContactsFromDatabase(
     ) {
       where.planosAdesao = { some: {} };
     } else {
-      return emptyPage();
+      return { where, empty: true };
     }
   }
+
+  return { where, empty: false };
+}
+
+export async function queryContactsFromDatabase(
+  prisma: any,
+  params: ContactQueryParams = {},
+): Promise<PaginatedContactsResult> {
+  const page = Math.max(1, Number(params.page) || 1);
+  const pageSize = Math.max(1, Number(params.pageSize) || 10);
+  const emptyPage = (): PaginatedContactsResult => ({
+    contacts: [],
+    total: 0,
+    page: 1,
+    pageSize,
+    totalPages: 1,
+  });
+
+  const built = buildContactWhere(params);
+  if (built.empty) return emptyPage();
+  const where = built.where;
 
   const now = new Date();
   const total = await prisma.contato.count({ where });
@@ -637,7 +649,7 @@ export async function queryContactsFromDatabase(
     },
     skip: (safePage - 1) * pageSize,
     take: pageSize,
-    orderBy: [{ dataCadastro: "desc" }, { criadoEm: "desc" }],
+    orderBy: [{ dataCadastro: "desc" }, { criadoEm: "desc" }, { id: "desc" }],
   });
 
   const contacts: Contact[] = rows.map((r: any) => mapDatabaseRowToContact(r));
@@ -649,6 +661,32 @@ export async function queryContactsFromDatabase(
     pageSize,
     totalPages,
   };
+}
+
+export async function resolveContactIdsByFilters(
+  prisma: any,
+  params: ContactQueryParams = {},
+): Promise<string[]> {
+  const built = buildContactWhere(params);
+  if (built.empty) return [];
+
+  const ids: string[] = [];
+  const pageSize = 1000;
+  let page = 1;
+  for (;;) {
+    const rows = await prisma.contato.findMany({
+      where: built.where,
+      select: { id: true },
+      orderBy: [{ dataCadastro: "desc" }, { criadoEm: "desc" }, { id: "desc" }],
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    });
+    rows.forEach((row: { id: string }) => ids.push(row.id));
+    if (rows.length < pageSize) break;
+    page += 1;
+  }
+
+  return ids;
 }
 
 /**

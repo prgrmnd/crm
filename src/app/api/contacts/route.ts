@@ -110,6 +110,7 @@ export async function GET(request: NextRequest) {
     origin,
     owner,
     period,
+    lossReason: searchParams.get("lossReason") || "",
     funnel,
     status,
     stage,

@@ -70,6 +70,7 @@ export interface ContactQueryParams {
   origin?: string;
   owner?: string;
   period?: string;
+  lossReason?: string;
   funnel?: string;
   status?: string;
   stage?: string | number;
@@ -363,6 +364,16 @@ function mapPreferenceToOptOutDetails(pref: any): ContactOptOutDetails | null {
   };
 }
 
+const activeLossEpisode = {
+  where: { encerradoEm: null },
+  include: {
+    motivo: true,
+    etapaPerda: true,
+    etapaCaptacaoSaida: true,
+    usuarioRegistro: { select: { nome: true } },
+  },
+} satisfies Prisma.Contato$episodiosPerdaArgs;
+
 function mapDatabaseRowToContact(
   r: any,
   history: HistoryEvent[] = [],
@@ -375,6 +386,7 @@ function mapDatabaseRowToContact(
   const summary =
     paymentSummary ?? summarizeRecebimentosRows(r.recebimentos);
   const socioInscrito = Boolean(plan && summary.count === 0);
+  const episode = r.episodiosPerda?.[0];
   return {
     id: r.id,
     name: r.nome,
@@ -397,6 +409,19 @@ function mapDatabaseRowToContact(
     optOut: Boolean(activeDescadastro),
     optOutDetails: mapPreferenceToOptOutDetails(activeDescadastro),
     plan,
+    ...(episode && {
+      cadenceExit: {
+        episodeId: episode.id,
+        reason: episode.motivo.nome,
+        note: episode.observacao ?? "",
+        date: episode.dataSaida.toISOString().slice(0, 10),
+        actorName: episode.usuarioRegistro.nome,
+        stage: (episode.etapaCaptacaoSaida?.ordem ?? 0) - 1,
+        captureStageName: episode.etapaCaptacaoSaida?.nome || "Não informada",
+        lossStage: episode.etapaPerda.ordem - 1,
+        followUpDate: episode.dataRetomada?.toISOString().slice(0, 10),
+      },
+    }),
     socioInscrito,
     receivedCount: summary.count,
     totalReceived: summary.total,
@@ -530,6 +555,8 @@ export function filterContactsList(
 
     if (tab === "captacao") {
       if (c.plan || c.cadenceExit) return false;
+    } else if (tab === "perdas") {
+      if (!c.cadenceExit || (params.lossReason && c.cadenceExit.reason !== params.lossReason)) return false;
     } else if (tab === "leads" || tab === "Potenciais" || tab === "Potenciais doadores") {
       if (c.plan) return false;
     } else if (tab === "donors" || tab === "Doadores") {
@@ -683,6 +710,12 @@ export async function queryContactsFromDatabase(
   const andClauses: any[] = [];
 
   const isCaptacao = params.tab === "captacao";
+  const isLosses = params.tab === "perdas";
+  const lossFilter: Prisma.EpisodioPerdaWhereInput = { encerradoEm: null };
+  if (isLosses) {
+    where.episodiosPerda = { some: lossFilter };
+    if (params.lossReason) lossFilter.motivo = { nome: params.lossReason };
+  }
   const isLeadsTab =
     params.tab === "leads" ||
     params.tab === "Potenciais" ||
@@ -832,10 +865,12 @@ export async function queryContactsFromDatabase(
   if (params.period) {
     const [year, month] = params.period.split("-").map(Number);
     if (Number.isFinite(year) && Number.isFinite(month) && month >= 1 && month <= 12) {
-      where.dataCadastro = {
+      const dateRange = {
         gte: new Date(Date.UTC(year, month - 1, 1)),
         lt: new Date(Date.UTC(year, month, 1)),
       };
+      if (isLosses) lossFilter.dataSaida = dateRange;
+      else where.dataCadastro = dateRange;
     }
   }
 
@@ -852,6 +887,7 @@ export async function queryContactsFromDatabase(
     include: {
       origem: true,
       etapaCaptacao: true,
+      episodiosPerda: activeLossEpisode,
       responsavel: { select: { id: true, nome: true, email: true } },
       planosAdesao: {
         orderBy: { criadoEm: "desc" },
@@ -875,7 +911,7 @@ export async function queryContactsFromDatabase(
     },
     skip: (safePage - 1) * pageSize,
     take: pageSize,
-    orderBy: [{ dataCadastro: "desc" }, { criadoEm: "desc" }],
+    orderBy: [{ dataCadastro: "desc" }, { criadoEm: "desc" }, { id: "asc" }],
   });
 
   const paymentSummaryByContactId = new Map<string, DatabasePaymentSummary>();
@@ -1341,6 +1377,7 @@ export async function getContact360FromDatabase(
     include: {
       origem: true,
       etapaCaptacao: true,
+      episodiosPerda: activeLossEpisode,
       responsavel: { select: { id: true, nome: true, email: true } },
       planosAdesao: {
         orderBy: { criadoEm: "desc" },

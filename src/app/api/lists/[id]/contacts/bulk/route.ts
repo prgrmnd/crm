@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
+import type { Prisma } from "@/generated/prisma/client.ts";
 import { getActiveSession, SESSION_COOKIE } from "@/lib/auth-service.ts";
 import { bulkAddContactsToList } from "@/lib/list-contact-service.ts";
-import { ContactServiceError } from "@/lib/contact-service.ts";
+import { ContactServiceError, isValidUuid, STRICT_UUID_REGEX } from "@/lib/contact-service.ts";
 import { withIdempotency } from "@/lib/idempotency-service.ts";
 import { getPrismaClient } from "@/lib/prisma.ts";
 
 function resolveCorrelationId(request: NextRequest): string {
-  return request.headers.get("x-correlation-id")?.trim() || randomUUID();
+  const requested = request.headers?.get?.("x-correlation-id")?.trim();
+  return requested && STRICT_UUID_REGEX.test(requested) ? requested : randomUUID();
 }
 
 export async function POST(
@@ -28,36 +30,52 @@ export async function POST(
 
   const { id } = await context.params;
   const correlationId = resolveCorrelationId(request);
+  if (!isValidUuid(id)) {
+    return NextResponse.json(
+      { error: "Identificador de lista inválido." },
+      { status: 400, headers: { "x-correlation-id": correlationId } },
+    );
+  }
+
   let body: unknown = null;
 
   try {
     body = await request.clone().json();
   } catch {
-    return NextResponse.json({ error: "Payload JSON inválido." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Payload JSON inválido." },
+      { status: 400, headers: { "x-correlation-id": correlationId } },
+    );
   }
+
+  const prisma = getPrismaClient();
 
   try {
     return await withIdempotency(
       request,
       {
         userId: authenticatedUser.id,
-        operation: "POST:/api/lists/:id/contacts/bulk",
+        operation: `POST:/api/lists/${id}/contacts/bulk`,
       },
       async (transaction) => {
-        const prisma = transaction ?? getPrismaClient();
-        const result = await bulkAddContactsToList(
-          prisma as any,
-          authenticatedUser,
-          id,
-          (body ?? {}) as any,
-          correlationId,
-        );
+        const execute = (tx: Prisma.TransactionClient) =>
+          bulkAddContactsToList(
+            tx,
+            authenticatedUser,
+            id,
+            (body ?? {}) as any,
+            correlationId,
+          );
+        const result = transaction
+          ? await execute(transaction)
+          : await prisma.$transaction(execute);
 
         return NextResponse.json(result, {
           status: 200,
           headers: { "x-correlation-id": correlationId },
         });
       },
+      prisma,
     );
   } catch (error) {
     if (error instanceof ContactServiceError) {

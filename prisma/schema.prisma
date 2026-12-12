@@ -128,6 +128,10 @@ model Usuario {
   arquivosCriados           ArquivoAnexo[]
   recebimentosRegistrados   Recebimento[]
   recibosEmitidos           Recibo[]
+  listasContatosCriadas     ListaContato[]       @relation("ListaContatoCriadaPor")
+  listasContatosAdicoes     ListaContatoVinculo[] @relation("ListaContatoVinculoAdicionadoPor")
+  campanhasCriadas          Campanha[]           @relation("CampanhaCriadaPor")
+  campanhasPrevias          CampanhaPrevia[]     @relation("CampanhaPreviaCriadaPor")
   @@index([criadoPorId], map: "usuarios_criado_por_idx")
   @@map("usuarios")
 }
@@ -233,6 +237,8 @@ model Contato {
   recebimentos            Recebimento[]
   contatosEtapas ContatoEtapa[]
   episodiosPerda EpisodioPerda[]
+  listasVinculos ListaContatoVinculo[]
+  campanhaDestinatarios CampanhaDestinatario[]
 
   @@index([responsavelId, dataCadastro], map: "contatos_responsavel_data_cadastro_idx")
   @@index([origemId, classificacao], map: "contatos_origem_classificacao_idx")
@@ -534,4 +540,107 @@ model Recibo {
   @@index([emitidoPorId], map: "recibos_emitido_por_idx")
   @@index([emitidoEm(sort: Desc)], map: "recibos_emitido_em_idx")
   @@map("recibos")
+}
+// PB-022: listas de contatos a partir das quais campanhas são criadas.
+model ListaContato {
+  id           String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm     DateTime              @default(now()) @map("criado_em") @db.Timestamptz(6)
+  atualizadoEm DateTime              @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  nome         String                @db.VarChar(180)
+  categoria    String                @default("Sem categoria") @db.VarChar(100)
+  descricao    String?               @db.VarChar(2000)
+  criadoPorId  String?               @map("criado_por_id") @db.Uuid
+  criadoPor    Usuario?              @relation("ListaContatoCriadaPor", fields: [criadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "listas_contatos_criado_por_id_fkey")
+  vinculos     ListaContatoVinculo[]
+  campanhas    Campanha[]
+  previas      CampanhaPrevia[]
+
+  @@index([criadoPorId], map: "listas_contatos_criado_por_idx")
+  @@map("listas_contatos")
+}
+
+model ListaContatoVinculo {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm        DateTime     @default(now()) @map("criado_em") @db.Timestamptz(6)
+  listaId         String       @map("lista_id") @db.Uuid
+  contatoId       String       @map("contato_id") @db.Uuid
+  adicionadoPorId String?      @map("adicionado_por_id") @db.Uuid
+  lista           ListaContato @relation(fields: [listaId], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "listas_contatos_vinculos_lista_id_fkey")
+  contato         Contato      @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "listas_contatos_vinculos_contato_id_fkey")
+  adicionadoPor   Usuario?     @relation("ListaContatoVinculoAdicionadoPor", fields: [adicionadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "listas_contatos_vinculos_adicionado_por_id_fkey")
+
+  @@unique([listaId, contatoId], map: "listas_contatos_vinculos_lista_contato_unico")
+  @@index([contatoId], map: "listas_contatos_vinculos_contato_idx")
+  @@index([listaId], map: "listas_contatos_vinculos_lista_idx")
+  @@index([adicionadoPorId], map: "listas_contatos_vinculos_adicionado_por_idx")
+  @@map("listas_contatos_vinculos")
+}
+
+// Issue #78: prévia revisada e congelada antes da confirmação da campanha.
+model CampanhaPrevia {
+  id                String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm          DateTime     @default(now()) @map("criado_em") @db.Timestamptz(6)
+  listaId           String       @map("lista_id") @db.Uuid
+  criadaPorId       String       @map("criada_por") @db.Uuid
+  hashConteudo      String       @map("hash_conteudo") @db.Char(64)
+  hashDestinatarios String       @map("hash_destinatarios") @db.Char(64)
+  totalAnalisado    Int          @map("total_analisado")
+  totalElegiveis    Int          @map("total_elegiveis")
+  totalBloqueados   Int          @map("total_bloqueados")
+  expiraEm          DateTime     @map("expira_em") @db.Timestamptz(6)
+  consumidaEm       DateTime?    @map("consumida_em") @db.Timestamptz(6)
+  lista             ListaContato @relation(fields: [listaId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanhas_previas_lista_id_fkey")
+  criadaPor         Usuario      @relation("CampanhaPreviaCriadaPor", fields: [criadaPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanhas_previas_criada_por_fkey")
+  campanha          Campanha?
+
+  @@index([expiraEm], map: "campanhas_previas_expira_em_idx")
+  @@index([listaId, criadoEm(sort: Desc)], map: "campanhas_previas_lista_criado_em_idx")
+  @@index([criadaPorId], map: "campanhas_previas_criada_por_idx")
+  @@map("campanhas_previas")
+}
+
+// Issue #78: campanha confirmada com conteúdo congelado e vínculo à lista de origem.
+model Campanha {
+  id              String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm        DateTime               @default(now()) @map("criado_em") @db.Timestamptz(6)
+  listaId         String                 @map("lista_id") @db.Uuid
+  criadaPorId     String                 @map("criada_por") @db.Uuid
+  previaId        String                 @unique(map: "campanhas_previa_unica") @map("previa_id") @db.Uuid
+  assunto         String                 @db.VarChar(180)
+  corpo           String                 @db.Text
+  status          String                 @default("confirmada") @db.VarChar(15)
+  confirmadaEm    DateTime               @map("confirmada_em") @db.Timestamptz(6)
+  snapshotHash    String                 @map("snapshot_hash") @db.Char(64)
+  totalAnalisado  Int                    @map("total_analisado")
+  totalElegiveis  Int                    @map("total_elegiveis")
+  totalBloqueados Int                    @map("total_bloqueados")
+  lista           ListaContato           @relation(fields: [listaId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanhas_lista_id_fkey")
+  criadaPor       Usuario                @relation("CampanhaCriadaPor", fields: [criadaPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanhas_criada_por_fkey")
+  previa          CampanhaPrevia         @relation(fields: [previaId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanhas_previa_id_fkey")
+  destinatarios   CampanhaDestinatario[]
+
+  @@index([listaId, criadoEm(sort: Desc)], map: "campanhas_lista_criado_em_idx")
+  @@index([criadaPorId], map: "campanhas_criada_por_idx")
+  @@index([status, criadoEm(sort: Desc)], map: "campanhas_status_criado_em_idx")
+  @@map("campanhas")
+}
+
+// Issue #78: snapshot imutável dos destinatários. Somente status operacional pode mudar.
+model CampanhaDestinatario {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm       DateTime @default(now()) @map("criado_em") @db.Timestamptz(6)
+  atualizadoEm   DateTime @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  campanhaId     String   @map("campanha_id") @db.Uuid
+  contatoId      String   @map("contato_id") @db.Uuid
+  emailSnapshot  String   @map("email_snapshot") @db.VarChar(254)
+  nomeSnapshot   String   @map("nome_snapshot") @db.VarChar(180)
+  status         String   @default("pendente") @db.VarChar(25)
+  motivoBloqueio String?  @map("motivo_bloqueio") @db.VarChar(40)
+  campanha       Campanha @relation(fields: [campanhaId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanha_destinatarios_campanha_id_fkey")
+  contato        Contato  @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanha_destinatarios_contato_id_fkey")
+
+  @@unique([campanhaId, contatoId], map: "campanha_destinatarios_campanha_contato_unico")
+  @@index([campanhaId, status], map: "campanha_destinatarios_campanha_status_idx")
+  @@index([contatoId], map: "campanha_destinatarios_contato_idx")
+  @@map("campanha_destinatarios")
 }

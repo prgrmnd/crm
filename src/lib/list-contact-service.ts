@@ -28,6 +28,8 @@ export interface ContactListFilters {
   funnel?: string;
   owner?: string;
   period?: string;
+  mode?: string;
+  enrolled?: boolean;
 }
 
 export interface BulkAddContactsInput {
@@ -48,8 +50,8 @@ export interface BulkAddContactsResult {
   correlationId: string;
 }
 
-const MAX_EXPLICIT_IDS = 5000;
-const MAX_EXCLUDED_IDS = 5000;
+const MAX_EXPLICIT_IDS = 1000;
+const MAX_EXCLUDED_IDS = 1000;
 
 function normalizeIds(value: unknown, fieldName: string, max: number): string[] {
   if (!Array.isArray(value)) {
@@ -78,7 +80,18 @@ function normalizeFilters(value: unknown): ContactListFilters {
     throw new ContactServiceError(400, "Filtros inválidos.");
   }
   const raw = value as Record<string, unknown>;
-  const allowed = ["q", "origin", "stage", "tab", "status", "funnel", "owner", "period"];
+  const allowed = [
+    "q",
+    "origin",
+    "stage",
+    "tab",
+    "status",
+    "funnel",
+    "owner",
+    "period",
+    "mode",
+    "enrolled",
+  ];
   for (const key of Object.keys(raw)) {
     if (!allowed.includes(key)) {
       throw new ContactServiceError(400, `Filtro não suportado: ${key}.`);
@@ -93,6 +106,8 @@ function normalizeFilters(value: unknown): ContactListFilters {
   if (typeof raw.owner === "string" && raw.owner.trim()) filters.owner = raw.owner.trim();
   if (typeof raw.period === "string" && raw.period.trim()) filters.period = raw.period.trim();
   if (typeof raw.tab === "string" && raw.tab.trim()) filters.tab = raw.tab.trim();
+  if (typeof raw.mode === "string" && raw.mode.trim()) filters.mode = raw.mode.trim();
+  if (typeof raw.enrolled === "boolean") filters.enrolled = raw.enrolled;
   if (typeof raw.stage === "number" || (typeof raw.stage === "string" && raw.stage.trim() !== "")) {
     filters.stage = raw.stage as string | number;
   }
@@ -139,45 +154,6 @@ function parseSelection(input: BulkAddContactsInput): ContactSelection {
   throw new ContactServiceError(400, "Modo de seleção inválido.");
 }
 
-async function ensureList(
-  tx: Prisma.TransactionClient,
-  listId: string,
-  actor: AuthenticatedUser,
-  input: BulkAddContactsInput,
-) {
-  const existing = await tx.listaContato.findUnique({ where: { id: listId } });
-  if (existing) return existing;
-
-  const meta = input.list;
-  const name = typeof meta?.name === "string" && meta.name.trim() ? meta.name.trim().slice(0, 180) : "Lista";
-  const category = typeof meta?.category === "string" && meta.category.trim()
-    ? meta.category.trim().slice(0, 100)
-    : "Sem categoria";
-  const description = typeof meta?.description === "string" && meta.description.trim()
-    ? meta.description.trim().slice(0, 2000)
-    : null;
-
-  // Cria registro mínimo para compatibilizar UI localStorage com persistência da issue #76.
-  try {
-    return await tx.listaContato.create({
-      data: {
-        id: listId,
-        nome: name,
-        categoria: category,
-        descricao: description,
-        criadoPorId: actor.id,
-      },
-    });
-  } catch (error) {
-    const prismaError = error as { code?: string };
-    if (prismaError.code === "P2002") {
-      const created = await tx.listaContato.findUnique({ where: { id: listId } });
-      if (created) return created;
-    }
-    throw error;
-  }
-}
-
 export async function bulkAddContactsToList(
   tx: Prisma.TransactionClient,
   actor: AuthenticatedUser,
@@ -190,7 +166,10 @@ export async function bulkAddContactsToList(
   }
 
   const selection = parseSelection(input);
-  const list = await ensureList(tx, listId, actor, input);
+  const list = await tx.listaContato.findUnique({ where: { id: listId } });
+  if (!list) {
+    throw new ContactServiceError(404, "Lista de contatos não encontrada.");
+  }
 
   let targetIds: string[] = [];
   let requested = 0;
@@ -240,29 +219,15 @@ export async function bulkAddContactsToList(
     return { listId: list.id, requested, matched, added: 0, alreadyLinked: 0, correlationId };
   }
 
-  const existingLinks = await tx.listaContatoVinculo.findMany({
-    where: { listaId: list.id, contatoId: { in: targetIds } },
-    select: { contatoId: true },
+  const insertResult = await tx.listaContatoVinculo.createMany({
+    data: targetIds.map((contatoId) => ({
+      listaId: list.id,
+      contatoId,
+      adicionadoPorId: actor.id,
+    })),
+    skipDuplicates: true,
   });
-  const alreadyLinkedSet = new Set(existingLinks.map((row) => row.contatoId));
-  const toInsert = targetIds.filter((id) => !alreadyLinkedSet.has(id));
-
-  if (toInsert.length > 0) {
-    await tx.listaContatoVinculo.createMany({
-      data: toInsert.map((contatoId) => ({
-        listaId: list.id,
-        contatoId,
-        adicionadoPorId: actor.id,
-      })),
-      skipDuplicates: true,
-    });
-  }
-
-  // Reconta para refletir a realidade após concorrência/skipDuplicates.
-  const linkedAfter = await tx.listaContatoVinculo.count({
-    where: { listaId: list.id, contatoId: { in: targetIds } },
-  });
-  const added = Math.max(0, linkedAfter - existingLinks.length);
+  const added = insertResult.count;
   const alreadyLinked = Math.max(0, targetIds.length - added);
 
   await recordAuditEvent(

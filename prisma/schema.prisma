@@ -126,6 +126,7 @@ model Usuario {
   contatosEtapas            ContatoEtapa[]
   episodiosPerdaRegistrados EpisodioPerda[]
   arquivosCriados           ArquivoAnexo[]
+  importacoesContatosCriadas ImportacaoContato[]
   recebimentosRegistrados   Recebimento[]
   recibosEmitidos           Recibo[]
   @@index([criadoPorId], map: "usuarios_criado_por_idx")
@@ -469,9 +470,10 @@ model ArquivoAnexo {
   criadoPorId             String?       @map("criado_por") @db.Uuid
   criadoPor               Usuario?      @relation(fields: [criadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "arquivos_anexos_criado_por_fkey")
   instituicoesLogo        Instituicao[] @relation("InstituicaoLogoArquivo")
-  planoComprovanteAdesao  PlanoAdesao?  @relation("PlanoComprovanteAdesao")
-  recebimentosComprovante Recebimento[] @relation("RecebimentoComprovante")
-  recibo                  Recibo?       @relation("ReciboArquivo")
+  planoComprovanteAdesao   PlanoAdesao?        @relation("PlanoComprovanteAdesao")
+  recebimentosComprovante  Recebimento[]       @relation("RecebimentoComprovante")
+  recibo                   Recibo?             @relation("ReciboArquivo")
+  importacoesContatos      ImportacaoContato[]
 
   @@index([hashSha256], map: "arquivos_anexos_hash_sha256_idx")
   @@index([categoria, criadoEm(sort: Desc)], map: "arquivos_anexos_categoria_criado_em_idx")
@@ -534,4 +536,53 @@ model Recibo {
   @@index([emitidoPorId], map: "recibos_emitido_por_idx")
   @@index([emitidoEm(sort: Desc)], map: "recibos_emitido_em_idx")
   @@map("recibos")
+}
+
+// PB-077: importação assíncrona de contatos (CSV/XLSX)
+model ImportacaoContato {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm         DateTime @default(now()) @map("criado_em") @db.Timestamptz(6)
+  atualizadoEm     DateTime @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  listaId          String?  @map("lista_id") @db.VarChar(255)
+  arquivoId        String   @map("arquivo_id") @db.Uuid
+  criadoPorId      String   @map("criado_por") @db.Uuid
+  status           String   @db.VarChar(20)
+  totalLinhas      Int?     @map("total_linhas")
+  processados      Int      @default(0)
+  importados       Int      @default(0)
+  duplicados       Int      @default(0)
+  invalidos        Int      @default(0)
+  tentativas       Int      @default(0)
+  iniciadoEm       DateTime? @map("iniciado_em") @db.Timestamptz(6)
+  concluidoEm      DateTime? @map("concluido_em") @db.Timestamptz(6)
+  ultimoErro       String?  @map("ultimo_erro") @db.Text
+  leaseAte         DateTime? @map("lease_ate") @db.Timestamptz(6)
+  chaveIdempotencia String?  @map("chave_idempotencia") @db.VarChar(255)
+
+  arquivo   ArquivoAnexo      @relation(fields: [arquivoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  criadoPor Usuario           @relation(fields: [criadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  linhas    ImportacaoLinha[]
+
+  @@index([status], map: "importacoes_contatos_status_idx")
+  @@index([listaId, criadoEm(sort: Desc)], map: "importacoes_contatos_lista_criado_em_idx")
+  @@index([criadoPorId], map: "importacoes_contatos_criado_por_idx")
+  @@index([chaveIdempotencia], map: "importacoes_contatos_chave_idempotencia_idx")
+  @@map("importacoes_contatos")
+}
+
+model ImportacaoLinha {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  importacaoId  String   @map("importacao_id") @db.Uuid
+  numeroLinha   Int      @map("numero_linha")
+  status        String   @db.VarChar(20)
+  contatoId     String?  @map("contato_id") @db.Uuid
+  dadosLinha    Json?    @map("dados_linha") @db.JsonB
+  motivo        String?  @db.Text
+  criadoEm      DateTime @default(now()) @map("criado_em") @db.Timestamptz(6)
+
+  importacao ImportacaoContato @relation(fields: [importacaoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([importacaoId, numeroLinha], map: "importacao_linhas_importacao_numero_unico")
+  @@index([importacaoId, status, numeroLinha], map: "importacao_linhas_importacao_status_numero_idx")
+  @@map("importacao_linhas")
 }

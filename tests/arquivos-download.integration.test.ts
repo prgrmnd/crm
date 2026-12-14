@@ -67,17 +67,56 @@ function makeRequest(
   });
 }
 
-describe("Issue #127 [INFRA-02]: Integração PostgreSQL - Storage e GET /api/arquivos/[id]", () => {
+describe(
+  "Issue #127 [INFRA-02]: Integração PostgreSQL - Storage e GET /api/arquivos/[id]",
+  { skip: !process.env.DATABASE_URL_TEST },
+  () => {
   let adminToken = "";
   let adminId = "";
   let operator1Token = "";
   let operator1Id = "";
   let operator2Token = "";
+  let operator2Id = "";
+  const createdActorIds: string[] = [];
+  const createdContactIds: string[] = [];
   let tempStorageDir = "";
   let previousStorageDir: string | undefined;
   let previousStorageDriver: string | undefined;
   let origemSiteId = "";
   let etapaInicialId = "";
+
+  async function cleanupMutableTestRecords(
+    contactIds: string[],
+    actorIds: string[],
+  ) {
+    const prisma = getPrismaClient();
+
+    if (contactIds.length > 0) {
+      await prisma.planoAdesao.deleteMany({
+        where: {
+          contatoId: { in: contactIds },
+          recebimentos: { none: {} },
+        },
+      });
+      await prisma.contato.updateMany({
+        where: { id: { in: contactIds }, excluidoEm: null },
+        data: { excluidoEm: new Date() },
+      });
+    }
+
+    if (actorIds.length > 0) {
+      await prisma.requisicaoIdempotente.deleteMany({
+        where: { usuarioId: { in: actorIds } },
+      });
+      await prisma.sessao.deleteMany({
+        where: { usuarioId: { in: actorIds } },
+      });
+      await prisma.usuario.updateMany({
+        where: { id: { in: actorIds }, ativo: true },
+        data: { ativo: false },
+      });
+    }
+  }
 
   before(async () => {
     previousStorageDir = process.env.CRM_STORAGE_DIR;
@@ -90,13 +129,17 @@ describe("Issue #127 [INFRA-02]: Integração PostgreSQL - Storage e GET /api/ar
     const admin = await createSession("Admin INFRA-02", "administrador");
     adminId = admin.actorId;
     adminToken = admin.token;
+    createdActorIds.push(adminId);
 
     const op1 = await createSession("Operador 1 INFRA-02", "operador_captacao");
     operator1Id = op1.actorId;
     operator1Token = op1.token;
+    createdActorIds.push(operator1Id);
 
     const op2 = await createSession("Operador 2 INFRA-02", "operador_captacao");
+    operator2Id = op2.actorId;
     operator2Token = op2.token;
+    createdActorIds.push(operator2Id);
 
     origemSiteId = (
       await prisma.origem.findFirstOrThrow({ where: { codigo: "site" } })
@@ -107,20 +150,24 @@ describe("Issue #127 [INFRA-02]: Integração PostgreSQL - Storage e GET /api/ar
   });
 
   after(async () => {
-    if (previousStorageDir === undefined) {
-      delete process.env.CRM_STORAGE_DIR;
-    } else {
-      process.env.CRM_STORAGE_DIR = previousStorageDir;
+    try {
+      await cleanupMutableTestRecords(createdContactIds, createdActorIds);
+    } finally {
+      if (previousStorageDir === undefined) {
+        delete process.env.CRM_STORAGE_DIR;
+      } else {
+        process.env.CRM_STORAGE_DIR = previousStorageDir;
+      }
+      if (previousStorageDriver === undefined) {
+        delete process.env.CRM_STORAGE_DRIVER;
+      } else {
+        process.env.CRM_STORAGE_DRIVER = previousStorageDriver;
+      }
+      if (tempStorageDir) {
+        await fs.rm(tempStorageDir, { recursive: true, force: true });
+      }
+      await getPrismaClient().$disconnect();
     }
-    if (previousStorageDriver === undefined) {
-      delete process.env.CRM_STORAGE_DRIVER;
-    } else {
-      process.env.CRM_STORAGE_DRIVER = previousStorageDriver;
-    }
-    if (tempStorageDir) {
-      await fs.rm(tempStorageDir, { recursive: true, force: true });
-    }
-    await getPrismaClient().$disconnect();
   });
 
   test("rejeita acesso sem sessão (401), UUID inválido (400) e inexistente (404)", async () => {
@@ -325,9 +372,14 @@ describe("Issue #127 [INFRA-02]: Integração PostgreSQL - Storage e GET /api/ar
     assert.equal(missingBody.code, "PHYSICAL_FILE_MISSING");
   });
 
-  test("reutiliza serviço com PB-020 e bloqueia operador para comprovante de contato excluído", async () => {
+  test("reutiliza serviço com PB-020 e bloqueia operador para comprovante de contato excluído", async (t) => {
     const prisma = getPrismaClient();
     const contactId = randomUUID();
+    createdContactIds.push(contactId);
+    t.after(async () => {
+      await cleanupMutableTestRecords([contactId], []);
+    });
+
     await prisma.contato.create({
       data: {
         id: contactId,
@@ -351,15 +403,15 @@ describe("Issue #127 [INFRA-02]: Integração PostgreSQL - Storage e GET /api/ar
         "POST",
         adminToken,
         {
-          modalidade: "recorrente",
-          valorPactuado: 120,
+          modalidade: "Recorrente",
+          valor: 120,
           diaVencimento: 15,
         },
         randomUUID(),
       ),
       { params: Promise.resolve({ id: contactId }) },
     );
-    assert.equal(convertRes.status, 200);
+    assert.equal(convertRes.status, 201);
 
     const receiptRes = await generateAdhesionReceiptRoute(
       makeRequest(
@@ -401,4 +453,5 @@ describe("Issue #127 [INFRA-02]: Integração PostgreSQL - Storage e GET /api/ar
     );
     assert.equal(adminAfterDelete.status, 200);
   });
-});
+  },
+);

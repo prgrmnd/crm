@@ -1,6 +1,6 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -208,6 +208,59 @@ describe("Issue #127 [INFRA-02]: Driver S3-compatível com SigV4 nativo", () => 
       date: new Date("2026-12-14T10:20:30.000Z"),
     });
     assert.equal(signed.headers.authorization, signedAgain.headers.authorization);
+
+    // Ordenação ASCII estrita de query params (A < a < b) na assinatura SigV4
+    const signedUnsortedQuery = signS3Request({
+      method: "GET",
+      url: new URL("https://r2.example.com/crm-arquivos/test.pdf?b=1&a=3&A=2"),
+      region: "auto",
+      accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+      secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      date: new Date("2026-12-14T10:20:30.000Z"),
+    });
+    const signedAsciiQuery = signS3Request({
+      method: "GET",
+      url: new URL("https://r2.example.com/crm-arquivos/test.pdf?A=2&a=3&b=1"),
+      region: "auto",
+      accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+      secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      date: new Date("2026-12-14T10:20:30.000Z"),
+    });
+    assert.equal(
+      signedUnsortedQuery.headers.authorization,
+      signedAsciiQuery.headers.authorization,
+    );
+
+    // Confirma via vetor independente que a canonical query string usa ordem ASCII ("A=2&a=3&b=1")
+    const emptyHash =
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const expectedCanonical = [
+      "GET",
+      "/crm-arquivos/test.pdf",
+      "A=2&a=3&b=1",
+      `host:r2.example.com\nx-amz-content-sha256:${emptyHash}\nx-amz-date:20261214T102030Z\n`,
+      "host;x-amz-content-sha256;x-amz-date",
+      emptyHash,
+    ].join("\n");
+    const expectedStringToSign = [
+      "AWS4-HMAC-SHA256",
+      "20261214T102030Z",
+      "20261214/auto/s3/aws4_request",
+      computeSha256Hex(expectedCanonical),
+    ].join("\n");
+    const kDate = createHmac("sha256", "AWS4wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+      .update("20261214")
+      .digest();
+    const kRegion = createHmac("sha256", kDate).update("auto").digest();
+    const kService = createHmac("sha256", kRegion).update("s3").digest();
+    const kSigning = createHmac("sha256", kService).update("aws4_request").digest();
+    const expectedSig = createHmac("sha256", kSigning)
+      .update(expectedStringToSign)
+      .digest("hex");
+    assert.ok(
+      signedUnsortedQuery.headers.authorization.endsWith(`Signature=${expectedSig}`),
+      "Assinatura SigV4 deve refletir ordenação ASCII estrita (A=2&a=3&b=1)",
+    );
   });
 
   test("executa PUT/GET/HEAD/DELETE no driver S3/R2/MinIO (path-style e keyPrefix)", async () => {
@@ -355,11 +408,15 @@ describe("Issue #127 [INFRA-02]: Validação de arquivos, MIME, magic bytes e ca
     );
     assert.equal(matchesMagicBytes("text/csv", VALID_CSV), true);
 
-    // Conteúdo falsificado
+    // Conteúdo falsificado e UTF-8 inválido sem bytes 0x00
     assert.equal(matchesMagicBytes("application/pdf", VALID_CSV), false);
     assert.equal(matchesMagicBytes("image/png", VALID_JPEG), false);
     assert.equal(matchesMagicBytes("text/csv", VALID_PDF), false);
     assert.equal(matchesMagicBytes("text/csv", Buffer.from("a,b\0c")), false);
+    assert.equal(
+      matchesMagicBytes("text/csv", Buffer.from([0x80, 0x81, 0xfe, 0xff])),
+      false,
+    );
   });
 
   test("aplica limites por categoria (ex.: 5 MB para importacao_contatos) e bloqueia SVG/spoofing", () => {
@@ -415,6 +472,38 @@ describe("Issue #127 [INFRA-02]: Validação de arquivos, MIME, magic bytes e ca
         err.status === 422 &&
         err.code === "MIME_SIGNATURE_MISMATCH",
     );
+
+    // Extensão enganosa incompatível com MIME validado
+    assert.throws(
+      () =>
+        validateManagedFileInput({
+          categoria: "recibo_doacao",
+          nomeOriginal: "recibo.html",
+          mimeType: "application/pdf",
+          content: VALID_PDF,
+        }),
+      (err: any) =>
+        err instanceof FileServiceError &&
+        err.status === 422 &&
+        err.code === "FILENAME_EXTENSION_MISMATCH",
+    );
+
+    // Aceita .jpg e .jpeg para image/jpeg e aceita nome sem extensão
+    const validJpeg = validateManagedFileInput({
+      categoria: "comprovante_pagamento",
+      nomeOriginal: "comprovante.jpeg",
+      mimeType: "image/jpeg",
+      content: VALID_JPEG,
+    });
+    assert.equal(validJpeg.nomeOriginal, "comprovante.jpeg");
+
+    const validNoExt = validateManagedFileInput({
+      categoria: "recibo_doacao",
+      nomeOriginal: "recibo-sem-extensao",
+      mimeType: "application/pdf",
+      content: VALID_PDF,
+    });
+    assert.equal(validNoExt.nomeOriginal, "recibo-sem-extensao");
   });
 
   test("sanitiza nomes e gera Content-Disposition seguro contra injeção de cabeçalho", () => {

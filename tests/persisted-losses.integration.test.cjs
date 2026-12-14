@@ -306,7 +306,8 @@ test(
           tx,
           actor,
           id,
-          { stage: 2, version: before.versao },
+          // PB-013: a movimentação exige anotação.
+          { stage: 2, version: before.versao, note: "Avançou na cadência" },
           randomUUID(),
         ),
       ),

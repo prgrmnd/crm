@@ -94,6 +94,15 @@ const MIME_TO_EXTENSION: Record<string, string> = {
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
 };
 
+const ALLOWED_EXTENSIONS_BY_MIME: Record<string, readonly string[]> = {
+  "application/pdf": ["pdf"],
+  "image/png": ["png"],
+  "image/jpeg": ["jpg", "jpeg"],
+  "image/webp": ["webp"],
+  "text/csv": ["csv"],
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ["xlsx"],
+};
+
 export interface ManagedFileMetadata {
   id: string;
   nomeOriginal: string;
@@ -294,7 +303,13 @@ export function matchesMagicBytes(mimeType: string, content: Buffer): boolean {
         head4[2] === 0x4c &&
         head4[3] === 0x46;
       if (isZip || isPdf || isPng || isPe || isElf) return false;
-      return content.toString("utf8").trim().length > 0;
+      let decoded: string;
+      try {
+        decoded = new TextDecoder("utf-8", { fatal: true }).decode(content);
+      } catch {
+        return false;
+      }
+      return decoded.trim().length > 0;
     }
 
     default:
@@ -372,6 +387,19 @@ export function validateManagedFileInput(input: StoreManagedFileInput): {
 
   const extension = extensionForMimeType(mimeType);
   const nomeOriginal = sanitizeOriginalFilename(input.nomeOriginal, extension);
+
+  const lastDot = nomeOriginal.lastIndexOf(".");
+  if (lastDot > 0 && lastDot < nomeOriginal.length - 1) {
+    const filenameExtension = nomeOriginal.slice(lastDot + 1).toLowerCase();
+    const allowedExtensions = ALLOWED_EXTENSIONS_BY_MIME[mimeType] ?? [extension];
+    if (!allowedExtensions.includes(filenameExtension)) {
+      throw new FileServiceError(
+        422,
+        `A extensão ".${filenameExtension}" do arquivo não corresponde ao tipo MIME "${mimeType}".`,
+        "FILENAME_EXTENSION_MISMATCH",
+      );
+    }
+  }
 
   return {
     id: fileId,

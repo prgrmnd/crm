@@ -491,12 +491,15 @@ export function signS3Request(params: {
       .join("/"),
   );
 
+  const compareAscii = (a: string, b: string): number =>
+    a < b ? -1 : a > b ? 1 : 0;
+
   const queryPairs: Array<[string, string]> = [];
   url.searchParams.forEach((value, key) => {
     queryPairs.push([encodeRfc3986(key), encodeRfc3986(value)]);
   });
   queryPairs.sort((a, b) =>
-    a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0]),
+    a[0] === b[0] ? compareAscii(a[1], b[1]) : compareAscii(a[0], b[0]),
   );
   const canonicalQueryString = queryPairs
     .map(([k, v]) => `${k}=${v}`)
@@ -516,7 +519,7 @@ export function signS3Request(params: {
     headerMap.set(key, String(rawValue).trim().replace(/\s+/g, " "));
   }
 
-  const sortedHeaderKeys = Array.from(headerMap.keys()).sort();
+  const sortedHeaderKeys = Array.from(headerMap.keys()).sort(compareAscii);
   const canonicalHeaders = sortedHeaderKeys
     .map((key) => `${key}:${headerMap.get(key)}\n`)
     .join("");

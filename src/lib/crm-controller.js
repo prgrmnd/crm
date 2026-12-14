@@ -3455,7 +3455,7 @@ export function createCRMController(model) {
         ],
         "",
         "Todos os contatos",
-      )}${selectField("Origem", "origin", D.ORIGINS, "", "Todas")}${selectField("Etapa", "stage", D.STAGES.map((name, index) => [String(index), name]), "", "Todas as etapas")}${selectField("Status de doador", "status", D.DONOR_STATUSES, "", "Todos os status")}${selectField("Modalidade", "mode", ["Recorrente", "Pontual"], "", "Todas")}${selectField("Identificação", "enrolled", [["yes", "Sócio Inscrito"]], "", "Todas")}${selectField("Classificação", "direction", ["Inbound", "Outbound"], "", "Todas")}</div><div class="selection-summary" aria-live="polite"></div><label class="select-filtered"><input type="checkbox" id="list-all"> Selecionar todos os resultados <span id="list-count"></span></label>${button("Limpar seleção", "list-clear-local", "", "quiet small")}<div class="check-list" id="list-results"></div><div id="list-pagination" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px"></div>`,
+      )}${selectField("Origem", "origin", D.ORIGINS, "", "Todas")}${selectField("Etapa", "stage", D.STAGES.map((name, index) => [String(index), name]), "", "Todas as etapas")}${selectField("Status de doador", "status", D.DONOR_STATUSES, "", "Todos os status")}${selectField("Modalidade", "mode", ["Recorrente", "Pontual"], "", "Todas")}${selectField("Identificação", "enrolled", [["yes", "Sócio Inscrito"]], "", "Todas")}${selectField("Classificação", "direction", ["Inbound", "Outbound"], "", "Todas")}${selectField("Responsável", "owner", availableUsers().map((u) => [u.id, u.name]), "", "Todos")}${field("Período", "period", "", "month")}</div><div class="selection-summary" aria-live="polite"></div><label class="select-filtered"><input type="checkbox" id="list-all"> Selecionar todos os resultados <span id="list-count"></span></label>${button("Limpar seleção", "list-clear-local", "", "quiet small")}<div class="check-list" id="list-results"></div><div id="list-pagination" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px"></div>`,
       async () => {
         const hasExplicit = chosen.size > 0;
         const hasGlobal = selectAllMatching && allMatchingTotal - excluded.size > 0;
@@ -3518,6 +3518,8 @@ export function createCRMController(model) {
       if (raw.mode && String(raw.mode).trim()) filters.mode = String(raw.mode).trim();
       if (raw.enrolled === "yes") filters.enrolled = true;
       if (raw.direction && String(raw.direction).trim()) filters.funnel = String(raw.direction).trim();
+      if (raw.owner && String(raw.owner).trim()) filters.owner = String(raw.owner).trim();
+      if (raw.period && String(raw.period).trim()) filters.period = String(raw.period).trim();
       return filters;
     };
 

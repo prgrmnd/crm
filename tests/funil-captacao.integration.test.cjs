@@ -242,7 +242,7 @@ test('[PB-012] move a etapa, incrementa a versão e registra auditoria', async (
   const operador = await criarOperador(deps, registrarLimpeza(t, deps));
   const contato = await criarContato(deps, operador, `Mover${randomUUID().slice(0, 8)}`);
 
-  const resposta = await mover(deps, operador, contato.id, { stage: 2, version: 1 });
+  const resposta = await mover(deps, operador, contato.id, { stage: 2, version: 1, note: 'Pediu mais informações' });
   assert.equal(resposta.status, 200);
   const corpo = await resposta.json();
   assert.equal(corpo.contact.stage, 2);
@@ -266,8 +266,8 @@ test('[PB-012] dois operadores com a mesma versão: o segundo recebe conflito e 
   const contato = await criarContato(deps, operadorA, `Conflito${randomUUID().slice(0, 8)}`);
 
   const [respostaA, respostaB] = await Promise.all([
-    mover(deps, operadorA, contato.id, { stage: 1, version: 1 }),
-    mover(deps, operadorB, contato.id, { stage: 3, version: 1 }),
+    mover(deps, operadorA, contato.id, { stage: 1, version: 1, note: 'Pediu mais informações' }),
+    mover(deps, operadorB, contato.id, { stage: 3, version: 1, note: 'Pediu mais informações' }),
   ]);
   const status = [respostaA.status, respostaB.status].sort();
   assert.deepEqual(status, [200, 409]);
@@ -282,7 +282,7 @@ test('[PB-012] dois operadores com a mesma versão: o segundo recebe conflito e 
   assert.equal(auditorias, 1);
 
   // Versão antiga continua rejeitada mesmo depois da disputa.
-  const atrasada = await mover(deps, operadorB, contato.id, { stage: 0, version: 1 });
+  const atrasada = await mover(deps, operadorB, contato.id, { stage: 0, version: 1, note: 'Pediu mais informações' });
   assert.equal(atrasada.status, 409);
   assert.equal((await atrasada.json()).code, 'VERSION_CONFLICT');
 });
@@ -294,17 +294,17 @@ test('[PB-012] rejeita etapa inválida, versão ausente, mesma etapa, doador e p
   const contato = await criarContato(deps, operador, marcador);
 
   for (const [body, status] of [
-    [{ stage: 4, version: 1 }, 400],
-    [{ stage: -1, version: 1 }, 400],
-    [{ stage: 'decisao', version: 1 }, 400],
-    [{ version: 1 }, 400],
-    [{ stage: 1 }, 400],
-    [{ stage: 1, version: 0 }, 400],
-    [{ stage: 1, version: '1.5' }, 400],
-    [{ stage: true, version: 1 }, 400],
-    [{ stage: [2], version: 1 }, 400],
-    [{ stage: 1, version: true }, 400],
-    [{ stage: 1, version: [1] }, 400],
+    [{ stage: 4, version: 1, note: 'Motivo' }, 400],
+    [{ stage: -1, version: 1, note: 'Motivo' }, 400],
+    [{ stage: 'decisao', version: 1, note: 'Motivo' }, 400],
+    [{ version: 1, note: 'Motivo' }, 400],
+    [{ stage: 1, note: 'Motivo' }, 400],
+    [{ stage: 1, version: 0, note: 'Motivo' }, 400],
+    [{ stage: 1, version: '1.5', note: 'Motivo' }, 400],
+    [{ stage: true, version: 1, note: 'Motivo' }, 400],
+    [{ stage: [2], version: 1, note: 'Motivo' }, 400],
+    [{ stage: 1, version: true, note: 'Motivo' }, 400],
+    [{ stage: 1, version: [1], note: 'Motivo' }, 400],
     ['[1]', 400],
     ['{', 400],
   ]) {
@@ -312,24 +312,41 @@ test('[PB-012] rejeita etapa inválida, versão ausente, mesma etapa, doador e p
     assert.equal(resposta.status, status, JSON.stringify(body));
   }
 
-  const mesma = await mover(deps, operador, contato.id, { stage: 0, version: 1 });
+  const mesma = await mover(deps, operador, contato.id, { stage: 0, version: 1, note: 'Pediu mais informações' });
   assert.equal(mesma.status, 409);
   assert.equal((await mesma.json()).code, 'SAME_STAGE');
 
   const doador = await criarContato(deps, operador, marcador);
   await criarPlano(deps, operador.criados, doador.id, 80);
-  const respostaDoador = await mover(deps, operador, doador.id, { stage: 1, version: 1 });
+  const respostaDoador = await mover(deps, operador, doador.id, {
+    stage: 1,
+    version: 1,
+    note: 'Pediu mais informações',
+  });
   assert.equal(respostaDoador.status, 409);
   assert.equal((await respostaDoador.json()).code, 'CONTACT_IS_DONOR');
 
   const perdido = await criarContato(deps, operador, marcador);
   await abrirPerda(deps, operador, perdido.id);
-  const respostaPerdido = await mover(deps, operador, perdido.id, { stage: 1, version: 1 });
+  const respostaPerdido = await mover(deps, operador, perdido.id, {
+    stage: 1,
+    version: 1,
+    note: 'Pediu mais informações',
+  });
   assert.equal(respostaPerdido.status, 409);
   assert.equal((await respostaPerdido.json()).code, 'OUTSIDE_CADENCE');
 
   assert.deepEqual(await etapaAtual(deps, contato.id), { ordem: 1, versao: 1 });
-  assert.equal((await mover(deps, operador, randomUUID(), { stage: 1, version: 1 })).status, 404);
-  assert.equal((await mover(deps, operador, 'nao-e-uuid', { stage: 1, version: 1 })).status, 404);
-  assert.equal((await mover(deps, null, contato.id, { stage: 1, version: 1 })).status, 401);
+  assert.equal(
+    (await mover(deps, operador, randomUUID(), { stage: 1, version: 1, note: 'Pediu mais informações' })).status,
+    404,
+  );
+  assert.equal(
+    (await mover(deps, operador, 'nao-e-uuid', { stage: 1, version: 1, note: 'Pediu mais informações' })).status,
+    404,
+  );
+  assert.equal(
+    (await mover(deps, null, contato.id, { stage: 1, version: 1, note: 'Pediu mais informações' })).status,
+    401,
+  );
 });

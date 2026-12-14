@@ -247,3 +247,44 @@ test('[PB-013] falha ao publicar o evento desfaz a mudança de etapa e o histór
   });
   assert.equal(auditorias, 0);
 });
+
+test('[PB-013] colisão da chave do evento com Idempotency-Key retorna 409 e não deixa resíduo', async (t) => {
+  const deps = await load();
+  const f = await fixture(deps, t);
+  await deps.prisma.eventoDominio.create({
+    data: {
+      tipo: 'captacao.etapa_alterada',
+      agregadoTipo: 'Contato',
+      agregadoId: f.contactId,
+      contatoId: f.contactId,
+      atorTipo: 'sistema',
+      payload: { origem: 'teste' },
+      chaveDeduplicacao: `captacao.etapa_alterada:${f.contactId}:2`,
+      correlacaoId: randomUUID(),
+    },
+  });
+
+  const chave = randomUUID();
+  const body = { stage: 1, version: 1, note: 'Tentativa com chave' };
+  for (let tentativa = 0; tentativa < 2; tentativa++) {
+    const resposta = await mover(deps, f, body, chave);
+    assert.equal(resposta.status, 409, `tentativa ${tentativa + 1}`);
+    assert.equal((await resposta.json()).code, 'VERSION_CONFLICT');
+  }
+
+  const { contato, historico, eventos } = await estado(deps, f.contactId);
+  assert.equal(contato.versao, 1);
+  assert.equal(contato.etapaCaptacao.ordem, 1);
+  assert.equal(historico.length, 0);
+  assert.equal(eventos.length, 1, 'somente o evento pré-existente');
+  assert.equal(
+    await deps.prisma.eventoAuditoria.count({ where: { contatoId: f.contactId, acao: 'contato.etapa_alterada' } }),
+    0,
+  );
+  assert.equal(await deps.prisma.requisicaoIdempotente.count({ where: { usuarioId: f.userId } }), 0);
+
+  // Com a chave livre, uma nova tentativa válida (versão seguinte) funciona.
+  await deps.prisma.contato.update({ where: { id: f.contactId }, data: { versao: 2 } });
+  const ok = await mover(deps, f, { stage: 1, version: 2, note: 'Nova tentativa' }, randomUUID());
+  assert.equal(ok.status, 200);
+});

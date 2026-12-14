@@ -4,11 +4,15 @@ import { recordAuditEvent } from "@/lib/audit-service.ts";
 import { isValidUuid } from "@/lib/contact-service.ts";
 import { generateAdhesionReceiptPdf } from "@/lib/adhesion-pdf.ts";
 import {
-  computeSha256Hex,
   defaultFileStorage,
   FileStorageError,
-  type FileStorageProvider,
+  type StorageProvider,
 } from "@/lib/file-storage.ts";
+import {
+  FileServiceError,
+  storeManagedFile,
+  verifyStoredFileIntegrity,
+} from "@/lib/file-service.ts";
 import type { AdhesionReceiptFile } from "@/types/crm.ts";
 
 const DEFAULT_INSTITUTION = {
@@ -106,7 +110,7 @@ export async function ensureAdhesionReceiptPdf(
   actor: AuthenticatedUser,
   contactId: string,
   correlationId: string,
-  storage: FileStorageProvider = defaultFileStorage,
+  storage: StorageProvider = defaultFileStorage,
 ): Promise<EnsureAdhesionReceiptResult> {
   if (!isValidUuid(contactId)) {
     throw new AdhesionReceiptError(
@@ -240,25 +244,23 @@ export async function ensureAdhesionReceiptPdf(
 
     const arquivoId = randomUUID();
     const nomeOriginal = buildAdhesionFilename(contact.nome, plano.id);
-    const relativePath = `comprovantes-adesao/${plano.id}/${arquivoId}.pdf`;
-
-    const stored = await storage.writeFile(relativePath, pdfBuffer);
-    writtenPath = stored.relativePath;
 
     let wroteDb = false;
     try {
-      const arquivo = await tx.arquivoAnexo.create({
-        data: {
+      const arquivo = await storeManagedFile(
+        tx,
+        {
           id: arquivoId,
+          categoria: "comprovante_adesao",
           nomeOriginal,
           mimeType: "application/pdf",
-          tamanhoBytes: stored.sizeBytes,
-          caminho: stored.relativePath,
-          hashSha256: stored.sha256,
-          categoria: "comprovante_adesao",
+          content: pdfBuffer,
           criadoPorId: actor.id,
+          scopeId: plano.id,
         },
-      });
+        storage,
+      );
+      writtenPath = arquivo.caminho;
       wroteDb = true;
 
       await __testHooks.afterFilePersisted?.();
@@ -398,7 +400,7 @@ export async function loadAdhesionReceiptPdf(
   actor: AuthenticatedUser,
   contactId: string,
   correlationId: string,
-  storage: FileStorageProvider = defaultFileStorage,
+  storage: StorageProvider = defaultFileStorage,
 ): Promise<LoadAdhesionReceiptResult> {
   const ensured = await ensureAdhesionReceiptPdf(
     client,
@@ -422,13 +424,20 @@ export async function loadAdhesionReceiptPdf(
     throw error;
   }
 
-  const actualSha256 = computeSha256Hex(bytes);
-  if (actualSha256 !== ensured.arquivo.hashSha256) {
-    throw new AdhesionReceiptError(
-      500,
-      "Falha na verificação de integridade SHA-256 do comprovante de adesão.",
-      "INTEGRITY_MISMATCH",
-    );
+  try {
+    verifyStoredFileIntegrity(bytes, {
+      hashSha256: ensured.arquivo.hashSha256,
+      tamanhoBytes: ensured.arquivo.tamanhoBytes,
+    });
+  } catch (error) {
+    if (error instanceof FileServiceError && error.code === "INTEGRITY_MISMATCH") {
+      throw new AdhesionReceiptError(
+        500,
+        "Falha na verificação de integridade SHA-256 do comprovante de adesão.",
+        "INTEGRITY_MISMATCH",
+      );
+    }
+    throw error;
   }
 
   return {

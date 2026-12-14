@@ -404,17 +404,16 @@ export function createCRMController(model) {
     }
   }
 
-  async function moveOnServer(id, stage, note, idempotencyKey) {
-    const current = serverFunnel?.find((c) => c.id === id);
-    if (!current) throw Error("Contato não encontrado no funil.");
+  async function moveOnServer(contact, stage, note, idempotencyKey) {
+    const id = contact.id;
     const res = await fetch(`/api/contacts/${id}/etapa`, {
       method: "PATCH",
       headers: {
         "content-type": "application/json",
-        // PB-013: a mesma chave em reenvios do mesmo modal evita evento duplicado.
+        // PB-013: a mesma chave só é reutilizada para o mesmo payload (duplo clique).
         "Idempotency-Key": idempotencyKey,
       },
-      body: JSON.stringify({ stage, version: current.version, note }),
+      body: JSON.stringify({ stage, version: contact.version, note }),
     });
     const data = await res.json().catch(() => ({}));
     if (res.status === 401) {
@@ -424,18 +423,37 @@ export function createCRMController(model) {
     if (!res.ok) {
       const error = Error(data.error || "Não foi possível mover a etapa.");
       error.status = res.status;
-      if (res.status === 409) await fetchServerFunnel();
+      error.code = data.code;
       throw error;
     }
-    Object.assign(current, data.contact || { stage });
-    serverContactCache.set(id, current);
+    syncMovedContact(id, data.contact || { stage });
     return true;
   }
-  function funnelContact(id) {
-    return (
-      serverFunnel?.find((c) => c.id === id) ||
-      state.contacts.find((c) => c.id === id)
+  // Propaga o contato movido para funil, cache, listagem e ficha aberta.
+  function syncMovedContact(id, updated) {
+    const targets = new Set(
+      [
+        serverFunnel?.find((c) => c.id === id),
+        serverContacts?.find((c) => c.id === id),
+        serverContactCache.get(id),
+        activeProfileContact?.id === id ? activeProfileContact : null,
+      ].filter(Boolean),
     );
+    for (const target of targets) Object.assign(target, updated);
+    if (!serverContactCache.has(id)) serverContactCache.set(id, { ...updated });
+  }
+  // Recarrega o que estiver aberto após um conflito de versão.
+  async function refreshAfterStageConflict(id) {
+    serverContactCache.delete(id);
+    if (page === "funnel") await fetchServerFunnel();
+    if (isContactsListingPage()) await fetchServerContacts(true);
+    if (activeProfileContact?.id === id) {
+      activeProfileContact = null;
+      await profile(id);
+    }
+  }
+  function funnelContact(id) {
+    return serverFunnel?.find((c) => c.id === id) || findContactById(id);
   }
   async function fetchServerContacts(force = false) {
     if (!user || typeof fetch !== "function") return;
@@ -2596,9 +2614,14 @@ export function createCRMController(model) {
   function moveForm(id, targetStage) {
     const c = funnelContact(id);
     if (!c) throw Error("Contato não encontrado.");
+    // Modo servidor: contato persistido (versão numérica e UUID), aberto pelo
+    // funil, pela listagem ou pela ficha.
     const onServer =
-      serverFunnel !== null && serverFunnel.some((x) => x.id === id);
-    const idempotencyKey = onServer ? generateIdempotencyKey() : "";
+      typeof fetch === "function" && Number.isInteger(c.version) && isUuid(c.id);
+    // Uma chave por payload: reenvio idêntico reaproveita a chave; mudar etapa
+    // ou anotação depois de um erro gera chave nova.
+    let lastPayload = "";
+    let idempotencyKey = "";
     formModal(
       "Um novo passo no relacionamento",
       `<p class="muted" style="margin-bottom:20px">${esc(c.name)}</p>${selectField(
@@ -2608,28 +2631,37 @@ export function createCRMController(model) {
         Number.isInteger(targetStage) ? targetStage : c.stage,
       )}<div class="field"><label for="f-note">Anotações da mudança${onServer ? " *" : ""}</label><textarea id="f-note" name="note" placeholder="O que motivou este novo passo?" maxlength="1500" ${onServer ? "required" : ""}></textarea></div>`,
       async (d) => {
+        const stage = Number(d.stage);
         if (onServer) {
-          if (!String(d.note || "").trim())
+          const note = String(d.note || "");
+          if (!note.trim())
             throw Error("Descreva o que motivou a mudança de etapa.");
+          if (stage === c.stage)
+            throw Error("O contato já está nesta etapa. Escolha outra etapa.");
+          const payload = JSON.stringify([stage, c.version, note]);
+          if (payload !== lastPayload) {
+            lastPayload = payload;
+            idempotencyKey = generateIdempotencyKey();
+          }
           try {
-            if (
-              !(await moveOnServer(id, Number(d.stage), d.note, idempotencyKey))
-            )
-              return;
+            if (!(await moveOnServer(c, stage, note, idempotencyKey))) return;
           } catch (err) {
-            // Conflito de concorrência: o quadro já foi recarregado.
-            if (err.status !== 409) throw err;
+            // Só conflito de versão fecha o modal; demais erros (inclusive
+            // SAME_STAGE) mantêm a anotação digitada para correção.
+            if (err.status !== 409 || err.code !== "VERSION_CONFLICT") throw err;
             closeModal();
+            await refreshAfterStageConflict(id);
             render();
             toast(err.message, "error");
             return;
           }
         } else {
-          D.move(state, user, id, Number(d.stage), d.note);
+          D.move(state, user, id, stage, d.note);
           save();
         }
         closeModal();
         render();
+        if (activeProfileContact?.id === id) renderProfileModal(activeProfileContact);
         toast("Etapa atualizada e registrada no histórico.");
       },
       "Atualizar etapa",

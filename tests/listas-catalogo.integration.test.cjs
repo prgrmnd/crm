@@ -280,6 +280,72 @@ test('[PB-022] reativar com nome já usado por outra lista ativa retorna conflit
   assert.equal((await resposta.json()).code, 'LIST_NAME_TAKEN');
 });
 
+test('[PB-022] nome duplicado com Idempotency-Key retorna 409 sem erro 500', { skip }, async (t) => {
+  const deps = await load();
+  const op = await operador(t, deps);
+  const nome = nomeUnico('Dup');
+  assert.equal((await criar(deps, op, { name: nome }, randomUUID())).status, 201);
+  const chave = randomUUID();
+  for (let tentativa = 0; tentativa < 2; tentativa++) {
+    const repetida = await criar(deps, op, { name: nome }, chave);
+    assert.equal(repetida.status, 409, `tentativa ${tentativa + 1}`);
+    assert.equal(repetida.body.code, 'LIST_NAME_TAKEN');
+  }
+  assert.equal(await deps.prisma.listaContato.count({ where: { nome, situacao: 'ativa' } }), 1);
+});
+
+test('[PB-022] filtros de categoria e situação do catálogo', { skip }, async (t) => {
+  const deps = await load();
+  const op = await operador(t, deps);
+  const marcador = randomUUID().slice(0, 8);
+  const categoria = `Cat ${marcador}`;
+  const a = (await criar(deps, op, { name: `Filtro A ${marcador}`, category: categoria })).body.list.id;
+  const b = (await criar(deps, op, { name: `Filtro B ${marcador}`, category: 'Outra' })).body.list.id;
+  const c = (await criar(deps, op, { name: `Filtro C ${marcador}`, category: categoria })).body.list.id;
+  await deps.item.PATCH(
+    request(deps, op, `/api/lists/${c}`, { method: 'PATCH', body: { status: 'arquivada' } }),
+    ctx(c),
+  );
+
+  const ids = async (params) => (await catalogo(deps, op, { q: marcador, ...params })).map((l) => l.id);
+  assert.deepEqual(await ids({ category: categoria.toLowerCase() }), [a]);
+  assert.deepEqual(await ids({ status: '' }), [a, b]);
+  assert.deepEqual(await ids({ status: 'arquivada' }), [c]);
+  // Ordem determinística: situação, nome e id ('arquivada' vem antes de 'ativa').
+  assert.deepEqual(await ids({ status: 'todas' }), [c, a, b]);
+  const invalido = await deps.collection.GET(request(deps, op, `/api/lists?status=invalido`));
+  assert.equal(invalido.status, 400);
+  assert.equal((await invalido.json()).code, 'VALIDATION_ERROR');
+});
+
+test('[PB-022] identificador inválido retorna 400 e rotas de item exigem sessão', { skip }, async (t) => {
+  const deps = await load();
+  const op = await operador(t, deps);
+  const get = await deps.item.GET(request(deps, op, '/api/lists/nao-e-uuid'), ctx('nao-e-uuid'));
+  assert.equal(get.status, 400);
+  assert.equal((await get.json()).code, 'INVALID_LIST_ID');
+  const patch = await deps.item.PATCH(
+    request(deps, op, '/api/lists/nao-e-uuid', { method: 'PATCH', body: { name: 'x' } }),
+    ctx('nao-e-uuid'),
+  );
+  assert.equal(patch.status, 400);
+  assert.equal((await patch.json()).code, 'INVALID_LIST_ID');
+  const ausente = randomUUID();
+  const naoExiste = await deps.item.GET(request(deps, op, `/api/lists/${ausente}`), ctx(ausente));
+  assert.equal(naoExiste.status, 404);
+  assert.equal((await naoExiste.json()).code, 'LIST_NOT_FOUND');
+  assert.equal((await deps.item.GET(request(deps, null, `/api/lists/${ausente}`), ctx(ausente))).status, 401);
+  assert.equal(
+    (
+      await deps.item.PATCH(
+        request(deps, null, `/api/lists/${ausente}`, { method: 'PATCH', body: { name: 'x' } }),
+        ctx(ausente),
+      )
+    ).status,
+    401,
+  );
+});
+
 test('[PB-022] exige sessão', { skip }, async () => {
   const deps = await load();
   assert.equal((await deps.collection.GET(request(deps, null, '/api/lists'))).status, 401);

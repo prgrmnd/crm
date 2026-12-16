@@ -196,7 +196,11 @@ export function createViewState(notify) {
       return this.state.selectionStart ?? null;
     }
     setSelectionRange(start, end) {
-      queueEffect(() => refs.get(this.key)?.setSelectionRange(start, end));
+      queueEffect(() => {
+        try {
+          refs.get(this.key)?.setSelectionRange(start, end);
+        } catch {}
+      });
     }
     focus(options) {
       view.activeElement = this;
@@ -292,6 +296,7 @@ export function createViewState(notify) {
     "click",
     "input",
     "change",
+    "blur",
     "submit",
     "dragstart",
     "dragover",
@@ -373,9 +378,9 @@ export function createViewState(notify) {
       event.currentTarget = node;
       for (const handler of node.handlers[type] || [])
         invoke(handler, { ...event });
-      if (stopped || type === "close") break;
+      if (stopped || type === "close" || type === "blur") break;
     }
-    if (!stopped && type !== "close")
+    if (!stopped && type !== "close" && type !== "blur")
       for (const handler of events.get(type) || []) invoke(handler, event);
     changed();
   }

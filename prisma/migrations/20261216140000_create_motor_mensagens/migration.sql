@@ -548,13 +548,6 @@ BEGIN
             USING ERRCODE = '55000';
     END IF;
 
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_timezone_names WHERE name = NEW.fuso_horario
-    ) THEN
-        RAISE EXCEPTION 'Fuso horário IANA inválido: %', NEW.fuso_horario
-            USING ERRCODE = '22023';
-    END IF;
-
     SELECT campanha_id, congelada_em, status
       INTO v_campanha_id, v_congelada_em, v_status
       FROM campanha_versoes
@@ -592,12 +585,33 @@ BEGIN
 END;
 $$;
 
+CREATE FUNCTION campanha_agendas_validar_fuso_catalogo()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF TG_OP = 'INSERT' OR NEW.fuso_horario IS DISTINCT FROM OLD.fuso_horario THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_timezone_names WHERE name = NEW.fuso_horario
+        ) THEN
+            RAISE EXCEPTION 'Fuso horário IANA inválido: %', NEW.fuso_horario
+                USING ERRCODE = '22023';
+        END IF;
+    END IF;
+
+    RETURN NULL;
+END;
+$$;
+
 CREATE TRIGGER campanha_agendas_definir_atualizado_em
     BEFORE UPDATE ON campanha_agendas
     FOR EACH ROW EXECUTE FUNCTION definir_atualizado_em();
 CREATE TRIGGER campanha_agendas_validar_mutacao
     BEFORE INSERT OR UPDATE OR DELETE ON campanha_agendas
     FOR EACH ROW EXECUTE FUNCTION campanha_agendas_validar_mutacao();
+CREATE TRIGGER campanha_agendas_validar_fuso_catalogo
+    AFTER INSERT OR UPDATE ON campanha_agendas
+    FOR EACH ROW EXECUTE FUNCTION campanha_agendas_validar_fuso_catalogo();
 CREATE TRIGGER campanha_agendas_sem_truncate
     BEFORE TRUNCATE ON campanha_agendas
     FOR EACH STATEMENT EXECUTE FUNCTION historico_bloquear_mutacao();

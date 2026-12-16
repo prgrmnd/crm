@@ -3624,16 +3624,73 @@ export function createCRMController(model) {
       "Salvar lista",
     );
   }
+  // PB-023: detalhe persistido da lista — membros vigentes, filtros internos e
+  // resumo do último lote importado, com desvinculação auditada no servidor.
+  let listDetailFilters = { q: "", funnel: "" };
+  let currentListDetailReqId = 0;
+  async function serverListDetail(id, keepFilters = false) {
+    if (!keepFilters) listDetailFilters = { q: "", funnel: "" };
+    const reqId = ++currentListDetailReqId;
+    const params = new URLSearchParams();
+    if (listDetailFilters.q) params.set("q", listDetailFilters.q);
+    if (listDetailFilters.funnel) params.set("funnel", listDetailFilters.funnel);
+    let data;
+    try {
+      const res = await fetch(`/api/lists/${id}/contacts?${params.toString()}`, {
+        cache: "no-store",
+      });
+      if (res.status === 401) {
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      data = await res.json().catch(() => ({}));
+      if (!res.ok) throw Error(data.error || "Não foi possível abrir a lista.");
+    } catch (err) {
+      if (reqId === currentListDetailReqId) toast(err.message, "error");
+      return;
+    }
+    if (reqId !== currentListDetailReqId) return;
+    renderServerListDetail(data);
+  }
+  function renderServerListDetail({ list: l, members = [], totalMembers = 0, lastImport = null }) {
+    const filtered = Boolean(listDetailFilters.q || listDetailFilters.funnel);
+    const importStatus = {
+      pendente: "Aguardando processamento",
+      processando: "Em processamento",
+      concluida: "Concluída",
+      falhou: "Falhou",
+    };
+    const rows = members
+      .map(
+        (m) =>
+          `<tr><td><strong>${esc(m.name)}</strong><small class="automation-meta">${esc(m.email || "Sem e-mail")}</small></td><td>${esc(m.origin || "—")} · ${esc(m.funnel)}</td><td>${time(m.linkedAt)}</td><td><button class="icon-button" data-action="remove-list-contact" data-id="${esc(l.id + "|" + m.contactId)}" aria-label="Desvincular ${esc(m.name)} da lista" title="Desvincular da lista">${icon("close")}</button></td></tr>`,
+      )
+      .join("");
+    const importBlock = lastImport
+      ? `<h3 style="margin:22px 0 10px">Último lote importado</h3><div class="notice ${lastImport.status === "falhou" ? "red" : "green"}">${esc(importStatus[lastImport.status] || lastImport.status)} · ${time(lastImport.createdAt)} — ${lastImport.imported} importados · ${lastImport.duplicates} duplicados · ${lastImport.invalid} inválidos${lastImport.totalLines !== null ? ` de ${lastImport.totalLines} linhas` : ""}</div>${lastImport.discarded.length ? `<details><summary>Ver registros descartados</summary><p style="font-size:11px;margin-top:10px">${lastImport.discarded.map((r) => `Linha ${r.line}: ${esc(r.reason)}`).join("<br>")}</p></details>` : ""}`
+      : `<p class="muted" style="margin-top:18px">Nenhum lote importado para esta lista.</p>`;
+    modal(
+      esc(l.name),
+      `<p class="muted" style="margin-bottom:12px">${esc(l.description)}</p><div class="flex" style="flex-wrap:wrap;margin-bottom:16px">${badge(l.category, "gold")}${l.status === "arquivada" ? badge("Arquivada", "gray") : ""}<span class="muted">${l.contactCount} ${l.contactCount === 1 ? "contato vinculado" : "contatos vinculados"}</span>${button("Editar lista", "list", l.id, "quiet small", "edit")}</div><form class="filters" id="list-detail-filters" data-list-id="${esc(l.id)}"><div class="search">${icon("search")}<input name="q" type="search" aria-label="Buscar contatos da lista" placeholder="Buscar por nome ou e-mail…" value="${esc(listDetailFilters.q)}"></div><select name="funnel" aria-label="Filtrar por funil"><option value="">Todos os funis</option>${["Inbound", "Outbound"].map((f) => `<option${f === listDetailFilters.funnel ? " selected" : ""}>${f}</option>`).join("")}</select><button class="button secondary small" type="submit">Filtrar</button></form>${members.length ? `<div class="table-wrap"><table><thead><tr><th>Contato</th><th>Origem</th><th>Na lista desde</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${totalMembers > members.length ? `<p class="muted">Exibindo ${members.length} de ${totalMembers} contatos. Refine a busca.</p>` : ""}` : empty(filtered ? "Nenhum contato encontrado para estes filtros." : "Esta lista ainda não tem contatos vinculados.")}${importBlock}`,
+      "",
+      true,
+    );
+    const form = $("#list-detail-filters");
+    if (form)
+      form.onsubmit = (e) => {
+        e.preventDefault();
+        listDetailFilters = {
+          q: String(form.elements.q.value || "").trim(),
+          funnel: form.elements.funnel.value,
+        };
+        serverListDetail(l.id, true);
+      };
+  }
   function listDetail(id) {
     if (!listsDemoMode) {
-      const sl = serverListById(id);
-      if (!sl) throw Error("Lista não encontrada. Atualize a página.");
-      modal(
-        esc(sl.name),
-        `<p class="muted" style="margin-bottom:12px">${esc(sl.description)}</p><div class="flex" style="flex-wrap:wrap;margin-bottom:16px">${badge(sl.category, "gold")}${sl.status === "arquivada" ? badge("Arquivada", "gray") : ""}<span class="muted">${sl.contactCount} ${sl.contactCount === 1 ? "contato vinculado" : "contatos vinculados"}</span>${button("Editar lista", "list", sl.id, "quiet small", "edit")}</div><p class="notice">A consulta de contatos vinculados, a importação e as campanhas desta lista chegam nas próximas entregas (PB-023 e issues #76, #77 e #78).</p>`,
-        "",
-        true,
-      );
+      if (!serverListById(id))
+        throw Error("Lista não encontrada. Atualize a página.");
+      serverListDetail(id);
       return;
     }
     const l = state.lists.find((l) => l.id === id);
@@ -4827,8 +4884,39 @@ export function createCRMController(model) {
           break;
         }
         case "remove-list-contact": {
-          const [l, c] = id.split("|"),
-            list = state.lists.find((x) => x.id === l);
+          const [l, c] = id.split("|");
+          if (!listsDemoMode) {
+            if (
+              typeof confirm === "function" &&
+              !confirm(
+                "Desvincular este contato da lista? O cadastro e o histórico do contato continuam no CRM.",
+              )
+            )
+              break;
+            fetch(`/api/lists/${l}/contacts/${c}`, { method: "DELETE" })
+              .then(async (res) => {
+                const data = await res.json().catch(() => ({}));
+                if (res.status === 401) {
+                  logout("Sua sessão expirou. Entre novamente.");
+                  return;
+                }
+                if (!res.ok && res.status !== 404)
+                  throw Error(data.error || "Não foi possível desvincular.");
+                const target = serverListById(l);
+                if (target && data.list) Object.assign(target, data.list);
+                if (page === "lists") render();
+                await serverListDetail(l, true);
+                toast(
+                  res.ok
+                    ? "Contato desvinculado da lista."
+                    : data.error || "O contato já não fazia parte da lista.",
+                  res.ok ? "" : "error",
+                );
+              })
+              .catch((err) => toast(err.message, "error"));
+            break;
+          }
+          const list = state.lists.find((x) => x.id === l);
           list.contacts = list.contacts.filter((x) => x !== c);
           D.audit(state, user, "Contato removido da lista", c, list.name);
           save();

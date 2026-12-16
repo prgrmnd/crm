@@ -17,6 +17,8 @@ CREATE TABLE campanhas_previas (
     total_analisado INTEGER NOT NULL,
     total_elegiveis INTEGER NOT NULL,
     total_bloqueados INTEGER NOT NULL,
+    -- Congelamento do resumo de bloqueios por motivo apurado na prévia.
+    bloqueados_por_motivo JSONB NOT NULL DEFAULT '{}'::jsonb,
     expira_em TIMESTAMPTZ(6) NOT NULL,
     consumida_em TIMESTAMPTZ(6),
 
@@ -49,6 +51,8 @@ COMMENT ON TABLE campanhas_previas IS
     'Revisão imutável de conteúdo e destinatários usada para confirmar campanhas (issue #78).';
 COMMENT ON COLUMN campanhas_previas.hash_destinatarios IS
     'SHA-256 do conjunto integral classificado (contato, nome, e-mail e situação de elegibilidade).';
+COMMENT ON COLUMN campanhas_previas.bloqueados_por_motivo IS
+    'Resumo imutável de bloqueios por motivo apurado na prévia; a soma equivale a total_bloqueados.';
 
 -- ---------------------------------------------------------------------------
 -- Campanha confirmada: conteúdo congelado e vínculo à lista de origem.
@@ -67,6 +71,8 @@ CREATE TABLE campanhas (
     total_analisado INTEGER NOT NULL,
     total_elegiveis INTEGER NOT NULL,
     total_bloqueados INTEGER NOT NULL,
+    -- Mesmo resumo da prévia, congelado junto com o restante do snapshot.
+    bloqueados_por_motivo JSONB NOT NULL DEFAULT '{}'::jsonb,
 
     CONSTRAINT campanhas_previa_unica UNIQUE (previa_id),
     CONSTRAINT campanhas_lista_id_fkey
@@ -104,6 +110,8 @@ COMMENT ON TABLE campanhas IS
     'Campanha confirmada com conteúdo e conjunto de destinatários congelados (issue #78).';
 COMMENT ON COLUMN campanhas.snapshot_hash IS
     'SHA-256 combinado do conteúdo e do conjunto integral classificado no momento da confirmação.';
+COMMENT ON COLUMN campanhas.bloqueados_por_motivo IS
+    'Resumo por motivo congelado no snapshot; a soma equivale a total_bloqueados.';
 
 -- ---------------------------------------------------------------------------
 -- Snapshot de destinatários elegíveis. Endereço e nome usados no envio ficam
@@ -152,6 +160,61 @@ COMMENT ON TABLE campanha_destinatarios IS
     'Snapshot imutável dos destinatários elegíveis confirmados; endereço e nome não são recalculados da lista.';
 COMMENT ON COLUMN campanha_destinatarios.status IS
     'Estado operacional: pendente, enviado, bloqueado_opt_out (supressão final) ou falha.';
+
+-- ---------------------------------------------------------------------------
+-- Resumo de bloqueios por motivo: objeto JSONB de inteiros não negativos cuja
+-- soma deve ser igual a total_bloqueados nas prévias e nas campanhas.
+-- ---------------------------------------------------------------------------
+CREATE FUNCTION campanhas_validar_bloqueados_por_motivo()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    motivo RECORD;
+    total INTEGER;
+BEGIN
+    IF jsonb_typeof(NEW.bloqueados_por_motivo) <> 'object' THEN
+        RAISE EXCEPTION 'O resumo de bloqueios por motivo deve ser um objeto JSON.'
+            USING ERRCODE = '23514', CONSTRAINT = 'campanhas_bloqueados_por_motivo_objeto';
+    END IF;
+
+    FOR motivo IN
+        SELECT key, value FROM jsonb_each(NEW.bloqueados_por_motivo)
+    LOOP
+        IF motivo.key NOT IN (
+            'opt_out', 'email_ausente', 'email_invalido',
+            'contato_indisponivel', 'preferencia_ausente'
+        ) THEN
+            RAISE EXCEPTION 'Motivo de bloqueio desconhecido no resumo: %.', motivo.key
+                USING ERRCODE = '23514', CONSTRAINT = 'campanhas_bloqueados_por_motivo_valido';
+        END IF;
+        IF jsonb_typeof(motivo.value) <> 'number'
+           OR (motivo.value #>> '{}') !~ '^[0-9]+$' THEN
+            RAISE EXCEPTION 'Contagens por motivo devem ser inteiros não negativos.'
+                USING ERRCODE = '23514', CONSTRAINT = 'campanhas_bloqueados_por_motivo_inteiro';
+        END IF;
+    END LOOP;
+
+    SELECT COALESCE(SUM((value #>> '{}')::INTEGER), 0)
+      INTO total
+      FROM jsonb_each(NEW.bloqueados_por_motivo);
+
+    IF total <> NEW.total_bloqueados THEN
+        RAISE EXCEPTION 'A soma do resumo por motivo (%) divergiu de total_bloqueados (%).',
+            total, NEW.total_bloqueados
+            USING ERRCODE = '23514', CONSTRAINT = 'campanhas_bloqueados_por_motivo_consistente';
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER campanhas_previas_validar_bloqueados_por_motivo
+    BEFORE INSERT OR UPDATE ON campanhas_previas
+    FOR EACH ROW EXECUTE FUNCTION campanhas_validar_bloqueados_por_motivo();
+CREATE TRIGGER campanhas_validar_bloqueados_por_motivo
+    BEFORE INSERT OR UPDATE ON campanhas
+    FOR EACH ROW EXECUTE FUNCTION campanhas_validar_bloqueados_por_motivo();
 
 -- ---------------------------------------------------------------------------
 -- Imutabilidade

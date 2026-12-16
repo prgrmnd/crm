@@ -21,12 +21,12 @@ model Origem {
 }
 
 model EtapaCaptacao {
-  id       String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  criadoEm DateTime  @default(now()) @map("criado_em") @db.Timestamptz(6)
-  codigo   String    @unique(map: "etapas_captacao_codigo_unico") @db.VarChar(40)
-  nome     String    @db.VarChar(120)
-  ordem    Int       @unique(map: "etapas_captacao_ordem_unica") @db.SmallInt
-  contatos Contato[]
+  id                       String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm                 DateTime        @default(now()) @map("criado_em") @db.Timestamptz(6)
+  codigo                   String          @unique(map: "etapas_captacao_codigo_unico") @db.VarChar(40)
+  nome                     String          @db.VarChar(120)
+  ordem                    Int             @unique(map: "etapas_captacao_ordem_unica") @db.SmallInt
+  contatos                 Contato[]
   contatosEtapasAnteriores ContatoEtapa[]  @relation("ContatoEtapaAnterior")
   contatosEtapasAtuais     ContatoEtapa[]  @relation("ContatoEtapaAtual")
   episodiosPerdaSaida      EpisodioPerda[] @relation("EpisodioPerdaSaida")
@@ -35,35 +35,35 @@ model EtapaCaptacao {
 }
 
 model EtapaPerda {
-  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  criadoEm         DateTime @default(now()) @map("criado_em") @db.Timestamptz(6)
-  codigo           String   @unique(map: "etapas_perda_codigo_unico") @db.VarChar(40)
-  nome             String   @db.VarChar(120)
-  ordem            Int      @unique(map: "etapas_perda_ordem_unica") @db.SmallInt
-  exigeAgendamento Boolean  @default(false) @map("exige_agendamento")
-  episodiosPerda EpisodioPerda[]
+  id               String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm         DateTime        @default(now()) @map("criado_em") @db.Timestamptz(6)
+  codigo           String          @unique(map: "etapas_perda_codigo_unico") @db.VarChar(40)
+  nome             String          @db.VarChar(120)
+  ordem            Int             @unique(map: "etapas_perda_ordem_unica") @db.SmallInt
+  exigeAgendamento Boolean         @default(false) @map("exige_agendamento")
+  episodiosPerda   EpisodioPerda[]
 
   @@map("etapas_perda")
 }
 
 model MotivoPerda {
-  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  criadoEm        DateTime @default(now()) @map("criado_em") @db.Timestamptz(6)
-  codigo          String   @unique(map: "motivos_perda_codigo_unico") @db.VarChar(40)
-  nome            String   @db.VarChar(100)
-  exigeObservacao Boolean  @default(false) @map("exige_observacao")
-  episodiosPerda EpisodioPerda[]
+  id              String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm        DateTime        @default(now()) @map("criado_em") @db.Timestamptz(6)
+  codigo          String          @unique(map: "motivos_perda_codigo_unico") @db.VarChar(40)
+  nome            String          @db.VarChar(100)
+  exigeObservacao Boolean         @default(false) @map("exige_observacao")
+  episodiosPerda  EpisodioPerda[]
 
   @@map("motivos_perda")
 }
 
 model Instituicao {
-  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  criadoEm       DateTime @default(now()) @map("criado_em") @db.Timestamptz(6)
-  nome           String   @db.VarChar(180)
-  documento      String?  @unique(map: "instituicoes_documento_unico") @db.VarChar(14)
-  cidade         String   @db.VarChar(100)
-  uf             String   @db.Char(2)
+  id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm       DateTime      @default(now()) @map("criado_em") @db.Timestamptz(6)
+  nome           String        @db.VarChar(180)
+  documento      String?       @unique(map: "instituicoes_documento_unico") @db.VarChar(14)
+  cidade         String        @db.VarChar(100)
+  uf             String        @db.Char(2)
   // FK para arquivos_anexos(id) adicionada na PB-061.
   logoArquivoId  String?       @map("logo_arquivo_id") @db.Uuid
   fusoHorario    String        @default("America/Sao_Paulo") @map("fuso_horario") @db.VarChar(80)
@@ -97,41 +97,42 @@ model EventoAuditoria {
 }
 
 model Usuario {
-  id                  String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  criadoEm            DateTime           @default(now()) @map("criado_em") @db.Timestamptz(6)
-  nome                String             @db.VarChar(100)
+  id                  String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm            DateTime                @default(now()) @map("criado_em") @db.Timestamptz(6)
+  nome                String                  @db.VarChar(100)
   // Unicidade normalizada garantida pelo índice usuarios_email_normalizado_unico (lower(trim(email))).
-  email               String             @db.VarChar(254)
+  email               String                  @db.VarChar(254)
   // String PHC argon2id; a migration rejeita qualquer outro formato.
-  senhaHash           String             @map("senha_hash")
-  perfil              String             @db.VarChar(20)
-  ativo               Boolean            @default(true)
-  senhaAlteradaEm     DateTime           @default(now()) @map("senha_alterada_em") @db.Timestamptz(6)
-  criadoPorId         String?            @map("criado_por") @db.Uuid
-  atualizadoEm        DateTime           @default(now()) @map("atualizado_em") @db.Timestamptz(6)
-  versao              Int                @default(1)
-  criadoPor           Usuario?           @relation("UsuarioCriadoPor", fields: [criadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "usuarios_criado_por_fkey")
-  usuariosCriados     Usuario[]          @relation("UsuarioCriadoPor")
+  senhaHash           String                  @map("senha_hash")
+  perfil              String                  @db.VarChar(20)
+  ativo               Boolean                 @default(true)
+  senhaAlteradaEm     DateTime                @default(now()) @map("senha_alterada_em") @db.Timestamptz(6)
+  criadoPorId         String?                 @map("criado_por") @db.Uuid
+  atualizadoEm        DateTime                @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  versao              Int                     @default(1)
+  criadoPor           Usuario?                @relation("UsuarioCriadoPor", fields: [criadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "usuarios_criado_por_fkey")
+  usuariosCriados     Usuario[]               @relation("UsuarioCriadoPor")
   sessoes             Sessao[]
   tentativasLogin     TentativaLogin[]
   tokensRecuperacao   TokenRecuperacao[]
-  contatosResponsavel Contato[]          @relation("ContatoResponsavel")
-  contatosCriados     Contato[]          @relation("ContatoCriadoPor")
+  contatosResponsavel Contato[]               @relation("ContatoResponsavel")
+  contatosCriados     Contato[]               @relation("ContatoCriadoPor")
   idempotencias       RequisicaoIdempotente[]
 
-  interacoes              Interacao[]
-  respostasContato        RespostaContato[]
-  preferenciasComunicacao PreferenciaComunicacao[]
-  eventosDominio          EventoDominio[]
+  interacoes                Interacao[]
+  respostasContato          RespostaContato[]
+  preferenciasComunicacao   PreferenciaComunicacao[]
+  eventosDominio            EventoDominio[]
   contatosEtapas            ContatoEtapa[]
   episodiosPerdaRegistrados EpisodioPerda[]
   arquivosCriados           ArquivoAnexo[]
   recebimentosRegistrados   Recebimento[]
   recibosEmitidos           Recibo[]
-  listasContatosCriadas     ListaContato[]       @relation("ListaContatoCriadaPor")
-  listasContatosAdicoes     ListaContatoVinculo[] @relation("ListaContatoVinculoAdicionadoPor")
-  campanhasCriadas          Campanha[]           @relation("CampanhaCriadaPor")
-  campanhasPrevias          CampanhaPrevia[]     @relation("CampanhaPreviaCriadaPor")
+  listasContatosCriadas     ListaContato[]           @relation("ListaContatoCriadaPor")
+  listasContatosAdicoes     ListaContatoVinculo[]    @relation("ListaContatoVinculoAdicionadoPor")
+  campanhasCriadas          Campanha[]               @relation("CampanhaCriadaPor")
+  campanhasPrevias          CampanhaPrevia[]         @relation("CampanhaPreviaCriadaPor")
+
   @@index([criadoPorId], map: "usuarios_criado_por_idx")
   @@map("usuarios")
 }
@@ -235,10 +236,10 @@ model Contato {
   eventosDominio          EventoDominio[]
   planosAdesao            PlanoAdesao[]
   recebimentos            Recebimento[]
-  contatosEtapas ContatoEtapa[]
-  episodiosPerda EpisodioPerda[]
-  listasVinculos ListaContatoVinculo[]
-  campanhaDestinatarios CampanhaDestinatario[]
+  contatosEtapas          ContatoEtapa[]
+  episodiosPerda          EpisodioPerda[]
+  listasVinculos          ListaContatoVinculo[]
+  campanhaDestinatarios   CampanhaDestinatario[]
 
   @@index([responsavelId, dataCadastro], map: "contatos_responsavel_data_cadastro_idx")
   @@index([origemId, classificacao], map: "contatos_origem_classificacao_idx")
@@ -353,14 +354,14 @@ model CaixaSaida {
 }
 
 model PlanoAdesao {
-  id            String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  criadoEm      DateTime                @default(now()) @map("criado_em") @db.Timestamptz(6)
-  atualizadoEm  DateTime                @default(now()) @map("atualizado_em") @db.Timestamptz(6)
-  contatoId     String                  @map("contato_id") @db.Uuid
+  id                   String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm             DateTime                @default(now()) @map("criado_em") @db.Timestamptz(6)
+  atualizadoEm         DateTime                @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  contatoId            String                  @map("contato_id") @db.Uuid
   // Modalidades e vencimento (1–28 para recorrentes) definidos em PB-019/PB-020.
-  modalidade    String                  @db.VarChar(10)
+  modalidade           String                  @db.VarChar(10)
   // Único valor monetário confirmado na especificação da adesão.
-  valorPactuado Decimal                 @map("valor_pactuado") @db.Decimal(14, 2)
+  valorPactuado        Decimal                 @map("valor_pactuado") @db.Decimal(14, 2)
   diaVencimento        Int?                    @map("dia_vencimento") @db.SmallInt
   dataAdesao           DateTime                @map("data_adesao") @db.Timestamptz(6)
   comprovanteArquivoId String?                 @unique(map: "planos_adesao_comprovante_arquivo_unico") @map("comprovante_arquivo_id") @db.Uuid
@@ -376,12 +377,12 @@ model PlanoAdesao {
 }
 
 model SuspensaoPlano {
-  id            String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  criadoEm      DateTime                @default(now()) @map("criado_em") @db.Timestamptz(6)
-  planoAdesaoId String                  @map("plano_adesao_id") @db.Uuid
-  inicioEm      DateTime                @map("inicio_em") @db.Timestamptz(6)
-  fimEm         DateTime?               @map("fim_em") @db.Timestamptz(6)
-  planoAdesao   PlanoAdesao             @relation(fields: [planoAdesaoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "suspensoes_plano_plano_adesao_id_fkey")
+  id                     String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm               DateTime                @default(now()) @map("criado_em") @db.Timestamptz(6)
+  planoAdesaoId          String                  @map("plano_adesao_id") @db.Uuid
+  inicioEm               DateTime                @map("inicio_em") @db.Timestamptz(6)
+  fimEm                  DateTime?               @map("fim_em") @db.Timestamptz(6)
+  planoAdesao            PlanoAdesao             @relation(fields: [planoAdesaoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "suspensoes_plano_plano_adesao_id_fkey")
   competenciasInativadas CompetenciaRecorrente[] @relation("SuspensaoCompetencias")
 
   // A constraint EXCLUDE USING GIST suspensoes_plano_sem_sobreposicao fica apenas
@@ -411,6 +412,7 @@ model CompetenciaRecorrente {
   @@index([suspensaoPlanoId], map: "competencias_recorrentes_suspensao_idx")
   @@map("competencias_recorrentes")
 }
+
 model ContatoEtapa {
   id               String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   criadoEm         DateTime       @default(now()) @map("criado_em") @db.Timestamptz(6)
@@ -435,23 +437,23 @@ model ContatoEtapa {
 // O índice único parcial episodios_perda_um_aberto_por_contato e os triggers
 // existem somente na migration: o Prisma não modela índices parciais nem triggers.
 model EpisodioPerda {
-  id                    String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  criadoEm              DateTime       @default(now()) @map("criado_em") @db.Timestamptz(6)
-  atualizadoEm          DateTime       @default(now()) @map("atualizado_em") @db.Timestamptz(6)
-  contatoId             String         @map("contato_id") @db.Uuid
-  motivoPerdaId         String         @map("motivo_perda_id") @db.Uuid
-  etapaPerdaId          String         @map("etapa_perda_id") @db.Uuid
-  etapaCaptacaoSaidaId  String         @map("etapa_captacao_saida_id") @db.Uuid
-  usuarioRegistroId     String         @map("usuario_registro_id") @db.Uuid
-  dataSaida             DateTime       @map("data_saida") @db.Date
-  dataRetomada          DateTime?      @map("data_retomada") @db.Date
-  observacao            String?        @db.VarChar(2000)
-  encerradoEm           DateTime?      @map("encerrado_em") @db.Timestamptz(6)
-  contato               Contato        @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  motivo                MotivoPerda    @relation(fields: [motivoPerdaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  etapaPerda            EtapaPerda     @relation(fields: [etapaPerdaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  etapaCaptacaoSaida    EtapaCaptacao  @relation("EpisodioPerdaSaida", fields: [etapaCaptacaoSaidaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  usuarioRegistro       Usuario        @relation(fields: [usuarioRegistroId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  id                   String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm             DateTime      @default(now()) @map("criado_em") @db.Timestamptz(6)
+  atualizadoEm         DateTime      @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  contatoId            String        @map("contato_id") @db.Uuid
+  motivoPerdaId        String        @map("motivo_perda_id") @db.Uuid
+  etapaPerdaId         String        @map("etapa_perda_id") @db.Uuid
+  etapaCaptacaoSaidaId String        @map("etapa_captacao_saida_id") @db.Uuid
+  usuarioRegistroId    String        @map("usuario_registro_id") @db.Uuid
+  dataSaida            DateTime      @map("data_saida") @db.Date
+  dataRetomada         DateTime?     @map("data_retomada") @db.Date
+  observacao           String?       @db.VarChar(2000)
+  encerradoEm          DateTime?     @map("encerrado_em") @db.Timestamptz(6)
+  contato              Contato       @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  motivo               MotivoPerda   @relation(fields: [motivoPerdaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  etapaPerda           EtapaPerda    @relation(fields: [etapaPerdaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  etapaCaptacaoSaida   EtapaCaptacao @relation("EpisodioPerdaSaida", fields: [etapaCaptacaoSaidaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  usuarioRegistro      Usuario       @relation(fields: [usuarioRegistroId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@index([contatoId, criadoEm], map: "episodios_perda_contato_criado_em_idx")
   @@index([motivoPerdaId], map: "episodios_perda_motivo_idx")
@@ -541,6 +543,7 @@ model Recibo {
   @@index([emitidoEm(sort: Desc)], map: "recibos_emitido_em_idx")
   @@map("recibos")
 }
+
 // PB-022: listas de contatos a partir das quais campanhas são criadas.
 model ListaContato {
   id           String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
@@ -578,20 +581,21 @@ model ListaContatoVinculo {
 
 // Issue #78: prévia revisada e congelada antes da confirmação da campanha.
 model CampanhaPrevia {
-  id                String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  criadoEm          DateTime     @default(now()) @map("criado_em") @db.Timestamptz(6)
-  listaId           String       @map("lista_id") @db.Uuid
-  criadaPorId       String       @map("criada_por") @db.Uuid
-  hashConteudo      String       @map("hash_conteudo") @db.Char(64)
-  hashDestinatarios String       @map("hash_destinatarios") @db.Char(64)
-  totalAnalisado    Int          @map("total_analisado")
-  totalElegiveis    Int          @map("total_elegiveis")
-  totalBloqueados   Int          @map("total_bloqueados")
-  expiraEm          DateTime     @map("expira_em") @db.Timestamptz(6)
-  consumidaEm       DateTime?    @map("consumida_em") @db.Timestamptz(6)
-  lista             ListaContato @relation(fields: [listaId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanhas_previas_lista_id_fkey")
-  criadaPor         Usuario      @relation("CampanhaPreviaCriadaPor", fields: [criadaPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanhas_previas_criada_por_fkey")
-  campanha          Campanha?
+  id                  String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm            DateTime     @default(now()) @map("criado_em") @db.Timestamptz(6)
+  listaId             String       @map("lista_id") @db.Uuid
+  criadaPorId         String       @map("criada_por") @db.Uuid
+  hashConteudo        String       @map("hash_conteudo") @db.Char(64)
+  hashDestinatarios   String       @map("hash_destinatarios") @db.Char(64)
+  totalAnalisado      Int          @map("total_analisado")
+  totalElegiveis      Int          @map("total_elegiveis")
+  totalBloqueados     Int          @map("total_bloqueados")
+  bloqueadosPorMotivo Json         @default("{}") @map("bloqueados_por_motivo") @db.JsonB
+  expiraEm            DateTime     @map("expira_em") @db.Timestamptz(6)
+  consumidaEm         DateTime?    @map("consumida_em") @db.Timestamptz(6)
+  lista               ListaContato @relation(fields: [listaId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanhas_previas_lista_id_fkey")
+  criadaPor           Usuario      @relation("CampanhaPreviaCriadaPor", fields: [criadaPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanhas_previas_criada_por_fkey")
+  campanha            Campanha?
 
   @@index([expiraEm], map: "campanhas_previas_expira_em_idx")
   @@index([listaId, criadoEm(sort: Desc)], map: "campanhas_previas_lista_criado_em_idx")
@@ -601,23 +605,24 @@ model CampanhaPrevia {
 
 // Issue #78: campanha confirmada com conteúdo congelado e vínculo à lista de origem.
 model Campanha {
-  id              String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  criadoEm        DateTime               @default(now()) @map("criado_em") @db.Timestamptz(6)
-  listaId         String                 @map("lista_id") @db.Uuid
-  criadaPorId     String                 @map("criada_por") @db.Uuid
-  previaId        String                 @unique(map: "campanhas_previa_unica") @map("previa_id") @db.Uuid
-  assunto         String                 @db.VarChar(180)
-  corpo           String                 @db.Text
-  status          String                 @default("confirmada") @db.VarChar(15)
-  confirmadaEm    DateTime               @map("confirmada_em") @db.Timestamptz(6)
-  snapshotHash    String                 @map("snapshot_hash") @db.Char(64)
-  totalAnalisado  Int                    @map("total_analisado")
-  totalElegiveis  Int                    @map("total_elegiveis")
-  totalBloqueados Int                    @map("total_bloqueados")
-  lista           ListaContato           @relation(fields: [listaId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanhas_lista_id_fkey")
-  criadaPor       Usuario                @relation("CampanhaCriadaPor", fields: [criadaPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanhas_criada_por_fkey")
-  previa          CampanhaPrevia         @relation(fields: [previaId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanhas_previa_id_fkey")
-  destinatarios   CampanhaDestinatario[]
+  id                  String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm            DateTime               @default(now()) @map("criado_em") @db.Timestamptz(6)
+  listaId             String                 @map("lista_id") @db.Uuid
+  criadaPorId         String                 @map("criada_por") @db.Uuid
+  previaId            String                 @unique(map: "campanhas_previa_unica") @map("previa_id") @db.Uuid
+  assunto             String                 @db.VarChar(180)
+  corpo               String                 @db.Text
+  status              String                 @default("confirmada") @db.VarChar(15)
+  confirmadaEm        DateTime               @map("confirmada_em") @db.Timestamptz(6)
+  snapshotHash        String                 @map("snapshot_hash") @db.Char(64)
+  totalAnalisado      Int                    @map("total_analisado")
+  totalElegiveis      Int                    @map("total_elegiveis")
+  totalBloqueados     Int                    @map("total_bloqueados")
+  bloqueadosPorMotivo Json                   @default("{}") @map("bloqueados_por_motivo") @db.JsonB
+  lista               ListaContato           @relation(fields: [listaId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanhas_lista_id_fkey")
+  criadaPor           Usuario                @relation("CampanhaCriadaPor", fields: [criadaPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanhas_criada_por_fkey")
+  previa              CampanhaPrevia         @relation(fields: [previaId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "campanhas_previa_id_fkey")
+  destinatarios       CampanhaDestinatario[]
 
   @@index([listaId, criadoEm(sort: Desc)], map: "campanhas_lista_criado_em_idx")
   @@index([criadaPorId], map: "campanhas_criada_por_idx")

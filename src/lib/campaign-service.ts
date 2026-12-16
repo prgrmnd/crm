@@ -16,6 +16,12 @@ export const CAMPAIGN_BLOCK_REASONS = {
 export type CampaignBlockReason =
   (typeof CAMPAIGN_BLOCK_REASONS)[keyof typeof CAMPAIGN_BLOCK_REASONS];
 
+export type CampaignBlockedByReason = Record<CampaignBlockReason, number>;
+
+export const CAMPAIGN_BLOCK_REASON_CODES = Object.values(
+  CAMPAIGN_BLOCK_REASONS,
+) as CampaignBlockReason[];
+
 export const CAMPAIGN_REASON_LABELS: Record<CampaignBlockReason, string> = {
   [CAMPAIGN_BLOCK_REASONS.OPT_OUT]: "Descadastrado (opt-out)",
   [CAMPAIGN_BLOCK_REASONS.EMAIL_AUSENTE]: "E-mail ausente",
@@ -99,6 +105,7 @@ export interface CampaignPreviewResult {
   total: number;
   eligibleCount: number;
   blockedCount: number;
+  blockedByReason: CampaignBlockedByReason;
   page: number;
   pageSize: number;
   totalPages: number;
@@ -139,6 +146,7 @@ export interface CampaignDetail {
   totalAnalyzed: number;
   eligibleCount: number;
   blockedCount: number;
+  blockedByReason: CampaignBlockedByReason;
   recipients: CampaignRecipientDetail[];
 }
 
@@ -314,7 +322,9 @@ async function loadListRecipients(
             where: {
               canal: "email",
               vigenteDesde: { lte: now },
-              vigenteAte: null,
+              // Preferência com vigência futura ainda é vigente; o classificador
+              // aplica a mesma regra (vigenteAte === null || vigenteAte > now).
+              OR: [{ vigenteAte: null }, { vigenteAte: { gt: now } }],
             },
             orderBy: { vigenteDesde: "desc" },
             take: 1,
@@ -366,6 +376,60 @@ function summarizeRecipients(recipients: CampaignRecipient[]) {
   };
 }
 
+export function emptyBlockedByReason(): CampaignBlockedByReason {
+  return {
+    opt_out: 0,
+    email_ausente: 0,
+    email_invalido: 0,
+    contato_indisponivel: 0,
+    preferencia_ausente: 0,
+  };
+}
+
+/** Consolida os motivos de bloqueio de todo o conjunto classificado. */
+export function summarizeBlockedByReason(
+  recipients: CampaignRecipient[],
+): CampaignBlockedByReason {
+  const summary = emptyBlockedByReason();
+  for (const recipient of recipients) {
+    if (!recipient.eligible && recipient.reason) summary[recipient.reason] += 1;
+  }
+  return summary;
+}
+
+function isBlockReason(value: string): value is CampaignBlockReason {
+  return CAMPAIGN_BLOCK_REASON_CODES.some((reason) => reason === value);
+}
+
+/** Converte o JSONB persistido sem confiar na forma devolvida pelo banco. */
+export function parseBlockedByReason(
+  value: unknown,
+): CampaignBlockedByReason | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const summary = emptyBlockedByReason();
+  for (const [reason, count] of Object.entries(value)) {
+    if (
+      !isBlockReason(reason) ||
+      typeof count !== "number" ||
+      !Number.isInteger(count) ||
+      count < 0
+    ) {
+      return null;
+    }
+    summary[reason] = count;
+  }
+  return summary;
+}
+
+function sameBlockedByReason(
+  left: CampaignBlockedByReason,
+  right: CampaignBlockedByReason,
+): boolean {
+  return CAMPAIGN_BLOCK_REASON_CODES.every(
+    (reason) => left[reason] === right[reason],
+  );
+}
+
 function mapPreviewRecipient(
   recipient: CampaignRecipient,
 ): CampaignPreviewRecipient {
@@ -392,6 +456,7 @@ export async function createCampaignPreview(
   const now = new Date();
   const recipients = await loadListRecipients(client, listId, now);
   const summary = summarizeRecipients(recipients);
+  const blockedByReason = summarizeBlockedByReason(recipients);
   const pageSize = positiveInt(
     input.pageSize,
     CAMPAIGN_DEFAULT_PAGE_SIZE,
@@ -412,6 +477,7 @@ export async function createCampaignPreview(
       totalAnalisado: summary.total,
       totalElegiveis: summary.eligibleCount,
       totalBloqueados: summary.blockedCount,
+      bloqueadosPorMotivo: blockedByReason,
       expiraEm: new Date(now.getTime() + CAMPAIGN_PREVIEW_TTL_MS),
     },
   });
@@ -423,6 +489,7 @@ export async function createCampaignPreview(
     total: summary.total,
     eligibleCount: summary.eligibleCount,
     blockedCount: summary.blockedCount,
+    blockedByReason,
     page,
     pageSize,
     totalPages,
@@ -471,6 +538,9 @@ export async function getCampaignById(
     totalAnalyzed: campaign.totalAnalisado,
     eligibleCount: campaign.totalElegiveis,
     blockedCount: campaign.totalBloqueados,
+    blockedByReason:
+      parseBlockedByReason(campaign.bloqueadosPorMotivo) ??
+      emptyBlockedByReason(),
     recipients: campaign.destinatarios.map((recipient) => ({
       id: recipient.id,
       contactId: recipient.contatoId,
@@ -556,13 +626,19 @@ export async function confirmCampaign(
   // Nunca confiar na seleção do cliente: recalcula a partir do estado atual.
   const recipients = await loadListRecipients(tx, list.id, now);
   const summary = summarizeRecipients(recipients);
+  const blockedByReason = summarizeBlockedByReason(recipients);
   const hashDestinatarios = hashCampaignRecipients(recipients);
+  const previewBlockedByReason = parseBlockedByReason(
+    preview.bloqueadosPorMotivo,
+  );
 
   if (
     hashDestinatarios !== preview.hashDestinatarios ||
     summary.total !== preview.totalAnalisado ||
     summary.eligibleCount !== preview.totalElegiveis ||
-    summary.blockedCount !== preview.totalBloqueados
+    summary.blockedCount !== preview.totalBloqueados ||
+    !previewBlockedByReason ||
+    !sameBlockedByReason(previewBlockedByReason, blockedByReason)
   ) {
     throw new CampaignServiceError(
       409,
@@ -615,6 +691,7 @@ export async function confirmCampaign(
       totalAnalisado: summary.total,
       totalElegiveis: summary.eligibleCount,
       totalBloqueados: summary.blockedCount,
+      bloqueadosPorMotivo: blockedByReason,
     },
   });
 
@@ -643,6 +720,7 @@ export async function confirmCampaign(
         totalAnalisado: summary.total,
         totalElegiveis: summary.eligibleCount,
         totalBloqueados: summary.blockedCount,
+        bloqueadosPorMotivo: blockedByReason,
       },
     },
     tx,

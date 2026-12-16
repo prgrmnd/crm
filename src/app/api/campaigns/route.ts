@@ -19,6 +19,13 @@ function resolveCorrelationId(request: NextRequest): string {
 }
 
 export async function POST(request: NextRequest) {
+  const correlationId = resolveCorrelationId(request);
+  const respond = (payload: object, status: number) =>
+    NextResponse.json(
+      { ...payload, correlationId },
+      { status, headers: { "x-correlation-id": correlationId } },
+    );
+
   let authenticatedUser;
   try {
     authenticatedUser = await getActiveSession(
@@ -27,36 +34,23 @@ export async function POST(request: NextRequest) {
     );
   } catch (error) {
     console.error("Falha ao validar a sessão ao confirmar campanha.", error);
-    return NextResponse.json(
-      { error: "Não foi possível validar sua sessão." },
-      { status: 500 },
-    );
+    return respond({ error: "Não foi possível validar sua sessão." }, 500);
   }
 
   if (!authenticatedUser) {
-    return NextResponse.json(
-      { error: "Sua sessão expirou. Entre novamente." },
-      { status: 401 },
-    );
+    return respond({ error: "Sua sessão expirou. Entre novamente." }, 401);
   }
 
   let body: ConfirmCampaignInput;
   try {
     body = (await request.clone().json()) as ConfirmCampaignInput;
     if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return NextResponse.json(
-        { error: "Requisição inválida." },
-        { status: 400 },
-      );
+      return respond({ error: "Requisição inválida." }, 400);
     }
   } catch {
-    return NextResponse.json(
-      { error: "Requisição inválida." },
-      { status: 400 },
-    );
+    return respond({ error: "Requisição inválida." }, 400);
   }
 
-  const correlationId = resolveCorrelationId(request);
   const prisma = getPrismaClient();
 
   try {
@@ -74,21 +68,12 @@ export async function POST(request: NextRequest) {
             ? await execute(transaction)
             : await prisma.$transaction(execute);
 
-          return NextResponse.json(
-            { campaign, correlationId },
-            {
-              status: 201,
-              headers: { "x-correlation-id": correlationId },
-            },
-          );
+          return respond({ campaign }, 201);
         } catch (error) {
           if (error instanceof CampaignServiceError) {
-            return NextResponse.json(
+            return respond(
               { error: error.message, code: error.code },
-              {
-                status: error.status,
-                headers: { "x-correlation-id": correlationId },
-              },
+              error.status,
             );
           }
           throw error;
@@ -101,18 +86,15 @@ export async function POST(request: NextRequest) {
       error instanceof Prisma.PrismaClientKnownRequestError &&
       error.code === "P2002"
     ) {
-      return NextResponse.json(
+      return respond(
         {
           error: "Esta revisão já foi confirmada. Gere uma nova prévia.",
           code: "PREVIA_CONSUMIDA",
         },
-        { status: 409, headers: { "x-correlation-id": correlationId } },
+        409,
       );
     }
     console.error("Falha ao confirmar campanha.", error);
-    return NextResponse.json(
-      { error: "Não foi possível confirmar a campanha." },
-      { status: 500, headers: { "x-correlation-id": correlationId } },
-    );
+    return respond({ error: "Não foi possível confirmar a campanha." }, 500);
   }
 }

@@ -128,6 +128,11 @@ model Usuario {
   arquivosCriados           ArquivoAnexo[]
   recebimentosRegistrados   Recebimento[]
   recibosEmitidos           Recibo[]
+  listasCriadas           ListaContato[]        @relation("ListaContatoCriadaPor")
+  listasArquivadas        ListaContato[]        @relation("ListaContatoArquivadaPor")
+  vinculosListaAdicionados ListaContatoVinculo[] @relation("ListaContatoVinculoAdicionadoPor")
+  vinculosListaRemovidos  ListaContatoVinculo[] @relation("ListaContatoVinculoRemovidoPor")
+  importacoesContatos     ImportacaoContato[]
   @@index([criadoPorId], map: "usuarios_criado_por_idx")
   @@map("usuarios")
 }
@@ -233,6 +238,8 @@ model Contato {
   recebimentos            Recebimento[]
   contatosEtapas ContatoEtapa[]
   episodiosPerda EpisodioPerda[]
+  listasVinculos          ListaContatoVinculo[]
+  importacaoLinhas        ImportacaoLinha[]
 
   @@index([responsavelId, dataCadastro], map: "contatos_responsavel_data_cadastro_idx")
   @@index([origemId, classificacao], map: "contatos_origem_classificacao_idx")
@@ -472,6 +479,7 @@ model ArquivoAnexo {
   planoComprovanteAdesao  PlanoAdesao?  @relation("PlanoComprovanteAdesao")
   recebimentosComprovante Recebimento[] @relation("RecebimentoComprovante")
   recibo                  Recibo?       @relation("ReciboArquivo")
+  importacoesContatos ImportacaoContato[]
 
   @@index([hashSha256], map: "arquivos_anexos_hash_sha256_idx")
   @@index([categoria, criadoEm(sort: Desc)], map: "arquivos_anexos_categoria_criado_em_idx")
@@ -534,4 +542,103 @@ model Recibo {
   @@index([emitidoPorId], map: "recibos_emitido_por_idx")
   @@index([emitidoEm(sort: Desc)], map: "recibos_emitido_em_idx")
   @@map("recibos")
+}
+// PB-062: listas de segmentação. Sem exclusão física (trigger); o fim de vida é
+// o arquivamento. Nome único entre listas ativas fica no índice parcial da migration.
+model ListaContato {
+  id             String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm       DateTime              @default(now()) @map("criado_em") @db.Timestamptz(6)
+  atualizadoEm   DateTime              @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  nome           String                @db.VarChar(180)
+  categoria      String                @default("Sem categoria") @db.VarChar(100)
+  descricao      String?               @db.VarChar(2000)
+  criadoPorId    String?               @map("criado_por_id") @db.Uuid
+  // ativa | arquivada
+  situacao       String                @default("ativa") @db.VarChar(10)
+  arquivadaEm    DateTime?             @map("arquivada_em") @db.Timestamptz(6)
+  arquivadaPorId String?               @map("arquivada_por_id") @db.Uuid
+  criadoPor      Usuario?              @relation("ListaContatoCriadaPor", fields: [criadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  arquivadaPor   Usuario?              @relation("ListaContatoArquivadaPor", fields: [arquivadaPorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  vinculos       ListaContatoVinculo[]
+  importacoes    ImportacaoContato[]
+
+  @@index([criadoPorId], map: "listas_contatos_criado_por_idx")
+  @@index([arquivadaPorId], map: "listas_contatos_arquivada_por_idx")
+  @@index([situacao, categoria], map: "listas_contatos_situacao_categoria_idx")
+  @@map("listas_contatos")
+}
+
+// Desvincular encerra o vínculo (removidoEm); a linha nunca é apagada. O índice
+// parcial "listas_contatos_vinculos_vigente_unico" (lista_id, contato_id) WHERE
+// removido_em IS NULL garante um único vínculo vigente e fica só na migration.
+model ListaContatoVinculo {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm        DateTime     @default(now()) @map("criado_em") @db.Timestamptz(6)
+  listaId         String       @map("lista_id") @db.Uuid
+  contatoId       String       @map("contato_id") @db.Uuid
+  adicionadoPorId String?      @map("adicionado_por_id") @db.Uuid
+  removidoEm      DateTime?    @map("removido_em") @db.Timestamptz(6)
+  removidoPorId   String?      @map("removido_por_id") @db.Uuid
+  lista           ListaContato @relation(fields: [listaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  contato         Contato      @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  adicionadoPor   Usuario?     @relation("ListaContatoVinculoAdicionadoPor", fields: [adicionadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  removidoPor     Usuario?     @relation("ListaContatoVinculoRemovidoPor", fields: [removidoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([contatoId], map: "listas_contatos_vinculos_contato_idx")
+  @@index([adicionadoPorId], map: "listas_contatos_vinculos_adicionado_por_idx")
+  @@index([removidoPorId], map: "listas_contatos_vinculos_removido_por_idx")
+  @@map("listas_contatos_vinculos")
+}
+
+// Lote de importação assíncrona (PB-077). Lotes não são apagados (trigger).
+model ImportacaoContato {
+  id                String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm          DateTime          @default(now()) @map("criado_em") @db.Timestamptz(6)
+  atualizadoEm      DateTime          @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  listaId           String?           @map("lista_id") @db.Uuid
+  arquivoId         String            @map("arquivo_id") @db.Uuid
+  criadoPorId       String            @map("criado_por") @db.Uuid
+  // pendente | processando | concluida | falhou
+  status            String            @default("pendente") @db.VarChar(20)
+  totalLinhas       Int?              @map("total_linhas")
+  processados       Int               @default(0)
+  importados        Int               @default(0)
+  duplicados        Int               @default(0)
+  invalidos         Int               @default(0)
+  tentativas        Int               @default(0)
+  iniciadoEm        DateTime?         @map("iniciado_em") @db.Timestamptz(6)
+  concluidoEm       DateTime?         @map("concluido_em") @db.Timestamptz(6)
+  ultimoErro        String?           @map("ultimo_erro") @db.VarChar(2000)
+  leaseAte          DateTime?         @map("lease_ate") @db.Timestamptz(6)
+  chaveIdempotencia String?           @map("chave_idempotencia") @db.VarChar(255)
+  lista             ListaContato?     @relation(fields: [listaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  arquivo           ArquivoAnexo      @relation(fields: [arquivoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  criadoPor         Usuario           @relation(fields: [criadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "importacoes_contatos_criado_por_fkey")
+  linhas            ImportacaoLinha[]
+
+  @@unique([criadoPorId, chaveIdempotencia], map: "importacoes_contatos_chave_idempotencia_unica")
+  @@index([listaId, criadoEm(sort: Desc)], map: "importacoes_contatos_lista_criado_em_idx")
+  @@index([arquivoId], map: "importacoes_contatos_arquivo_idx")
+  @@index([criadoPorId], map: "importacoes_contatos_criado_por_idx")
+  @@map("importacoes_contatos")
+}
+
+// Log linha a linha do lote (append-only): importado, duplicado ou inválido.
+model ImportacaoLinha {
+  id           String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm     DateTime          @default(now()) @map("criado_em") @db.Timestamptz(6)
+  importacaoId String            @map("importacao_id") @db.Uuid
+  numeroLinha  Int               @map("numero_linha")
+  // importado | duplicado | invalido
+  status       String            @db.VarChar(20)
+  contatoId    String?           @map("contato_id") @db.Uuid
+  dadosLinha   Json?             @map("dados_linha") @db.JsonB
+  motivo       String?           @db.VarChar(1000)
+  importacao   ImportacaoContato @relation(fields: [importacaoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  contato      Contato?          @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([importacaoId, numeroLinha], map: "importacao_linhas_importacao_numero_unico")
+  @@index([importacaoId, status, numeroLinha], map: "importacao_linhas_importacao_status_numero_idx")
+  @@index([contatoId], map: "importacao_linhas_contato_idx")
+  @@map("importacao_linhas")
 }

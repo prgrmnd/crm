@@ -40,6 +40,8 @@ type Result<T> = { ok: true; value: T } | { ok: false; code: CalendarError };
 
 const DAY = 86_400_000;
 const SECOND = 1_000;
+const HOUR = 3_600_000;
+const formatters = new Map<string, Intl.DateTimeFormat>();
 const START = Date.UTC(1900, 0, 1);
 const END = Date.UTC(2100, 0, 1) - 1;
 const TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -53,8 +55,10 @@ function formatter(timeZone: unknown): Intl.DateTimeFormat | undefined {
   ) {
     return undefined;
   }
+  const cached = formatters.get(timeZone);
+  if (cached) return cached;
   try {
-    return new Intl.DateTimeFormat("sv-SE", {
+    const zone = new Intl.DateTimeFormat("sv-SE", {
       timeZone,
       calendar: "gregory",
       numberingSystem: "latn",
@@ -66,6 +70,8 @@ function formatter(timeZone: unknown): Intl.DateTimeFormat | undefined {
       second: "2-digit",
       hourCycle: "h23",
     });
+    formatters.set(timeZone, zone);
+    return zone;
   } catch (error) {
     if (!(error instanceof RangeError)) throw error;
     return undefined;
@@ -128,20 +134,27 @@ function timeOfDay(localTime: string): number {
 }
 
 function civilInstants(civilMs: number, zone: Intl.DateTimeFormat): number[] {
-  // IANA offsets have whole-second precision and absolute values below 24 h.
-  // Check every offset in that bound. This also covers historic second offsets
-  // and multiple transitions without assuming a fixed DST shift or spacing.
-  // Formatting in the target zone verifies the inverse conversion explicitly.
-  const wallTime = utcFormatter.format(civilMs);
-  const matches: number[] = [];
-  for (
-    let instant = civilMs - DAY;
-    instant <= civilMs + DAY;
-    instant += SECOND
-  ) {
-    if (zone.format(instant) === wallTime) matches.push(instant);
+  // The formatter emits Gregorian YYYY-MM-DD HH:mm:ss with Latin digits.
+  // Treat that civil reading as UTC solely to recover the offset in seconds.
+  const offsetAt = (instant: number) =>
+    Date.parse(zone.format(instant).replace(" ", "T") + "Z") - instant;
+  const offsets = new Set<number>();
+  for (let probe = civilMs - DAY; probe <= civilMs + DAY; probe += HOUR) {
+    offsets.add(offsetAt(probe));
   }
-  return matches;
+  // Also probe immediately around each inferred instant near a transition.
+  for (const offset of [...offsets]) {
+    const candidate = civilMs - offset;
+    offsets.add(offsetAt(candidate - SECOND));
+    offsets.add(offsetAt(candidate));
+    offsets.add(offsetAt(candidate + SECOND));
+  }
+
+  const wallTime = utcFormatter.format(civilMs);
+  return [...offsets]
+    .map((offset) => civilMs - offset)
+    .filter((candidate) => zone.format(candidate) === wallTime)
+    .sort((first, second) => first - second);
 }
 
 /** Resolve a civil minute in calendar years 1900–2099 from the runtime's ICU/tzdata. */

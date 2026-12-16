@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import {
   nextOccurrence,
@@ -282,5 +283,100 @@ test("successive exclusive queries are ordered, deterministic and do not duplica
     expectInstant(result, expected);
     assert.ok(result.ok && result.value && result.value.instantMs > reference);
     reference = result.value.instantMs;
+  }
+});
+
+test("Gregorian February handles a non-leap century and a modern leap year", () => {
+  const lastWednesday = {
+    ...weekly,
+    frequency: "monthly",
+    weekday: 3,
+    ordinal: "last",
+    timeZone: "UTC",
+  } as const;
+  expectInstant(
+    next(lastWednesday, "1900-02-01T00:00Z", "1900-03-01T00:00Z"),
+    "1900-02-28T09:00Z",
+  );
+  assert.deepEqual(resolveCivilTime("1900-02-29", "09:00", "UTC"), {
+    ok: false,
+    code: "invalid_civil_time",
+  });
+  expectInstant(
+    next(
+      { ...lastWednesday, weekday: 4 },
+      "2024-02-01T00:00Z",
+      "2024-03-01T00:00Z",
+    ),
+    "2024-02-29T09:00Z",
+  );
+});
+
+test("calendar results match across independent process time zones", () => {
+  const moduleUrl = new URL(
+    "../src/lib/recurrence-calendar.ts",
+    import.meta.url,
+  ).href;
+  const script = `
+    import { nextOccurrence, resolveCivilTime } from ${JSON.stringify(moduleUrl)};
+    const result = nextOccurrence(
+      { frequency: "weekly", weekday: 2, localTime: "23:30", timeZone: "America/Sao_Paulo" },
+      Date.parse("2026-12-15T12:00Z"),
+      { boundary: "exclusive", horizonMs: Date.parse("2026-12-17T00:00Z") },
+    );
+    process.stdout.write(JSON.stringify([
+      result,
+      resolveCivilTime("2018-11-04", "00:30", "America/Sao_Paulo"),
+      resolveCivilTime("2019-02-16", "23:30", "America/Sao_Paulo"),
+    ]));
+  `;
+  for (const TZ of ["UTC", "America/Sao_Paulo", "America/Los_Angeles"]) {
+    const output = execFileSync(
+      process.execPath,
+      [
+        "--disable-warning=ExperimentalWarning",
+        "--experimental-strip-types",
+        "--input-type=module",
+        "--eval",
+        script,
+      ],
+      {
+        env: { ...process.env, TZ },
+        encoding: "utf8",
+      },
+    );
+    assert.deepEqual(
+      JSON.parse(output),
+      [
+        {
+          ok: true,
+          value: {
+            instantMs: Date.parse("2026-12-16T02:30Z"),
+            civilDate: "2026-12-15",
+            localTime: "23:30",
+            timeZone: saoPaulo,
+          },
+        },
+        { ok: false, code: "nonexistent_civil_time" },
+        { ok: false, code: "ambiguous_civil_time" },
+      ],
+      TZ,
+    );
+  }
+});
+
+test("a worker-style batch advances 256 occurrences without repeating or drifting", () => {
+  const weekMs = 7 * 86_400_000;
+  const start = Date.parse("2026-12-15T12:00Z");
+  const horizonMs = start + 256 * weekMs;
+  let cursor = start;
+  for (let index = 1; index <= 256; index++) {
+    const result = nextOccurrence(weekly, cursor, {
+      boundary: "exclusive",
+      horizonMs,
+    });
+    assert.ok(result.ok && result.value);
+    assert.equal(result.value.instantMs, start + index * weekMs);
+    cursor = result.value.instantMs;
   }
 });

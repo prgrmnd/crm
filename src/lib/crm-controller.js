@@ -251,6 +251,11 @@ export function createCRMController(model) {
     contactsError = null,
     serverContacts = null,
     serverFunnel = null,
+    serverLists = null,
+    listsLoading = false,
+    listsError = null,
+    listStatusFilter = "ativa",
+    currentListsReqId = 0,
     funnelLoading = false,
     funnelError = null,
     currentFunnelReqId = 0,
@@ -508,6 +513,57 @@ export function createCRMController(model) {
       await profile(id);
     }
   }
+  // PB-022: catálogo de listas persistido, com contadores calculados no banco.
+  async function fetchServerLists() {
+    if (!user || typeof fetch !== "function") return;
+    const reqId = ++currentListsReqId;
+    listsLoading = true;
+    listsError = null;
+    try {
+      const params = new URLSearchParams({ status: listStatusFilter });
+      if (filters.q) params.set("q", filters.q);
+      const res = await fetch(`/api/lists?${params.toString()}`, {
+        cache: "no-store",
+      });
+      if (reqId !== currentListsReqId) return;
+      if (res.status === 401) {
+        listsLoading = false;
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      listsLoading = false;
+      if (res.ok && Array.isArray(data.lists)) serverLists = data.lists;
+      else if (res.status === 500 && data.error) listsError = data.error;
+      else serverLists = null; // sem banco: mantém as listas locais de demonstração
+    } catch (err) {
+      if (reqId !== currentListsReqId) return;
+      listsLoading = false;
+      listsError = err.message || "Não foi possível carregar as listas.";
+    }
+    if (page === "lists") render();
+  }
+  async function saveServerList(id, payload) {
+    const res = await fetch(id ? `/api/lists/${id}` : "/api/lists", {
+      method: id ? "PATCH" : "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(id ? {} : { "Idempotency-Key": generateIdempotencyKey() }),
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      logout("Sua sessão expirou. Entre novamente.");
+      return null;
+    }
+    if (!res.ok) throw Error(data.error || "Não foi possível salvar a lista.");
+    await fetchServerLists();
+    return data.list;
+  }
+  function serverListById(id) {
+    return serverLists?.find((l) => l.id === id) || null;
+  }
   function funnelContact(id) {
     return serverFunnel?.find((c) => c.id === id) || findContactById(id);
   }
@@ -652,6 +708,9 @@ export function createCRMController(model) {
     currentSuspensionReqId++;
     lastContactsRequestKey = "";
     serverFunnel = null;
+    serverLists = null;
+    listsError = null;
+    currentListsReqId++;
     funnelLoading = false;
     funnelError = null;
     currentFunnelReqId++;
@@ -713,6 +772,8 @@ export function createCRMController(model) {
       fetchServerContacts();
     } else if (page === "funnel") {
       fetchServerFunnel();
+    } else if (page === "lists") {
+      fetchServerLists();
     } else if (page === "losses") {
       fetchServerLosses();
     }
@@ -1945,13 +2006,37 @@ export function createCRMController(model) {
     );
   }
   function lists() {
-    const ls = state.lists.filter(
-      (l) =>
-        !filters.q ||
-        (l.name + " " + l.category)
-          .toLowerCase()
-          .includes(filters.q.toLowerCase()),
-    );
+    const onServer = serverLists !== null;
+    // Servidor já filtra por busca/situação; o modo local filtra aqui.
+    const ls = onServer
+      ? serverLists
+      : state.lists.filter(
+        (l) =>
+          !filters.q ||
+          (l.name + " " + l.category)
+            .toLowerCase()
+            .includes(filters.q.toLowerCase()),
+      );
+    const countText = (l) =>
+      onServer
+        ? `${l.contactCount} ${l.contactCount === 1 ? "contato" : "contatos"}`
+        : `${l.contacts.length} contatos · ${l.contacts.filter((id) => !state.contacts.find((c) => c.id === id)?.optOut).length} elegíveis`;
+    const statusFilter = onServer
+      ? `<label class="sr-only" for="list-status">Situação das listas</label><select id="list-status" name="listStatus" aria-label="Situação das listas">${[
+        ["ativa", "Listas ativas"],
+        ["arquivada", "Arquivadas"],
+        ["todas", "Todas"],
+      ]
+        .map(
+          ([v, t]) =>
+            `<option value="${v}"${v === listStatusFilter ? " selected" : ""}>${t}</option>`,
+        )
+        .join("")}</select>`
+      : "";
+    const cardActions = (l) =>
+      onServer
+        ? `${button("Editar", "list", l.id, "quiet small", "edit")}${l.status === "arquivada" ? button("Reativar", "list-restore", l.id, "quiet small") : button("Arquivar", "list-archive", l.id, "quiet small")}`
+        : "";
     return (
       heading(
         "Cultive novas conexões",
@@ -1959,7 +2044,7 @@ export function createCRMController(model) {
         button("Nova campanha", "campaign", "", "secondary", "mail") +
         button("Nova lista", "list", "", "", "plus"),
       ) +
-      `<div class="filters"><div class="search">${icon("search")}<input id="search" type="search" aria-label="Buscar listas" placeholder="Buscar uma lista…" value="${esc(filters.q)}"></div><span class="toolbar-end muted" style="font-size:11px">${state.lists.length} listas · ${state.campaigns.length} campanhas realizadas</span></div><div class="lists-grid">${ls.map((l) => `<article class="panel list-card"><div class="flex between"><span class="list-icon">${icon("users")}</span>${badge(l.category, "gold")}</div><h2>${esc(l.name)}</h2><p>${esc(l.description)}</p><footer><small>${l.contacts.length} contatos · ${l.contacts.filter((id) => !state.contacts.find((c) => c.id === id)?.optOut).length} elegíveis</small>${button("Abrir lista", "list-detail", l.id, "quiet", "arrow")}</footer></article>`).join("") || empty("Nenhuma lista encontrada.")}</div><section class="panel" style="margin-top:26px"><div class="panel-header"><div><h2>Campanhas de relacionamento</h2><p>Mensagens e destinatários registrados na linha do tempo</p></div>${icon("mail")}</div>${state.campaigns.length ? `<div class="table-wrap"><table><thead><tr><th>Assunto</th><th>Destinatários</th><th>Data</th><th></th></tr></thead><tbody>${state.campaigns.map((c) => `<tr><td>${esc(c.subject)}</td><td>${c.contacts.length} contatos</td><td>${time(c.at)}</td><td>${button("Ver mensagem", "campaign-detail", c.id, "quiet")}</td></tr>`).join("")}</tbody></table></div>` : empty("Sua próxima mensagem pode iniciar uma bonita história. Crie uma campanha para começar.")}</section>`
+      `<div class="filters"><div class="search">${icon("search")}<input id="search" type="search" aria-label="Buscar listas" placeholder="Buscar uma lista…" value="${esc(filters.q)}"></div>${statusFilter}<span class="toolbar-end muted" style="font-size:11px">${ls.length} listas · ${state.campaigns.length} campanhas realizadas</span></div>${listsError ? `<div class="notice red" role="alert">${esc(listsError)} ${button("Tentar novamente", "retry-lists", "", "secondary small")}</div>` : listsLoading && !onServer ? '<p class="muted" role="status">Carregando listas…</p>' : ""}<div class="lists-grid">${ls.map((l) => `<article class="panel list-card${l.status === "arquivada" ? " archived" : ""}"><div class="flex between"><span class="list-icon">${icon("users")}</span><span class="flex">${l.status === "arquivada" ? badge("Arquivada", "gray") : ""}${badge(l.category, "gold")}</span></div><h2>${esc(l.name)}</h2><p>${esc(l.description)}</p><footer><small>${countText(l)}</small><span class="flex">${cardActions(l)}${button("Abrir lista", "list-detail", l.id, "quiet", "arrow")}</span></footer></article>`).join("") || empty("Nenhuma lista encontrada.")}</div><section class="panel" style="margin-top:26px"><div class="panel-header"><div><h2>Campanhas de relacionamento</h2><p>Mensagens e destinatários registrados na linha do tempo</p></div>${icon("mail")}</div>${state.campaigns.length ? `<div class="table-wrap"><table><thead><tr><th>Assunto</th><th>Destinatários</th><th>Data</th><th></th></tr></thead><tbody>${state.campaigns.map((c) => `<tr><td>${esc(c.subject)}</td><td>${c.contacts.length} contatos</td><td>${time(c.at)}</td><td>${button("Ver mensagem", "campaign-detail", c.id, "quiet")}</td></tr>`).join("")}</tbody></table></div>` : empty("Sua próxima mensagem pode iniciar uma bonita história. Crie uma campanha para começar.")}</section>`
     );
   }
   function paymentTable(ps, compact = false) {
@@ -2271,6 +2356,7 @@ export function createCRMController(model) {
         render();
         fetchServerUsers();
         if (page === "funnel") fetchServerFunnel();
+        if (page === "lists") fetchServerLists();
       } catch (err) {
         $(".error", f).textContent = err.message;
         btn.disabled = false;
@@ -2293,6 +2379,7 @@ export function createCRMController(model) {
         lastContactsRequestKey = "";
         if (isContactsListingPage()) fetchServerContacts();
         if (page === "funnel") fetchServerFunnel();
+        if (page === "lists") fetchServerLists();
         const pos = e.target.selectionStart;
         $("#main").markup = content() + pageFooter();
         bindPage();
@@ -2302,6 +2389,11 @@ export function createCRMController(model) {
     $$(".filters select,.filters input[type=month]").forEach(
       (el) =>
       (el.onchange = () => {
+        if (el.name === "listStatus") {
+          listStatusFilter = el.value;
+          fetchServerLists();
+          return;
+        }
         filters[el.name] = el.value;
         contactPage = 1;
         serverContacts = null;
@@ -3479,13 +3571,28 @@ export function createCRMController(model) {
     );
   }
   function listForm(id = "") {
-    const l = state.lists.find((l) => l.id === id);
+    const onServer = serverLists !== null;
+    const l = onServer
+      ? serverListById(id)
+      : state.lists.find((l) => l.id === id);
     formModal(
       l ? "Editar lista" : "Uma nova rede de conexões",
-      `${field("Nome da lista *", "name", l?.name || "", "text", 'required maxlength="120"')}${field("Categoria dos contatos *", "category", l?.category || "", "text", 'required maxlength="80"')}<div class="field"><label for="f-description">Descrição da lista</label><textarea id="f-description" name="description" maxlength="1500">${esc(l?.description || "")}</textarea></div>`,
-      (d) => {
+      `${field("Nome da lista *", "name", l?.name || "", "text", `required maxlength="${onServer ? 180 : 120}"`)}${field("Categoria dos contatos *", "category", l?.category || "", "text", `required maxlength="${onServer ? 100 : 80}"`)}<div class="field"><label for="f-description">Descrição da lista</label><textarea id="f-description" name="description" maxlength="${onServer ? 2000 : 1500}">${esc(l?.description || "")}</textarea></div>`,
+      async (d) => {
         if (!d.name.trim() || !d.category.trim())
           throw Error("Informe nome e categoria.");
+        if (onServer) {
+          const saved = await saveServerList(l?.id || "", {
+            name: d.name,
+            category: d.category,
+            description: d.description,
+          });
+          if (!saved) return;
+          closeModal();
+          render();
+          toast(l ? "Lista atualizada." : "Lista criada.");
+          return;
+        }
         if (l) Object.assign(l, d);
         else
           state.lists.unshift({ ...d, id: D.uid(), contacts: [], imports: [] });
@@ -4533,6 +4640,31 @@ export function createCRMController(model) {
         case "retry-funnel":
           fetchServerFunnel();
           break;
+        case "retry-lists":
+          fetchServerLists();
+          break;
+        case "list-archive":
+        case "list-restore": {
+          const target = serverListById(id);
+          if (!target) break;
+          const archiving = a === "list-archive";
+          if (
+            archiving &&
+            typeof confirm === "function" &&
+            !confirm(
+              `Arquivar "${target.name}"? Ela sai do catálogo ativo, mas contatos, vínculos e histórico são preservados.`,
+            )
+          )
+            break;
+          saveServerList(id, { status: archiving ? "arquivada" : "ativa" })
+            .then((saved) => {
+              if (!saved) return;
+              render();
+              toast(archiving ? "Lista arquivada." : "Lista reativada.");
+            })
+            .catch((err) => toast(err.message, "error"));
+          break;
+        }
         case "clear-selection":
           selectedContacts.clear();
           render();
@@ -4618,6 +4750,7 @@ export function createCRMController(model) {
           lastContactsRequestKey = "";
           if (isContactsListingPage()) fetchServerContacts();
           if (page === "funnel") fetchServerFunnel();
+          if (page === "lists") fetchServerLists();
           render();
           break;
         case "prev":
@@ -4936,6 +5069,7 @@ export function createCRMController(model) {
           lastSessionTouch = 0;
           fetchServerUsers();
           if (page === "funnel") fetchServerFunnel();
+          if (page === "lists") fetchServerLists();
         } else if (response.status !== 401) {
           const result = await response.json().catch(() => ({}));
           throw Error(result.error || "Não foi possível validar a sessão.");

@@ -172,7 +172,17 @@ export function createViewState(notify) {
       );
     }
     set value(value) {
-      this.state.value = String(value ?? "");
+      const next = String(value ?? "");
+      this.state.value = next;
+      const ref = refs.get(this.key);
+      if (
+        ref &&
+        ["INPUT", "SELECT", "TEXTAREA"].includes(ref.tagName) &&
+        ref.type !== "file" &&
+        ref.value !== next
+      ) {
+        ref.value = next;
+      }
       changed();
     }
     get checked() {
@@ -196,6 +206,12 @@ export function createViewState(notify) {
       return this.state.selectionStart ?? null;
     }
     setSelectionRange(start, end) {
+      const ref = refs.get(this.key);
+      if (ref) {
+        try {
+          ref.setSelectionRange(start, end);
+        } catch {}
+      }
       queueEffect(() => {
         try {
           refs.get(this.key)?.setSelectionRange(start, end);

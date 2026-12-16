@@ -194,25 +194,30 @@ export function createCRMController(model) {
       input.removeAttribute("aria-describedby");
     }
   }
-  function formatWithCursor(el, formatter) {
+  function formatWithCursor(el, formatter, tokenPattern = /\d/) {
     const raw = String(el.value ?? "");
     const caret = el.selectionStart;
-    const digitsBefore =
-      typeof caret === "number"
-        ? raw.slice(0, caret).replace(/\D/g, "").length
-        : null;
+    const countTokens = (text) => {
+      let count = 0;
+      for (let i = 0; i < text.length; i++) {
+        if (tokenPattern.test(text[i])) count++;
+      }
+      return count;
+    };
+    const tokensBefore =
+      typeof caret === "number" ? countTokens(raw.slice(0, caret)) : null;
     const formatted = formatter(raw);
     el.value = formatted;
-    if (digitsBefore !== null) {
+    if (tokensBefore !== null) {
       let seen = 0;
       let pos = formatted.length;
-      if (digitsBefore === 0) {
+      if (tokensBefore === 0) {
         pos = 0;
       } else {
         for (let i = 0; i < formatted.length; i++) {
-          if (/\d/.test(formatted[i])) {
+          if (tokenPattern.test(formatted[i])) {
             seen++;
-            if (seen === digitsBefore) {
+            if (seen === tokensBefore) {
               pos = i + 1;
               break;
             }
@@ -2485,6 +2490,10 @@ export function createCRMController(model) {
       doc.setAttribute("placeholder", pj ? "00.000.000/0000-00" : "000.000.000-00");
     };
     nameInput.oninput = () => {
+      const cleaned = String(nameInput.value ?? "")
+        .replace(/^\s+/, "")
+        .replace(/\s{2,}/g, " ");
+      if (cleaned !== nameInput.value) nameInput.value = cleaned;
       if (nameInput.getAttribute("aria-invalid")) validateFieldInline("name");
     };
     nameInput.onblur = () => {
@@ -2492,6 +2501,8 @@ export function createCRMController(model) {
       validateFieldInline("name");
     };
     emailInput.oninput = () => {
+      const cleaned = String(emailInput.value ?? "").replace(/\s+/g, "");
+      if (cleaned !== emailInput.value) emailInput.value = cleaned;
       if (emailInput.getAttribute("aria-invalid") || phone.getAttribute("aria-invalid")) {
         validateFieldInline("email");
       }
@@ -2901,7 +2912,7 @@ export function createCRMController(model) {
       dueField = $f("[name=due]"),
       dueHelp = $f("#f-due-help");
     amountField.oninput = () => {
-      amountField.value = D.sanitizeCurrencyInput(amountField.value);
+      formatWithCursor(amountField, D.sanitizeCurrencyInput, /[\d,]/);
       if (amountField.getAttribute("aria-invalid")) {
         const v = D.parseCurrencyBRL(amountField.value);
         if (Number.isFinite(v) && v > 0 && v <= 999999999999.99) {
@@ -3386,7 +3397,7 @@ export function createCRMController(model) {
     const pick = $f("[name=contactId]"),
       payAmount = $f("[name=amount]");
     payAmount.oninput = () => {
-      payAmount.value = D.sanitizeCurrencyInput(payAmount.value);
+      formatWithCursor(payAmount, D.sanitizeCurrencyInput, /[\d,]/);
       if (payAmount.getAttribute("aria-invalid")) {
         const v = D.parseCurrencyBRL(payAmount.value);
         if (Number.isFinite(v) && v > 0) setFieldError("amount", "");

@@ -37,8 +37,14 @@
     return /^[a-zA-Z]{2,}$/.test(labels[labels.length - 1]);
   };
   function normalizePhoneDigits(value) {
-    const digits = String(value ?? '').replace(/\D/g, '');
-    if ((digits.length === 12 || digits.length === 13) && digits.startsWith('55') && VALID_BR_DDDS.has(digits.slice(2, 4))) {
+    const raw = String(value ?? '').trim();
+    const digits = raw.replace(/\D/g, '');
+    if (
+      !raw.startsWith('(55)') &&
+      (digits.length === 12 || digits.length === 13) &&
+      digits.startsWith('55') &&
+      VALID_BR_DDDS.has(digits.slice(2, 4))
+    ) {
       return digits.slice(2);
     }
     return digits;
@@ -104,13 +110,16 @@
   }
   function sanitizeCurrencyInput(value) {
     const raw = String(value ?? '').replace(/^R\$\s*/i, '').replace(/[^\d.,]/g, '');
+    if (!raw) return '';
     const commaIdx = raw.indexOf(',');
+    const rawInt = (commaIdx >= 0 ? raw.slice(0, commaIdx) : raw).replace(/\D/g, '').slice(0, 12);
+    const trimmedInt = rawInt.replace(/^0+(?=\d)/, '');
+    const groupedInt = trimmedInt.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
     if (commaIdx >= 0) {
-      const intPart = raw.slice(0, commaIdx).replace(/,/g, '');
-      const decPart = raw.slice(commaIdx + 1).replace(/[.,]/g, '').slice(0, 2);
-      return intPart + ',' + decPart;
+      const decPart = raw.slice(commaIdx + 1).replace(/\D/g, '').slice(0, 2);
+      return (groupedInt || '0') + ',' + decPart;
     }
-    return raw;
+    return groupedInt;
   }
   function formatCurrencyInput(value) {
     const num = parseCurrencyBRL(value);

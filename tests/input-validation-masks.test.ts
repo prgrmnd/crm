@@ -11,6 +11,7 @@ describe("Formatadores e validadores compartilhados de inputs (domain.cjs)", () 
   test("telefone formata progressivamente, remove DDI +55 e bloqueia DDD/sequência inválida", () => {
     assert.equal(D.normalizePhoneDigits("+55 (86) 99988-7766"), "86999887766");
     assert.equal(D.normalizePhoneDigits("558633221100"), "8633221100");
+    assert.equal(D.formatPhone("(55) 99988-77665"), "(55) 99988-7766");
     assert.equal(D.formatPhone("+55 (86) 99988-7766"), "(86) 99988-7766");
     assert.equal(D.formatPhone("8633221100"), "(86) 3322-1100");
     assert.equal(D.formatPhone("869998"), "(86) 9998");
@@ -82,6 +83,8 @@ describe("Formatadores e validadores compartilhados de inputs (domain.cjs)", () 
     assert.equal(D.parseCurrencyBRL("1.250"), 1250);
     assert.equal(D.formatCurrencyInput(1250.5), "1.250,50");
     assert.equal(D.sanitizeCurrencyInput("R$ 12e3,456-abc"), "123,45");
+    assert.equal(D.sanitizeCurrencyInput("1250"), "1.250");
+    assert.equal(D.sanitizeCurrencyInput("1250,5"), "1.250,5");
 
     for (const bad of ["", "abc", "-10", "1e5", "10,123", "1..2", "1.2.3"]) {
       assert.ok(Number.isNaN(D.parseCurrencyBRL(bad)), `deveria rejeitar ${bad}`);
@@ -421,5 +424,57 @@ describe("UI de formulários de contatos e doadores (máscaras, exibição e err
       valor: 1250.5,
       diaVencimento: 10,
     });
+  });
+
+  test("formata em tempo real durante a digitação mesmo quando React dispara onChange logo após onInput com DOM montado", async () => {
+    const { model } = await bootUi();
+    model.dispatch(model.app.find('[data-action="nav"][data-id="contacts"]'), "click");
+    await tick();
+    await tick();
+
+    model.dispatch(model.app.find('[data-action="contact"]'), "click");
+    await tick();
+
+    const form = model.view.find("#modal-form");
+    const phoneNode = form.find('[name="phone"]');
+    const docNode = form.find('[name="document"]');
+
+    // Simula refs reais do DOM montados pelo React (onde onInput e onChange disparam no mesmo tick)
+    const createMockRef = (initial = "") => ({
+      tagName: "INPUT",
+      type: "text",
+      value: initial,
+      checked: false,
+      files: [],
+      selectionStart: initial.length,
+      setSelectionRange(start: number) {
+        this.selectionStart = start;
+      },
+    });
+    const phoneRef = createMockRef("");
+    const docRef = createMockRef("");
+    model.mount(phoneNode, phoneRef);
+    model.mount(docNode, docRef);
+
+    const typeKey = (node: any, ref: any, ch: string) => {
+      ref.value += ch;
+      ref.selectionStart = ref.value.length;
+      model.dispatch(node, "input", { target: ref });
+      model.dispatch(node, "change", { target: ref });
+    };
+
+    // Digitar celular tecla por tecla + 2 dígitos extras que devem ser bloqueados imediatamente
+    for (const ch of "8699988776699") {
+      typeKey(phoneNode, phoneRef, ch);
+    }
+    assert.equal(phoneRef.value, "(86) 99988-7766");
+    assert.equal(phoneNode.value, "(86) 99988-7766");
+
+    // Digitar CPF tecla por tecla + letras e dígitos extras
+    for (const ch of "529a982b2472599") {
+      typeKey(docNode, docRef, ch);
+    }
+    assert.equal(docRef.value, "529.982.247-25");
+    assert.equal(docNode.value, "529.982.247-25");
   });
 });

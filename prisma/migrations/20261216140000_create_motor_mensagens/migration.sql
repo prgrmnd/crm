@@ -293,14 +293,14 @@ BEGIN
             USING ERRCODE = '55000';
     END IF;
 
+    IF OLD.status IN ('substituida', 'cancelada') THEN
+        RAISE EXCEPTION 'Versão encerrada não pode ser alterada ou reaberta.'
+            USING ERRCODE = '55000';
+    END IF;
+
     IF OLD.congelada_em IS NOT NULL THEN
         IF (to_jsonb(NEW) - 'status') IS DISTINCT FROM (to_jsonb(OLD) - 'status') THEN
             RAISE EXCEPTION 'Versão congelada não pode sofrer mutação retroativa de conteúdo ou público.'
-                USING ERRCODE = '55000';
-        END IF;
-        IF OLD.status IN ('substituida', 'cancelada')
-           AND NEW.status IS DISTINCT FROM OLD.status THEN
-            RAISE EXCEPTION 'Versão encerrada não pode ser reaberta.'
                 USING ERRCODE = '55000';
         END IF;
         IF OLD.status = 'ativa'
@@ -411,6 +411,15 @@ BEGIN
             USING ERRCODE = '55000';
     END IF;
 
+    IF OLD.status IN ('enviado', 'bloqueado_opt_out')
+       AND (
+           NEW.status IS DISTINCT FROM OLD.status
+           OR NEW.motivo_bloqueio IS DISTINCT FROM OLD.motivo_bloqueio
+       ) THEN
+        RAISE EXCEPTION 'Status final do destinatário não pode regredir ou ser alterado.'
+            USING ERRCODE = '55000';
+    END IF;
+
     RETURN NEW;
 END;
 $$;
@@ -442,7 +451,7 @@ CREATE TABLE campanha_agendas (
     atualizado_em TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     campanha_id UUID NOT NULL REFERENCES campanhas(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     versao_id UUID NOT NULL REFERENCES campanha_versoes(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
-    modo VARCHAR(15) NOT NULL,
+    tipo_agenda VARCHAR(15) NOT NULL,
     fuso_horario VARCHAR(80) NOT NULL DEFAULT 'America/Sao_Paulo',
     agendado_para TIMESTAMPTZ(6),
     frequencia VARCHAR(10),
@@ -458,10 +467,16 @@ CREATE TABLE campanha_agendas (
     cancelada_em TIMESTAMPTZ(6),
     motivo_cancelamento VARCHAR(500),
     criada_por UUID NOT NULL REFERENCES usuarios(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
-    CONSTRAINT campanha_agendas_modo_valido
-        CHECK (modo IN ('unico', 'recorrente')),
+    CONSTRAINT campanha_agendas_tipo_agenda_valido
+        CHECK (tipo_agenda IN ('unico', 'recorrente')),
     CONSTRAINT campanha_agendas_fuso_iana_valido
-        CHECK (char_length(trim(fuso_horario)) > 0 AND fuso_horario ~ '^[A-Za-z][A-Za-z0-9_+/-]*$'),
+        CHECK (
+            fuso_horario = 'UTC'
+            OR (
+                fuso_horario ~ '^[A-Za-z]+(/[A-Za-z0-9_-]+)+$'
+                AND fuso_horario !~* '^Etc/GMT[+-]?[0-9]+$'
+            )
+        ),
     CONSTRAINT campanha_agendas_frequencia_valida
         CHECK (frequencia IS NULL OR frequencia IN ('semanal', 'mensal')),
     CONSTRAINT campanha_agendas_dia_semana_valido
@@ -473,7 +488,7 @@ CREATE TABLE campanha_agendas (
     CONSTRAINT campanha_agendas_calendario_consistente
         CHECK (
             (
-                modo = 'unico'
+                tipo_agenda = 'unico'
                 AND agendado_para IS NOT NULL
                 AND frequencia IS NULL
                 AND dia_semana IS NULL
@@ -481,7 +496,7 @@ CREATE TABLE campanha_agendas (
                 AND horario_local IS NULL
             )
             OR (
-                modo = 'recorrente'
+                tipo_agenda = 'recorrente'
                 AND agendado_para IS NULL
                 AND frequencia IS NOT NULL
                 AND dia_semana IS NOT NULL
@@ -526,14 +541,22 @@ AS $$
 DECLARE
     v_campanha_id UUID;
     v_congelada_em TIMESTAMPTZ(6);
+    v_status VARCHAR(15);
 BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'Agendas de campanha não podem ser excluídas fisicamente.'
             USING ERRCODE = '55000';
     END IF;
 
-    SELECT campanha_id, congelada_em
-      INTO v_campanha_id, v_congelada_em
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_timezone_names WHERE name = NEW.fuso_horario
+    ) THEN
+        RAISE EXCEPTION 'Fuso horário IANA inválido: %', NEW.fuso_horario
+            USING ERRCODE = '22023';
+    END IF;
+
+    SELECT campanha_id, congelada_em, status
+      INTO v_campanha_id, v_congelada_em, v_status
       FROM campanha_versoes
      WHERE id = NEW.versao_id;
 
@@ -543,8 +566,8 @@ BEGIN
                 USING ERRCODE = '23514', CONSTRAINT = 'campanha_agendas_versao_campanha_compativel';
         END IF;
 
-        IF NEW.status = 'ativa' AND v_congelada_em IS NULL THEN
-            RAISE EXCEPTION 'Agenda só pode ser ativada para uma versão já congelada.'
+        IF NEW.status = 'ativa' AND (v_congelada_em IS NULL OR v_status <> 'ativa') THEN
+            RAISE EXCEPTION 'Agenda só pode ser ativada para uma versão congelada e ativa.'
                 USING ERRCODE = '55000';
         END IF;
     END IF;

@@ -777,7 +777,7 @@ model CampanhaAgenda {
   campanhaId         String               @map("campanha_id") @db.Uuid
   versaoId           String               @map("versao_id") @db.Uuid
   // unico | recorrente
-  modo               String               @db.VarChar(15)
+  tipoAgenda         String               @map("tipo_agenda") @db.VarChar(15)
   fusoHorario        String               @default("America/Sao_Paulo") @map("fuso_horario") @db.VarChar(80)
   agendadoPara       DateTime?            @map("agendado_para") @db.Timestamptz(6)
   // semanal | mensal

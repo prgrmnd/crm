@@ -1,6 +1,6 @@
 -- Issue #78: criação de campanhas a partir de listas, revisão de destinatários
 -- e congelamento do conteúdo/envio em snapshot imutável.
--- Depende de listas_contatos/listas_contatos_vinculos (#76), contatos e
+-- Depende de listas_contatos/listas_contatos_vinculos (PB-062/#71), contatos e
 -- preferencias_comunicacao (PB-058/#8), usuarios e eventos_auditoria.
 
 -- ---------------------------------------------------------------------------

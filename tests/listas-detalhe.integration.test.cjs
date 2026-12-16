@@ -319,3 +319,107 @@ test('[PB-023] erros de lista, contato e sessão', { skip }, async (t) => {
     401,
   );
 });
+
+test('[PB-023] desempate determinístico por id em membros homônimos e lotes simultâneos', { skip }, async (t) => {
+  const deps = await load();
+  const f = await fixture(t, deps);
+  const instante = new Date('2026-03-01T10:00:00Z');
+  const homonimos = [];
+  for (let i = 0; i < 4; i++) {
+    const contato = await f.criarContato('Maria Silva', { vincular: false });
+    homonimos.push(contato);
+    await deps.prisma.listaContatoVinculo.create({
+      data: { listaId: f.lista.id, contatoId: contato.id, adicionadoPorId: f.userId, criadoEm: instante },
+    });
+  }
+  const vinculos = await deps.prisma.listaContatoVinculo.findMany({
+    where: { listaId: f.lista.id, removidoEm: null },
+    select: { id: true, contatoId: true },
+  });
+  const esperado = vinculos.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map((v) => v.contatoId);
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(
+      (await detalhe(deps, f)).body.members.map((m) => m.contactId),
+      esperado,
+    );
+  }
+
+  const arquivo = await deps.prisma.arquivoAnexo.create({
+    data: {
+      nomeOriginal: 'simultaneo.csv',
+      mimeType: 'text/csv',
+      tamanhoBytes: 10,
+      caminho: `importacoes/${randomUUID()}.csv`,
+      hashSha256: createHash('sha256').update(randomUUID()).digest('hex'),
+      categoria: 'importacao_contatos',
+      criadoPorId: f.userId,
+    },
+  });
+  const lotes = [];
+  for (let i = 0; i < 3; i++) {
+    lotes.push(
+      await deps.prisma.importacaoContato.create({
+        data: { listaId: f.lista.id, arquivoId: arquivo.id, criadoPorId: f.userId, criadoEm: instante },
+      }),
+    );
+  }
+  const maiorId = lotes
+    .map((l) => l.id)
+    .sort()
+    .at(-1);
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await detalhe(deps, f)).body.lastImport.id, maiorId);
+  }
+});
+
+test('[PB-023] resumo do lote limita as linhas descartadas a 50', { skip }, async (t) => {
+  const deps = await load();
+  const f = await fixture(t, deps);
+  const arquivo = await deps.prisma.arquivoAnexo.create({
+    data: {
+      nomeOriginal: 'grande.csv',
+      mimeType: 'text/csv',
+      tamanhoBytes: 1000,
+      caminho: `importacoes/${randomUUID()}.csv`,
+      hashSha256: createHash('sha256').update(randomUUID()).digest('hex'),
+      categoria: 'importacao_contatos',
+      criadoPorId: f.userId,
+    },
+  });
+  const lote = await deps.prisma.importacaoContato.create({
+    data: {
+      listaId: f.lista.id,
+      arquivoId: arquivo.id,
+      criadoPorId: f.userId,
+      status: 'concluida',
+      totalLinhas: 60,
+      processados: 60,
+      invalidos: 60,
+      concluidoEm: new Date(),
+    },
+  });
+  await deps.prisma.importacaoLinha.createMany({
+    data: Array.from({ length: 60 }, (_, i) => ({
+      importacaoId: lote.id,
+      numeroLinha: i + 2,
+      status: 'invalido',
+      motivo: `Linha ${i + 2} inválida`,
+    })),
+  });
+
+  const { body } = await detalhe(deps, f);
+  assert.equal(body.lastImport.invalid, 60);
+  assert.equal(body.lastImport.discarded.length, 50);
+  assert.equal(body.lastImport.discarded[0].line, 2);
+  assert.equal(body.lastImport.discarded.at(-1).line, 51);
+});
+
+test('[PB-023] detalhe com id de lista inválido retorna 400', { skip }, async (t) => {
+  const deps = await load();
+  const f = await fixture(t, deps);
+  const resposta = await deps.members.GET(req(deps, f, '/api/lists/nao-e-uuid/contacts'), {
+    params: Promise.resolve({ id: 'nao-e-uuid' }),
+  });
+  assert.equal(resposta.status, 400);
+  assert.equal((await resposta.json()).code, 'INVALID_LIST_ID');
+});

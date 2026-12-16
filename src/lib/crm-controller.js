@@ -211,6 +211,7 @@ export function createCRMController(model) {
     serverContactCache = new Map(),
     currentContactsReqId = 0,
     currentAdherenceReqId = 0,
+    currentSuspensionReqId = 0,
     lastContactsRequestKey = "",
     lastActivity = Date.now(),
     lastSessionTouch = 0;
@@ -593,6 +594,7 @@ export function createCRMController(model) {
     contactsError = null;
     currentContactsReqId++;
     currentAdherenceReqId++;
+    currentSuspensionReqId++;
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelLoading = false;
@@ -648,6 +650,7 @@ export function createCRMController(model) {
     contactsError = null;
     currentContactsReqId++;
     currentAdherenceReqId++;
+    currentSuspensionReqId++;
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelError = null;
@@ -2293,6 +2296,7 @@ export function createCRMController(model) {
   let returnFocus;
   function closeModal() {
     currentAdherenceReqId++;
+    currentSuspensionReqId++;
     const m = $("#modal");
     if (m.open) m.close();
     m.markup = "";
@@ -3040,7 +3044,130 @@ export function createCRMController(model) {
     );
   }
   function statusForm(id) {
-    const c = state.contacts.find((c) => c.id === id);
+    const c = findContactById(id);
+    if (!c || !c.plan) {
+      throw Error("Este contato não possui plano de adesão confirmado.");
+    }
+    const isServerPlan =
+      typeof fetch === "function" && isUuid(c.id) && isUuid(c.plan.id);
+
+    if (isServerPlan) {
+      if (c.plan.mode !== "Recorrente") {
+        modal(
+          "Suspensões do plano",
+          `<p class="notice">${esc(c.name)} possui plano <strong>${esc(c.plan.mode)}</strong> (${esc(c.plan.status)}).</p><p class="notice">Somente planos recorrentes podem receber suspensões temporais. Recebimentos já registrados e o histórico permanecem preservados.</p>`,
+          button("Fechar", "close"),
+        );
+        return;
+      }
+
+      const planId = c.plan.id;
+      const reqId = ++currentSuspensionReqId;
+      const formatSuspensionDate = (iso) =>
+        iso ? date(String(iso).slice(0, 10)) : "Indeterminado";
+      let lastPayload = "";
+      let idempotencyKey = "";
+
+      formModal(
+        "Cuidar do ciclo do doador · Suspensões",
+        `<p class="notice green">${esc(c.name)} · ${esc(c.plan.mode)} (${money(c.plan.amount)}) · Situação atual: <strong>${esc(c.plan.status)}</strong></p><div id="plan-suspensions-list" style="margin-bottom:14px"><p class="muted" role="status">Carregando suspensões registradas…</p></div><div class="form-grid">${field("Início da suspensão *", "inicioEm", D.today(), "date", "required")}${field("Fim da suspensão (opcional)", "fimEm", "", "date")}<div class="full"><small class="muted">Deixe o fim em branco para suspensão sem data de término definida.</small></div></div><p class="notice">Suspensões inativam apenas competências recorrentes agendadas no intervalo [início, fim). Débitos anteriores e recebimentos já registrados permanecem preservados. Sobreposição de períodos é bloqueada.</p><div class="field"><label for="f-motivo">Motivo da suspensão *</label><textarea id="f-motivo" name="motivo" required maxlength="500"></textarea></div>`,
+        async (d) => {
+          const inicioEm = String(d.inicioEm || "").trim();
+          const fimEmRaw = String(d.fimEm || "").trim();
+          const fimEm = fimEmRaw || null;
+          const motivo = String(d.motivo || "").trim();
+          if (!inicioEm) {
+            throw Error("Informe uma data de início válida para a suspensão.");
+          }
+          if (fimEm && fimEm <= inicioEm) {
+            throw Error("O fim da suspensão deve ser posterior ao início.");
+          }
+          if (!motivo) {
+            throw Error("Informe o motivo da suspensão.");
+          }
+          if (motivo.length > 500) {
+            throw Error(
+              "O motivo da suspensão deve ter no máximo 500 caracteres.",
+            );
+          }
+
+          const payloadKey = JSON.stringify([inicioEm, fimEm, motivo]);
+          if (payloadKey !== lastPayload) {
+            lastPayload = payloadKey;
+            idempotencyKey = generateIdempotencyKey();
+          }
+
+          const response = await fetch(`/api/plans/${planId}/suspensions`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "Idempotency-Key": idempotencyKey,
+            },
+            body: JSON.stringify({ inicioEm, fimEm, motivo }),
+          });
+          if (response.status === 401) {
+            logout("Sua sessão expirou. Entre novamente.");
+            return;
+          }
+          const result = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            throw Error(
+              result.error || "Não foi possível registrar a suspensão.",
+            );
+          }
+
+          serverContactCache.delete(id);
+          lastContactsRequestKey = "";
+          closeModal();
+          if (isContactsListingPage()) await fetchServerContacts(true);
+          await profile(id);
+          const inativadas = Number(result.inativadas || 0);
+          toast(
+            inativadas > 0
+              ? `Suspensão registrada (${inativadas} competência(s) agendada(s) inativada(s)).`
+              : "Suspensão registrada e histórico preservado.",
+          );
+        },
+        "Registrar suspensão",
+      );
+
+      fetch(`/api/plans/${planId}/suspensions`, { cache: "no-store" })
+        .then(async (res) => {
+          if (!user || reqId !== currentSuspensionReqId) return;
+          if (res.status === 401) {
+            logout("Sua sessão expirou. Entre novamente.");
+            return;
+          }
+          const listEl = $("#plan-suspensions-list");
+          if (!listEl) return;
+          if (!res.ok) {
+            listEl.markup =
+              '<p class="muted">Não foi possível carregar suspensões anteriores.</p>';
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (!user || reqId !== currentSuspensionReqId) return;
+          const items = Array.isArray(data.suspensions) ? data.suspensions : [];
+          listEl.markup = items.length
+            ? `<div class="notice"><strong>Suspensões registradas (${items.length}):</strong>${items
+                .map(
+                  (s) =>
+                    `<div class="list-row" style="margin-top:6px"><span>${esc(formatSuspensionDate(s.inicioEm))} → ${esc(formatSuspensionDate(s.fimEm))}</span></div>`,
+                )
+                .join("")}</div>`
+            : '<p class="muted">Nenhuma suspensão registrada para este plano.</p>';
+        })
+        .catch(() => {
+          if (!user || reqId !== currentSuspensionReqId) return;
+          const listEl = $("#plan-suspensions-list");
+          if (listEl) {
+            listEl.markup =
+              '<p class="muted">Não foi possível carregar suspensões anteriores.</p>';
+          }
+        });
+      return;
+    }
+
     formModal(
       "Cuidar do ciclo do doador",
       `${selectField("Novo status", "status", D.DONOR_STATUSES, c.plan.status)}${field("Data do evento", "date", D.today(), "date", `required max="${D.today()}"`)}<p class="notice">Suspenso interrompe competências cujo vencimento ocorre entre a suspensão (inclusive) e a retomada (exclusive). Débitos anteriores permanecem. Recebimentos não reativam automaticamente o doador.</p><div class="field"><label for="f-reason">Motivo da alteração *</label><textarea id="f-reason" name="reason" required maxlength="2000"></textarea></div>`,
@@ -4695,9 +4822,11 @@ export function createCRMController(model) {
 
   $("#modal").on("cancel", () => {
     currentAdherenceReqId++;
+    currentSuspensionReqId++;
   });
   $("#modal").on("close", () => {
     currentAdherenceReqId++;
+    currentSuspensionReqId++;
     if (!$("#modal").open && user && ["contacts", "donors"].includes(page))
       render();
   });

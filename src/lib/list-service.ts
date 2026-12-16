@@ -138,6 +138,13 @@ function isDuplicateActiveName(error: unknown): boolean {
   );
 }
 
+const invalidListId = () =>
+  new ListServiceError(
+    400,
+    "Identificador de lista inválido.",
+    "INVALID_LIST_ID",
+  );
+
 const DUPLICATE_NAME = () =>
   new ListServiceError(
     409,
@@ -151,9 +158,17 @@ export async function listContactLists(
   filters: ListFilters = {},
 ): Promise<ContactList[]> {
   const where: Prisma.ListaContatoWhereInput = {};
-  const status = filters.status ?? "ativa";
+  const status =
+    (typeof filters.status === "string" ? filters.status.trim() : "") ||
+    "ativa";
   if (status === "ativa" || status === "arquivada") where.situacao = status;
-  else if (status !== "todas") return [];
+  else if (status !== "todas") {
+    throw new ListServiceError(
+      400,
+      "Situação inválida. Use ativa, arquivada ou todas.",
+      "VALIDATION_ERROR",
+    );
+  }
   const q = typeof filters.q === "string" ? filters.q.trim() : "";
   if (q) {
     where.OR = [
@@ -168,7 +183,7 @@ export async function listContactLists(
 
   const rows = await db.listaContato.findMany({
     where,
-    orderBy: [{ situacao: "asc" }, { nome: "asc" }],
+    orderBy: [{ situacao: "asc" }, { nome: "asc" }, { id: "asc" }],
     take: 500,
   });
   const counts = await countActiveMembers(
@@ -182,9 +197,7 @@ export async function getContactList(
   db: Prisma.TransactionClient,
   id: string,
 ): Promise<ContactList> {
-  if (!isValidUuid(id)) {
-    throw new ListServiceError(404, "Lista não encontrada.", "LIST_NOT_FOUND");
-  }
+  if (!isValidUuid(id)) throw invalidListId();
   const row = await db.listaContato.findUnique({ where: { id } });
   if (!row) {
     throw new ListServiceError(404, "Lista não encontrada.", "LIST_NOT_FOUND");
@@ -261,9 +274,7 @@ export async function updateContactList(
   input: ListInput,
   correlationId: string,
 ): Promise<ContactList> {
-  if (!isValidUuid(id)) {
-    throw new ListServiceError(404, "Lista não encontrada.", "LIST_NOT_FOUND");
-  }
+  if (!isValidUuid(id)) throw invalidListId();
   const existing = await tx.listaContato.findUnique({ where: { id } });
   if (!existing) {
     throw new ListServiceError(404, "Lista não encontrada.", "LIST_NOT_FOUND");

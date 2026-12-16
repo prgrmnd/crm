@@ -1,11 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { withIdempotency } from "@/lib/idempotency-service.ts";
 import { getPrismaClient } from "@/lib/prisma.ts";
-import {
-  createContactList,
-  listContactLists,
-  ListServiceError,
-} from "@/lib/list-service.ts";
+import { createContactList, listContactLists } from "@/lib/list-service.ts";
 import {
   databaseNotConfigured,
   listErrorResponse,
@@ -50,19 +46,15 @@ export async function POST(request: NextRequest) {
   const correlationId = resolveCorrelationId(request);
   const prisma = getPrismaClient();
 
+  // Erros de regra (ex.: 409 de nome duplicado) são propagados para fora de
+  // withIdempotency: a transação, já abortada pelo 23505, sofre rollback antes
+  // da resposta, sem tentar gravar a requisição idempotente nela.
   const respond = async (tx: Prisma.TransactionClient) => {
-    try {
-      const list = await createContactList(tx, user, body, correlationId);
-      return NextResponse.json(
-        { list },
-        { status: 201, headers: { "x-correlation-id": correlationId } },
-      );
-    } catch (error) {
-      if (error instanceof ListServiceError) {
-        return listErrorResponse(error, correlationId, "");
-      }
-      throw error;
-    }
+    const list = await createContactList(tx, user, body, correlationId);
+    return NextResponse.json(
+      { list },
+      { status: 201, headers: { "x-correlation-id": correlationId } },
+    );
   };
 
   try {

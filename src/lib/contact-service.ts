@@ -144,6 +144,12 @@ function normalizeDigits(raw: unknown): string | null {
   return digits ? digits : null;
 }
 
+function normalizePhone(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  const digits = D.normalizePhoneDigits(raw);
+  return digits ? digits : null;
+}
+
 function normalizeOriginCode(raw: string): string {
   return raw
     .trim()
@@ -985,11 +991,17 @@ export async function createContactInDatabase(
   input: ContactMutationInput,
   correlationId: string,
 ): Promise<Contact> {
-  const name = typeof input.name === "string" ? input.name.trim() : "";
+  const name = typeof input.name === "string" ? D.normalizeName(input.name) : "";
   if (!name || name.length > 180) {
     throw new ContactServiceError(
       400,
       "Informe o nome ou razão social (até 180 caracteres).",
+    );
+  }
+  if (!D.nameValid(name)) {
+    throw new ContactServiceError(
+      400,
+      "Informe um nome ou razão social válido (mínimo 2 caracteres com letras).",
     );
   }
 
@@ -999,7 +1011,7 @@ export async function createContactInDatabase(
   }
 
   const email = normalizeEmail(input.email);
-  const phone = normalizeDigits(input.phone);
+  const phone = normalizePhone(input.phone);
   const document = normalizeDigits(input.document);
 
   if (!email && !phone) {
@@ -1011,7 +1023,7 @@ export async function createContactInDatabase(
   if (email && (email.length > 254 || !D.emailValid(email))) {
     throw new ContactServiceError(400, "Informe um e-mail válido.");
   }
-  if (phone && !/^\d{10,11}$/.test(phone)) {
+  if (phone && !D.phoneValid(phone)) {
     throw new ContactServiceError(
       400,
       "Informe um telefone válido com DDD (10 ou 11 dígitos).",
@@ -1020,7 +1032,9 @@ export async function createContactInDatabase(
   if (document && !D.documentValid(document, type)) {
     throw new ContactServiceError(
       400,
-      "CPF ou CNPJ inválido. Confira os dígitos.",
+      type === "PF"
+        ? "CPF inválido. Confira os 11 dígitos."
+        : "CNPJ inválido. Confira os 14 dígitos.",
     );
   }
 
@@ -1165,11 +1179,17 @@ export async function updateContactInDatabase(
   }
 
   const name =
-    input.name !== undefined ? String(input.name).trim() : existing.nome;
+    input.name !== undefined ? D.normalizeName(input.name) : existing.nome;
   if (!name || name.length > 180) {
     throw new ContactServiceError(
       400,
       "Informe o nome ou razão social (até 180 caracteres).",
+    );
+  }
+  if (!D.nameValid(name)) {
+    throw new ContactServiceError(
+      400,
+      "Informe um nome ou razão social válido (mínimo 2 caracteres com letras).",
     );
   }
 
@@ -1188,7 +1208,7 @@ export async function updateContactInDatabase(
   const email =
     input.email !== undefined ? normalizeEmail(input.email) : existing.email;
   const phone =
-    input.phone !== undefined ? normalizeDigits(input.phone) : existing.telefone;
+    input.phone !== undefined ? normalizePhone(input.phone) : existing.telefone;
   const document =
     input.document !== undefined
       ? normalizeDigits(input.document)
@@ -1203,7 +1223,7 @@ export async function updateContactInDatabase(
   if (email && (email.length > 254 || !D.emailValid(email))) {
     throw new ContactServiceError(400, "Informe um e-mail válido.");
   }
-  if (phone && !/^\d{10,11}$/.test(phone)) {
+  if (phone && !D.phoneValid(phone)) {
     throw new ContactServiceError(
       400,
       "Informe um telefone válido com DDD (10 ou 11 dígitos).",
@@ -1212,7 +1232,9 @@ export async function updateContactInDatabase(
   if (document && !D.documentValid(document, type)) {
     throw new ContactServiceError(
       400,
-      "CPF ou CNPJ inválido. Confira os dígitos.",
+      type === "PF"
+        ? "CPF inválido. Confira os 11 dígitos."
+        : "CNPJ inválido. Confira os 14 dígitos.",
     );
   }
 

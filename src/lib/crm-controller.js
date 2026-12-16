@@ -1,4 +1,5 @@
 import D from "./domain.cjs";
+import { lossCivilDate, nextLossCivilDate } from "./loss-dates.mjs";
 
 export function createCRMController(model) {
   const { view, runtime } = model;
@@ -157,7 +158,7 @@ export function createCRMController(model) {
     (D.outsideCadence(c) ? " " + badge("Fora da cadência", "red") : "");
   const avatar = (c) => `<span class="avatar">${esc(initials(c.name))}</span>`;
   const contactCell = (c) =>
-    `<div class="contact-cell">${avatar(c)}<div><button class="contact-name" data-action="profile" data-id="${c.id}">${esc(c.name)}</button><small>${esc(c.email || c.phone)}</small>${isEnrolled(c) ? '<small class="enrolled-alert">Nenhuma doação financeira registrada</small>' : ""}</div></div>`;
+    `<div class="contact-cell">${avatar(c)}<div><button class="contact-name" data-action="profile" data-id="${c.id}">${esc(c.name)}</button><small>${esc(c.email || D.formatPhone(c.phone))}</small>${isEnrolled(c) ? '<small class="enrolled-alert">Nenhuma doação financeira registrada</small>' : ""}</div></div>`;
   const empty = (msg) => `<div class="empty">${icon("leaf")}${esc(msg)}</div>`;
   const select = (name, options, value = "", placeholder = "Todos") =>
     `<select name="${name}" aria-label="${esc(name)}">${placeholder ? `<option value="">${placeholder}</option>` : ""}${options
@@ -168,9 +169,64 @@ export function createCRMController(model) {
       .join("")}</select>`;
   const $f = (s) => $(s, $("#modal"));
   const field = (label, name, value = "", type = "text", extra = "") =>
-    `<div class="field"><label for="f-${name}">${label}</label><input id="f-${name}" name="${name}" type="${type}" value="${esc(value)}" ${extra}></div>`;
+    `<div class="field"><label for="f-${name}">${label}</label><input id="f-${name}" name="${name}" type="${type}" value="${esc(value)}" ${extra}><small class="field-error" id="err-${name}" role="alert"></small></div>`;
   const selectField = (label, name, options, value = "", placeholder = "", required = false) =>
-    `<div class="field"><label for="f-${name}">${label}${required ? " *" : ""}</label>${select(name, options, value, placeholder).replace("<select ", `<select id="f-${name}" ${required ? "required " : ""}`)}</div>`;
+    `<div class="field"><label for="f-${name}">${label}${required ? " *" : ""}</label>${select(name, options, value, placeholder).replace("<select ", `<select id="f-${name}" ${required ? "required " : ""}`)}<small class="field-error" id="err-${name}" role="alert"></small></div>`;
+  function setFieldError(name, message = "", root = $("#modal")) {
+    const input = $(`[name="${name}"]`, root);
+    const errEl = $(`#err-${name}`, root);
+    if (errEl) errEl.textContent = message || "";
+    if (input) {
+      if (message) {
+        input.setAttribute("aria-invalid", "true");
+        input.setAttribute("aria-describedby", `err-${name}`);
+      } else {
+        input.removeAttribute("aria-invalid");
+        input.removeAttribute("aria-describedby");
+      }
+    }
+  }
+  function clearFieldErrors(root = $("#modal")) {
+    if (!root) return;
+    for (const el of $$(".field-error", root)) el.textContent = "";
+    for (const input of $$("[aria-invalid]", root)) {
+      input.removeAttribute("aria-invalid");
+      input.removeAttribute("aria-describedby");
+    }
+  }
+  function formatWithCursor(el, formatter, tokenPattern = /\d/) {
+    const raw = String(el.value ?? "");
+    const caret = el.selectionStart;
+    const countTokens = (text) => {
+      let count = 0;
+      for (let i = 0; i < text.length; i++) {
+        if (tokenPattern.test(text[i])) count++;
+      }
+      return count;
+    };
+    const tokensBefore =
+      typeof caret === "number" ? countTokens(raw.slice(0, caret)) : null;
+    const formatted = formatter(raw);
+    el.value = formatted;
+    if (tokensBefore !== null) {
+      let seen = 0;
+      let pos = formatted.length;
+      if (tokensBefore === 0) {
+        pos = 0;
+      } else {
+        for (let i = 0; i < formatted.length; i++) {
+          if (tokenPattern.test(formatted[i])) {
+            seen++;
+            if (seen === tokensBefore) {
+              pos = i + 1;
+              break;
+            }
+          }
+        }
+      }
+      el.setSelectionRange(pos, pos);
+    }
+  }
   let emailTab = "messages";
   let selectedContacts = new Set(),
     funnelView = "board",
@@ -198,6 +254,11 @@ export function createCRMController(model) {
     funnelLoading = false,
     funnelError = null,
     currentFunnelReqId = 0,
+    serverLosses = [],
+    lossesLoading = false,
+    lossesError = null,
+    currentLossesReqId = 0,
+    pendingLosses = new Set(),
     serverTotal = null,
     serverTotalPages = 1,
     serverUsers = null,
@@ -205,6 +266,7 @@ export function createCRMController(model) {
     serverContactCache = new Map(),
     currentContactsReqId = 0,
     currentAdherenceReqId = 0,
+    currentSuspensionReqId = 0,
     lastContactsRequestKey = "",
     lastActivity = Date.now(),
     lastSessionTouch = 0;
@@ -327,13 +389,87 @@ export function createCRMController(model) {
     }
     if (page === "funnel") render();
   }
-  async function moveOnServer(id, stage, note = "") {
-    const current = serverFunnel?.find((c) => c.id === id);
-    if (!current) throw Error("Contato não encontrado no funil.");
+  async function fetchServerLosses() {
+    if (!user) return;
+    const reqId = ++currentLossesReqId;
+    lossesLoading = true;
+    lossesError = null;
+    render();
+    try {
+      const contacts = new Map();
+      let totalPages = 1;
+      for (let pageNumber = 1; pageNumber <= totalPages; pageNumber++) {
+        const params = new URLSearchParams({
+          tab: "perdas", page: String(pageNumber), pageSize: "1000",
+        });
+        const response = await fetch(`/api/contacts?${params}`, { cache: "no-store" });
+        if (reqId !== currentLossesReqId) return;
+        if (response.status === 401) {
+          logout("Sua sessão expirou. Entre novamente.");
+          return;
+        }
+        if (!response.ok) throw Error("Não foi possível carregar o funil de perdas.");
+        const data = await response.json();
+        if (reqId !== currentLossesReqId) return;
+        totalPages = data.totalPages;
+        for (const contact of data.contacts) {
+          if (contact.cadenceExit?.episodeId) contacts.set(contact.id, contact);
+        }
+      }
+      serverLosses = [...contacts.values()];
+      for (const contact of serverLosses) serverContactCache.set(contact.id, contact);
+    } catch {
+      if (reqId === currentLossesReqId) lossesError = "Não foi possível carregar o funil de perdas.";
+    } finally {
+      if (reqId === currentLossesReqId) {
+        lossesLoading = false;
+        if (page === "losses") render();
+      }
+    }
+  }
+  function isServerLossContact(contact) {
+    return isUuid(contact.id) || serverContactCache.has(contact.id);
+  }
+  async function saveServerLoss(contact, action, fields, message) {
+    if (pendingLosses.has(contact.id)) throw Error("Aguarde a operação em andamento.");
+    pendingLosses.add(contact.id);
+    try {
+      const response = await fetch(`/api/contacts/${contact.id}/perdas`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...fields, action, version: contact.version, episodeId: contact.cadenceExit?.episodeId,
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.status === 401) {
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      if (!response.ok) throw Error(data.error || "Não foi possível atualizar o episódio de perda.");
+      serverContactCache.delete(contact.id);
+      if (activeProfileContact?.id === contact.id) activeProfileContact = null;
+      closeModal();
+      if (page === "losses") await fetchServerLosses();
+      if (page === "funnel") await fetchServerFunnel();
+      if (isContactsListingPage()) await fetchServerContacts(true);
+      await profile(contact.id);
+      toast(message);
+    } finally {
+      pendingLosses.delete(contact.id);
+    }
+  }
+
+  async function moveOnServer(contact, stage, note, idempotencyKey) {
+    const id = contact.id;
     const res = await fetch(`/api/contacts/${id}/etapa`, {
       method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ stage, version: current.version, note }),
+      headers: {
+        "content-type": "application/json",
+        // PB-013: a mesma chave só é reutilizada para o mesmo payload (duplo clique).
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify({ stage, version: contact.version, note }),
     });
     const data = await res.json().catch(() => ({}));
     if (res.status === 401) {
@@ -343,18 +479,37 @@ export function createCRMController(model) {
     if (!res.ok) {
       const error = Error(data.error || "Não foi possível mover a etapa.");
       error.status = res.status;
-      if (res.status === 409) await fetchServerFunnel();
+      error.code = data.code;
       throw error;
     }
-    Object.assign(current, data.contact || { stage });
-    serverContactCache.set(id, current);
+    syncMovedContact(id, data.contact || { stage });
     return true;
   }
-  function funnelContact(id) {
-    return (
-      serverFunnel?.find((c) => c.id === id) ||
-      state.contacts.find((c) => c.id === id)
+  // Propaga o contato movido para funil, cache, listagem e ficha aberta.
+  function syncMovedContact(id, updated) {
+    const targets = new Set(
+      [
+        serverFunnel?.find((c) => c.id === id),
+        serverContacts?.find((c) => c.id === id),
+        serverContactCache.get(id),
+        activeProfileContact?.id === id ? activeProfileContact : null,
+      ].filter(Boolean),
     );
+    for (const target of targets) Object.assign(target, updated);
+    if (!serverContactCache.has(id)) serverContactCache.set(id, { ...updated });
+  }
+  // Recarrega o que estiver aberto após um conflito de versão.
+  async function refreshAfterStageConflict(id) {
+    serverContactCache.delete(id);
+    if (page === "funnel") await fetchServerFunnel();
+    if (isContactsListingPage()) await fetchServerContacts(true);
+    if (activeProfileContact?.id === id) {
+      activeProfileContact = null;
+      await profile(id);
+    }
+  }
+  function funnelContact(id) {
+    return serverFunnel?.find((c) => c.id === id) || findContactById(id);
   }
   async function fetchServerContacts(force = false) {
     if (!user || typeof fetch !== "function") return;
@@ -494,11 +649,16 @@ export function createCRMController(model) {
     contactsError = null;
     currentContactsReqId++;
     currentAdherenceReqId++;
+    currentSuspensionReqId++;
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelLoading = false;
     funnelError = null;
     currentFunnelReqId++;
+    currentLossesReqId++;
+    serverLosses = [];
+    lossesLoading = false;
+    lossesError = null;
     user = null;
     if (isServerUser) {
       state = D.createEmptyState();
@@ -545,6 +705,7 @@ export function createCRMController(model) {
     contactsError = null;
     currentContactsReqId++;
     currentAdherenceReqId++;
+    currentSuspensionReqId++;
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelError = null;
@@ -552,6 +713,8 @@ export function createCRMController(model) {
       fetchServerContacts();
     } else if (page === "funnel") {
       fetchServerFunnel();
+    } else if (page === "losses") {
+      fetchServerLosses();
     }
     render();
     if (typeof window !== "undefined") window.scrollTo(0, 0);
@@ -675,9 +838,9 @@ export function createCRMController(model) {
       }<div class="list-row"><span class="avatar">${icon("users")}</span><div><p>${state.contacts.filter((c) => !c.plan && !D.outsideCadence(c) && c.stage === 3).length} contatos prontos para doar</p><small>Na etapa de decisão de doação</small></div><button class="icon-button right" data-action="nav" data-id="funnel" aria-label="Ver funil">${icon("arrow")}</button></div></div></section></div>`
     );
   }
-  function filterContacts() {
+  function filterContacts(contacts = state.contacts) {
     const q = filters.q.toLocaleLowerCase("pt-BR");
-    return state.contacts.filter(
+    return contacts.filter(
       (c) =>
         (!q ||
           [c.name, c.email, c.phone, c.document].some((v) =>
@@ -773,7 +936,10 @@ export function createCRMController(model) {
     );
   }
   function lossesFunnel() {
-    const cs = filterContacts().filter(
+    const cs = filterContacts([
+      ...serverLosses,
+      ...(isUuid(user.id) ? [] : state.contacts.filter((contact) => !isServerLossContact(contact))),
+    ]).filter(
       (c) =>
         D.outsideCadence(c) &&
         (!filters.lossReason || c.cadenceExit.reason === filters.lossReason),
@@ -799,18 +965,14 @@ export function createCRMController(model) {
         "Relacionamentos fora da cadência, em acompanhamento de recuperação. O status financeiro dos doadores é preservado.",
       ) +
       filtersBar +
+      (lossesLoading ? '<p role="status">Carregando o funil de perdas…</p>' : "") +
+      (lossesError ? `<div class="notice red" role="alert">${esc(lossesError)} ${button("Tentar novamente", "retry-losses")}</div>` : "") +
       `<div class="funnel-toolbar"><small>${cs.length} relacionamentos fora da cadência · incluindo doadores</small></div><div class="kanban compact-kanban losses-kanban">${D.LOSS_STAGES.map(
         (name, i) =>
           `<section class="column is-selected" aria-label="Perdas em ${esc(name)}"><div class="column-heading"><span class="stage-number">${i + 1}</span><h3>${esc(name)}</h3><span class="stage-count">${cs.filter((c) => D.lossStage(c) === i).length}</span></div><div class="column-cards" tabindex="0" role="region" aria-label="Perdas em ${esc(name)}">${cs
             .filter((c) => D.lossStage(c) === i)
             .map((c) => {
-              const stageAtExit = c.cadenceExit.stage;
-              const lastCaptureStage =
-                Number.isInteger(stageAtExit) &&
-                stageAtExit >= 0 &&
-                stageAtExit < D.STAGES.length
-                  ? D.STAGES[stageAtExit]
-                  : "Não informada";
+              const lastCaptureStage = lossCaptureStageName(c.cadenceExit);
               return `<button type="button" class="card compact-card loss-card" data-action="profile" data-id="${c.id}" aria-label="Ver detalhes de ${esc(c.name)}. Última etapa de captação: ${esc(lastCaptureStage)}"><span class="compact-contact">${avatar(c)}<span class="compact-card-info"><span class="contact-name">${esc(c.name)}</span><small>${esc(c.origin)} · ${esc(c.funnel)}</small></span><span class="card-move" aria-hidden="true">${icon("arrow")}</span></span><span class="loss-capture-stage"><span>Última etapa de captação</span><strong>${esc(lastCaptureStage)}</strong></span></button>`;
             })
             .join("") ||
@@ -819,14 +981,31 @@ export function createCRMController(model) {
       ).join("")}</div>`
     );
   }
+  function lossCaptureStageName(exit) {
+    if (exit.episodeId) return exit.captureStageName || "Não informada";
+    return Number.isInteger(exit.stage) && exit.stage >= 0 && exit.stage < D.STAGES.length
+      ? D.STAGES[exit.stage]
+      : "Não informada";
+  }
+  const lossReasonCodes = [
+    "sem_interesse", "sem_disponibilidade_financeira", "sem_retorno",
+    "momento_inadequado", "outros",
+  ];
   function exitCadenceForm(id) {
-    const c = state.contacts.find((c) => c.id === id);
+    const c = findContactById(id);
     if (!c || D.outsideCadence(c))
       throw Error("Contato inválido ou já fora da cadência.");
+    const persisted = isServerLossContact(c);
+    const today = persisted ? lossCivilDate() : D.today();
+    const registered = persisted ? lossCivilDate(new Date(c.created)) : c.created.slice(0, 10);
     formModal(
       "Registrar perda",
-      `<p class="notice">${esc(c.name)} sairá da cadência principal. Seu cadastro e histórico serão preservados${c.plan ? ", sem alteração do status financeiro" : ""}.</p>${selectField("Motivo da perda *", "reason", D.LOSS_REASONS)}${field("Data da saída *", "date", D.today(), "date", `required min="${esc(c.created.slice(0, 10))}" max="${D.today()}"`)}<div class="field"><label for="f-note">Observação (obrigatória em Outros)</label><textarea id="f-note" name="note" maxlength="2000"></textarea></div>`,
+      `<p class="notice">${esc(c.name)} sairá da cadência principal. Seu cadastro e histórico serão preservados${c.plan ? ", sem alteração do status financeiro" : ""}.</p>${selectField("Motivo da perda *", "reason", D.LOSS_REASONS)}${field("Data da saída *", "date", today, "date", `required min="${esc(registered)}" max="${today}"`)}<div class="field"><label for="f-note">Observação (obrigatória em Outros)</label><textarea id="f-note" name="note" maxlength="2000"></textarea></div>`,
       (d) => {
+        if (persisted) return saveServerLoss(c, "exit", {
+          reasonCode: lossReasonCodes[D.LOSS_REASONS.indexOf(d.reason)],
+          exitDate: d.date, note: d.note,
+        }, "Perda registrada. Relacionamento fora da cadência.");
         D.exitCadence(state, user, id, d);
         save();
         closeModal();
@@ -1414,9 +1593,11 @@ export function createCRMController(model) {
     update();
   }
   function moveLossForm(id) {
-    const c = state.contacts.find((c) => c.id === id);
+    const c = findContactById(id);
     if (!D.outsideCadence(c))
       throw Error("Contato não está no funil de perdas.");
+    const persisted = isServerLossContact(c);
+    const minimum = persisted ? nextLossCivilDate() : D.today();
     formModal(
       "Mover etapa de perdas",
       `<p class="notice green">${esc(c.name)} · ${esc(c.cadenceExit.reason)}</p>${selectField(
@@ -1424,8 +1605,15 @@ export function createCRMController(model) {
         "lossStage",
         D.LOSS_STAGES.map((name, i) => [i, name]),
         D.lossStage(c),
-      )}${field("Data da retomada *", "followUpDate", c.cadenceExit.followUpDate || D.today(), "date", `min="${D.today()}"`)}<div class="field"><label for="f-note">Observação da movimentação</label><textarea id="f-note" name="note" maxlength="2000"></textarea></div>`,
+      )}${field("Data da retomada *", "followUpDate", c.cadenceExit.followUpDate || minimum, "date", `min="${minimum}"`)}<div class="field"><label for="f-note">Observação da movimentação</label><textarea id="f-note" name="note" maxlength="2000"></textarea></div>`,
       (d) => {
+        if (persisted) {
+          const stage = Number(d.lossStage);
+          if (stage === 2 && (!D.validDate(d.followUpDate) || d.followUpDate < nextLossCivilDate())) {
+            throw Error("Informe uma data de retomada posterior a hoje.");
+          }
+          return saveServerLoss(c, "move", { stage, note: d.note, followUpDate: d.followUpDate }, "Etapa de perdas atualizada.");
+        }
         D.moveLoss(
           state,
           user,
@@ -1453,8 +1641,9 @@ export function createCRMController(model) {
     update();
   }
   function resumeCadenceForm(id) {
-    const c = state.contacts.find((c) => c.id === id);
+    const c = findContactById(id);
     if (!D.outsideCadence(c)) throw Error("Contato não está fora da cadência.");
+    const persisted = isServerLossContact(c);
     formModal(
       "Retomar cadência",
       `<p class="notice green">${esc(c.name)} · ${esc(c.cadenceExit.reason)}. A retomada preserva o histórico e o status financeiro.</p>${selectField(
@@ -1464,6 +1653,9 @@ export function createCRMController(model) {
         c.cadenceExit.stage,
       )}<div class="field"><label for="f-reason">Motivo da retomada *</label><textarea id="f-reason" name="reason" required maxlength="2000"></textarea></div>`,
       (d) => {
+        if (persisted) return saveServerLoss(c, "resume", {
+          stage: d.stage === "" ? undefined : Number(d.stage), reason: d.reason,
+        }, "Relacionamento retornou à cadência.");
         D.resumeCadence(state, user, id, Number(d.stage), d.reason);
         save();
         closeModal();
@@ -2159,6 +2351,7 @@ export function createCRMController(model) {
   let returnFocus;
   function closeModal() {
     currentAdherenceReqId++;
+    currentSuspensionReqId++;
     const m = $("#modal");
     if (m.open) m.close();
     m.markup = "";
@@ -2192,10 +2385,19 @@ export function createCRMController(model) {
       const f = e.currentTarget,
         submit = $("[type=submit]", f);
       submit.disabled = true;
+      clearFieldErrors(f);
+      $(".error", f).textContent = "";
       try {
         if (!auth) activeUser();
         await onSubmit(Object.fromEntries(runtime.formEntries(f)), f);
       } catch (err) {
+        if (err && err.errors && typeof err.errors === "object") {
+          for (const [fieldName, msg] of Object.entries(err.errors)) {
+            setFieldError(fieldName, String(msg), f);
+          }
+        } else if (err && err.field) {
+          setFieldError(String(err.field), err.message, f);
+        }
         $(".error", f).textContent = err.message;
         submit.disabled = false;
       }
@@ -2215,9 +2417,16 @@ export function createCRMController(model) {
         stage: 0,
         owner: user.id,
       };
+    const isPJ = c.type === "PJ";
+    const initialPhone = D.formatPhone(c.phone);
+    const initialDoc = D.formatDocument(c.document, c.type);
+    const getKnownContacts = () =>
+      Array.isArray(serverContacts) && serverContacts.length > 0
+        ? [...serverContactCache.values()]
+        : state.contacts;
     formModal(
       existing ? "Editar relacionamento" : "Um novo relacionamento",
-      `<div class="step-label">1 de 2 · Conhecer a pessoa</div><div class="form-grid">${field("Nome completo / razão social *", "name", c.name, "text", 'required maxlength="180"')}${selectField(
+      `<div class="step-label">1 de 2 · Conhecer a pessoa</div><div class="form-grid">${field("Nome completo / razão social *", "name", c.name, "text", 'required maxlength="180" autocomplete="name"')}${selectField(
         "Tipo de pessoa",
         "type",
         [
@@ -2225,50 +2434,114 @@ export function createCRMController(model) {
           ["PJ", "Pessoa jurídica"],
         ],
         c.type,
-      )}${field("E-mail", "email", c.email, "email", 'maxlength="254"')}${field("Telefone / WhatsApp", "phone", c.phone, "tel", 'maxlength="16" placeholder="(86) 99999-9999"')}${field("CPF / CNPJ (opcional)", "document", c.document, "text", 'inputmode="numeric" maxlength="18"')}<div class="full"><small>Informe pelo menos um e-mail ou telefone para mantermos esse laço.</small></div></div>`,
+      )}${field("E-mail", "email", c.email, "email", 'maxlength="254" placeholder="nome@exemplo.com" autocomplete="email"')}${field("Telefone / WhatsApp", "phone", initialPhone, "tel", 'inputmode="tel" maxlength="20" placeholder="(86) 99999-9999" autocomplete="tel"')}${field(isPJ ? "CNPJ (opcional)" : "CPF (opcional)", "document", initialDoc, "text", `inputmode="numeric" maxlength="${isPJ ? 18 : 14}" placeholder="${isPJ ? "00.000.000/0000-00" : "000.000.000-00"}"`)}<div class="full"><small>Informe pelo menos um e-mail ou telefone para mantermos esse laço.</small></div></div>`,
       (d) => {
-        const merged = { ...c, ...d, email: String(d.email ?? "").trim() };
-        const knownContacts =
-          Array.isArray(serverContacts) && serverContacts.length > 0
-            ? [...serverContactCache.values()]
-            : state.contacts;
-        D.validateContact(merged, knownContacts, id, true);
+        const merged = {
+          ...c,
+          ...d,
+          name: D.normalizeName(d.name),
+          email: String(d.email ?? "").trim(),
+          phone: D.normalizePhoneDigits(d.phone),
+          document: D.normalizeDocumentDigits(d.document, d.type || c.type),
+        };
+        D.validateContact(merged, getKnownContacts(), id, true);
         contactStepTwo(id, merged);
       },
       "Continuar",
     );
-    const phone = $f("[name=phone]"),
-      doc = $f("[name=document]");
+    const nameInput = $f("[name=name]"),
+      typeSelect = $f("[name=type]"),
+      emailInput = $f("[name=email]"),
+      phone = $f("[name=phone]"),
+      doc = $f("[name=document]"),
+      docLabel = $('label[for="f-document"]', $("#modal"));
+    const readStepOne = () => ({
+      ...c,
+      name: nameInput.value,
+      type: typeSelect.value,
+      email: emailInput.value,
+      phone: phone.value,
+      document: doc.value,
+    });
+    const validateFieldInline = (fieldName) => {
+      const check = D.validateContactFields(
+        readStepOne(),
+        getKnownContacts(),
+        id,
+        true,
+      );
+      if (fieldName === "email" || fieldName === "phone") {
+        const hasEmail = Boolean(String(emailInput.value || "").trim());
+        const hasPhone = Boolean(String(phone.value || "").trim());
+        if (!hasEmail && !hasPhone) {
+          setFieldError(fieldName, check.errors[fieldName] || "");
+        } else {
+          setFieldError("email", hasEmail ? check.errors.email || "" : "");
+          setFieldError("phone", hasPhone ? check.errors.phone || "" : "");
+        }
+        return;
+      }
+      setFieldError(fieldName, check.errors[fieldName] || "");
+    };
+    const syncDocumentMeta = () => {
+      const pj = typeSelect.value === "PJ";
+      if (docLabel) docLabel.textContent = pj ? "CNPJ (opcional)" : "CPF (opcional)";
+      doc.setAttribute("maxlength", pj ? "18" : "14");
+      doc.setAttribute("placeholder", pj ? "00.000.000/0000-00" : "000.000.000-00");
+    };
+    nameInput.oninput = () => {
+      const cleaned = String(nameInput.value ?? "")
+        .replace(/^\s+/, "")
+        .replace(/\s{2,}/g, " ");
+      if (cleaned !== nameInput.value) nameInput.value = cleaned;
+      if (nameInput.getAttribute("aria-invalid")) validateFieldInline("name");
+    };
+    nameInput.onblur = () => {
+      nameInput.value = D.normalizeName(nameInput.value);
+      validateFieldInline("name");
+    };
+    emailInput.oninput = () => {
+      const cleaned = String(emailInput.value ?? "").replace(/\s+/g, "");
+      if (cleaned !== emailInput.value) emailInput.value = cleaned;
+      if (emailInput.getAttribute("aria-invalid") || phone.getAttribute("aria-invalid")) {
+        validateFieldInline("email");
+      }
+    };
+    emailInput.onblur = () => {
+      emailInput.value = String(emailInput.value || "").trim();
+      validateFieldInline("email");
+    };
     phone.oninput = () => {
-      let n = phone.value.replace(/\D/g, "").slice(0, 11);
-      phone.value = n
-        .replace(/^(\d{2})(\d)/, "($1) $2")
-        .replace(/(\d{4,5})(\d{4})$/, "$1-$2");
+      formatWithCursor(phone, D.formatPhone);
+      if (phone.getAttribute("aria-invalid") || emailInput.getAttribute("aria-invalid")) {
+        validateFieldInline("phone");
+      }
+    };
+    phone.onblur = () => {
+      phone.value = D.formatPhone(phone.value);
+      validateFieldInline("phone");
     };
     doc.oninput = () => {
-      const n = doc.value
-        .replace(/\D/g, "")
-        .slice(0, $f("[name=type]").value === "PF" ? 11 : 14);
-      doc.value =
-        $f("[name=type]").value === "PF"
-          ? n
-            .replace(/^(\d{3})(\d)/, "$1.$2")
-            .replace(/^(\d{3})\.(\d{3})(\d)/, "$1.$2.$3")
-            .replace(/(\d{3})(\d{2})$/, "$1-$2")
-          : n
-            .replace(/^(\d{2})(\d)/, "$1.$2")
-            .replace(/^(\d{2})\.(\d{3})(\d)/, "$1.$2.$3")
-            .replace(/(\d{3})(\d{4})/, "$1/$2")
-            .replace(/(\d{4})(\d{2})$/, "$1-$2");
+      formatWithCursor(doc, (v) => D.formatDocument(v, typeSelect.value));
+      if (doc.getAttribute("aria-invalid")) validateFieldInline("document");
     };
-    $f("[name=type]").onchange = () => doc.oninput();
+    doc.onblur = () => {
+      doc.value = D.formatDocument(doc.value, typeSelect.value);
+      validateFieldInline("document");
+    };
+    typeSelect.onchange = () => {
+      syncDocumentMeta();
+      doc.value = D.formatDocument(doc.value, typeSelect.value);
+      if (String(doc.value || "").trim()) validateFieldInline("document");
+      else setFieldError("document", "");
+    };
   }
   function contactStepTwo(id, c) {
     const existing = findContactById(id);
     const activeOperators = availableUsers().filter((u) => u.active !== false);
     formModal(
       "Onde começa esse caminho?",
-      `<div class="step-label">2 de 2 · Origem e relacionamento</div><div class="notice green">${esc(c.name)} · ${esc(c.email || c.phone)}</div><div class="form-grid">${selectField("Origem", "origin", D.ORIGINS, c.origin)}${selectField("Classificação", "funnel", ["Inbound", "Outbound"], c.funnel)}${existing
+      `<div class="step-label">2 de 2 · Origem e relacionamento</div><div class="notice green">${esc(c.name)} · ${esc(c.email || D.formatPhone(c.phone))}</div><div class="form-grid">${selectField("Origem", "origin", D.ORIGINS, c.origin)}${selectField("Classificação", "funnel", ["Inbound", "Outbound"], c.funnel)}${existing
         ? `<div class="full"><small>Etapa atual: ${esc(D.STAGES[existing.stage])}. Para movimentar a etapa, use o funil.</small></div>`
         : selectField(
           "Etapa inicial",
@@ -2288,7 +2561,10 @@ export function createCRMController(model) {
         const merged = {
           ...c,
           ...d,
+          name: D.normalizeName(d.name ?? c.name),
           email: String(d.email ?? c.email ?? "").trim(),
+          phone: D.normalizePhoneDigits(d.phone ?? c.phone),
+          document: D.normalizeDocumentDigits(d.document ?? c.document, d.type ?? c.type),
           funnel: D.inboundOnly(d.origin || c.origin)
             ? "Inbound"
             : (d.funnel ?? c.funnel),
@@ -2414,7 +2690,7 @@ export function createCRMController(model) {
     const history = Array.isArray(c.history) ? c.history : [];
     modal(
       "Ficha de relacionamento",
-      `<div class="profile-hero">${avatar(c)}<div><h2>${esc(c.name)}</h2><p style="margin-top:7px">${statusBadge(c)} ${badge(c.type, "gold")}  ${hasOptOut ? badge("Descadastrado", "gray") : ""}</p></div></div>${hasOptOut ? `<div class="notice red" style="margin-bottom:18px"><strong>Contato com opt-out ativo</strong>${optOutAt ? " · " + date(optOutAt) + " " + time(optOutAt) : ""}${optOutActor ? " · " + esc(optOutActor) : ""}${optOutReason ? "<br><small>" + esc(optOutReason) + "</small>" : ""}</div>` : ""}<div class="profile-grid"><div><dl class="details"><div><dt>E-mail</dt><dd>${esc(c.email || "Não informado")}</dd></div><div><dt>Telefone</dt><dd>${esc(c.phone || "Não informado")}</dd></div><div><dt>CPF / CNPJ</dt><dd>${esc(c.document || "Não informado")}</dd></div><div><dt>Origem</dt><dd>${esc(c.origin)} · ${c.funnel}</dd></div><div><dt>Responsável</dt><dd>${esc(resolveOwnerName(c))}</dd></div><div><dt>Desde</dt><dd>${date(c.created)}</dd></div></dl><div class="notice green"><small>Etapa atual</small><p>${D.STAGES[c.stage]}</p>${D.outsideCadence(c) ? `<p>Etapa de perdas: ${esc(D.LOSS_STAGES[D.lossStage(c)])}</p>${c.cadenceExit.followUpDate ? `<p>Retomada agendada: ${date(c.cadenceExit.followUpDate)}</p>` : ""}<p><b>Fora da cadência</b> · ${esc(c.cadenceExit.reason)}</p><p>${esc(c.cadenceExit.note)}</p><p>Saída: ${date(c.cadenceExit.date)} · ${esc(c.cadenceExit.actorName)}</p><p>Última etapa: ${esc(D.STAGES[c.cadenceExit.stage])}</p>` : ""}${c.plan ? `<p style="margin-top:10px">Compromisso: <b>${money(c.plan.amount)}</b> · ${c.plan.mode}${c.plan.due ? " · Dia " + c.plan.due : ""}</p>` : ""}</div>${enrollmentInfo(c)}${intakeSummary(c)}${contactTasks(c)}<div class="profile-actions">${button("Editar", "contact", id, "secondary small", "edit")}${D.outsideCadence(c) ? button("Mover etapa de perdas", "loss-move", id, "secondary small") + button("Retomar cadência", "cadence-resume", id, "secondary small") : button("Registrar perda", "cadence-exit", id, "secondary small")}${!c.plan && !D.outsideCadence(c) ? button("Mover etapa", "move", id, "secondary small", "funnel") + button("Converter em doador", "convert", id, "small", "heart") : c.plan ? button("Registrar doação", "payment", id, "small", "plus") + button("Alterar status", "donor-status", id, "secondary small") : ""}${button("Registrar interação", "interaction", id, "secondary small", "plus")}${button("Registrar resposta", "response", id, "secondary small", "mail")}${c.plan ? button("Comprovante de adesão", "adherence", id, "quiet small", "file") : ""}${!hasOptOut && c.email ? button("Enviar mensagem", "contact-mail", id, "quiet small", "mail") : ""}${!hasOptOut ? button("Registrar opt-out", "optout", id, "secondary small") : ""}${user.role === "Administrador" ? button("Excluir contato", "delete-contact", id, "danger small") : ""}</div>${ps.length
+      `<div class="profile-hero">${avatar(c)}<div><h2>${esc(c.name)}</h2><p style="margin-top:7px">${statusBadge(c)} ${badge(c.type, "gold")}  ${hasOptOut ? badge("Descadastrado", "gray") : ""}</p></div></div>${hasOptOut ? `<div class="notice red" style="margin-bottom:18px"><strong>Contato com opt-out ativo</strong>${optOutAt ? " · " + date(optOutAt) + " " + time(optOutAt) : ""}${optOutActor ? " · " + esc(optOutActor) : ""}${optOutReason ? "<br><small>" + esc(optOutReason) + "</small>" : ""}</div>` : ""}<div class="profile-grid"><div><dl class="details"><div><dt>E-mail</dt><dd>${esc(c.email || "Não informado")}</dd></div><div><dt>Telefone</dt><dd>${esc(D.formatPhone(c.phone) || "Não informado")}</dd></div><div><dt>${c.type === "PJ" ? "CNPJ" : "CPF"}</dt><dd>${esc(D.formatDocument(c.document, c.type) || "Não informado")}</dd></div><div><dt>Origem</dt><dd>${esc(c.origin)} · ${c.funnel}</dd></div><div><dt>Responsável</dt><dd>${esc(resolveOwnerName(c))}</dd></div><div><dt>Desde</dt><dd>${date(c.created)}</dd></div></dl><div class="notice green"><small>Etapa atual</small><p>${D.STAGES[c.stage]}</p>${D.outsideCadence(c) ? `<p>Etapa de perdas: ${esc(D.LOSS_STAGES[D.lossStage(c)])}</p>${c.cadenceExit.followUpDate ? `<p>Retomada agendada: ${date(c.cadenceExit.followUpDate)}</p>` : ""}<p><b>Fora da cadência</b> · ${esc(c.cadenceExit.reason)}</p><p>${esc(c.cadenceExit.note)}</p><p>Saída: ${date(c.cadenceExit.date)} · ${esc(c.cadenceExit.actorName)}</p><p>Última etapa: ${esc(lossCaptureStageName(c.cadenceExit))}</p>` : ""}${c.plan ? `<p style="margin-top:10px">Compromisso: <b>${money(c.plan.amount)}</b> · ${c.plan.mode}${c.plan.due ? " · Dia " + c.plan.due : ""}</p>` : ""}</div>${enrollmentInfo(c)}${intakeSummary(c)}${contactTasks(c)}<div class="profile-actions">${button("Editar", "contact", id, "secondary small", "edit")}${D.outsideCadence(c) ? button("Mover etapa de perdas", "loss-move", id, "secondary small") + button("Retomar cadência", "cadence-resume", id, "secondary small") : button("Registrar perda", "cadence-exit", id, "secondary small")}${!c.plan && !D.outsideCadence(c) ? button("Mover etapa", "move", id, "secondary small", "funnel") + button("Converter em doador", "convert", id, "small", "heart") : c.plan ? button("Registrar doação", "payment", id, "small", "plus") + button("Alterar status", "donor-status", id, "secondary small") : ""}${button("Registrar interação", "interaction", id, "secondary small", "plus")}${button("Registrar resposta", "response", id, "secondary small", "mail")}${c.plan ? button("Comprovante de adesão", "adherence", id, "quiet small", "file") : ""}${!hasOptOut && c.email ? button("Enviar mensagem", "contact-mail", id, "quiet small", "mail") : ""}${!hasOptOut ? button("Registrar opt-out", "optout", id, "secondary small") : ""}${user.role === "Administrador" ? button("Excluir contato", "delete-contact", id, "danger small") : ""}</div>${ps.length
         ? `<h3 style="margin:22px 0 8px">Contribuições · ${money(total(ps))}</h3>${ps
           .slice(0, 4)
           .map(
@@ -2480,6 +2756,14 @@ export function createCRMController(model) {
   function moveForm(id, targetStage) {
     const c = funnelContact(id);
     if (!c) throw Error("Contato não encontrado.");
+    // Modo servidor: contato persistido (versão numérica e UUID), aberto pelo
+    // funil, pela listagem ou pela ficha.
+    const onServer =
+      typeof fetch === "function" && Number.isInteger(c.version) && isUuid(c.id);
+    // Uma chave por payload: reenvio idêntico reaproveita a chave; mudar etapa
+    // ou anotação depois de um erro gera chave nova.
+    let lastPayload = "";
+    let idempotencyKey = "";
     formModal(
       "Um novo passo no relacionamento",
       `<p class="muted" style="margin-bottom:20px">${esc(c.name)}</p>${selectField(
@@ -2487,25 +2771,39 @@ export function createCRMController(model) {
         "stage",
         D.STAGES.map((s, i) => [i, s]),
         Number.isInteger(targetStage) ? targetStage : c.stage,
-      )}<div class="field"><label for="f-note">Anotações da mudança</label><textarea id="f-note" name="note" placeholder="O que motivou este novo passo?" maxlength="1500"></textarea></div>`,
+      )}<div class="field"><label for="f-note">Anotações da mudança${onServer ? " *" : ""}</label><textarea id="f-note" name="note" placeholder="O que motivou este novo passo?" maxlength="1500" ${onServer ? "required" : ""}></textarea></div>`,
       async (d) => {
-        if (serverFunnel !== null && serverFunnel.some((x) => x.id === id)) {
+        const stage = Number(d.stage);
+        if (onServer) {
+          const note = String(d.note || "");
+          if (!note.trim())
+            throw Error("Descreva o que motivou a mudança de etapa.");
+          if (stage === c.stage)
+            throw Error("O contato já está nesta etapa. Escolha outra etapa.");
+          const payload = JSON.stringify([stage, c.version, note]);
+          if (payload !== lastPayload) {
+            lastPayload = payload;
+            idempotencyKey = generateIdempotencyKey();
+          }
           try {
-            if (!(await moveOnServer(id, Number(d.stage), d.note))) return;
+            if (!(await moveOnServer(c, stage, note, idempotencyKey))) return;
           } catch (err) {
-            // Conflito de concorrência: o quadro já foi recarregado.
-            if (err.status !== 409) throw err;
+            // Só conflito de versão fecha o modal; demais erros (inclusive
+            // SAME_STAGE) mantêm a anotação digitada para correção.
+            if (err.status !== 409 || err.code !== "VERSION_CONFLICT") throw err;
             closeModal();
+            await refreshAfterStageConflict(id);
             render();
             toast(err.message, "error");
             return;
           }
         } else {
-          D.move(state, user, id, Number(d.stage), d.note);
+          D.move(state, user, id, stage, d.note);
           save();
         }
         closeModal();
         render();
+        if (activeProfileContact?.id === id) renderProfileModal(activeProfileContact);
         toast("Etapa atualizada e registrada no histórico.");
       },
       "Atualizar etapa",
@@ -2523,12 +2821,19 @@ export function createCRMController(model) {
     const dueOptions = Array.from({ length: 28 }, (_, i) => i + 1);
     formModal(
       "Formalizar adesão de doador",
-      `<div class="notice green">${esc(c.name)} passará a fazer parte da nossa rede de doadores.</div><div class="notice blue">Esta ação formaliza o plano sem gerar lançamento financeiro antecipado no caixa.</div>${selectField("Modalidade do plano *", "mode", ["Pontual", "Recorrente"], "Recorrente", "", true)}${field("Valor da contribuição (R$) *", "amount", "", "number", 'required min="0.01" max="999999999" step="0.01"')}${selectField("Dia de vencimento mensal *", "due", dueOptions, "10", "Selecione o dia", true)}<small class="muted" id="f-due-help">Disponível entre os dias 1 e 28 para compatibilidade com todos os meses.</small><small class="muted">O comprovante de adesão não representa confirmação de pagamento.</small>`,
+      `<div class="notice green">${esc(c.name)} passará a fazer parte da nossa rede de doadores.</div><div class="notice blue">Esta ação formaliza o plano sem gerar lançamento financeiro antecipado no caixa.</div>${selectField("Modalidade do plano *", "mode", ["Pontual", "Recorrente"], "Recorrente", "", true)}${field("Valor da contribuição (R$) *", "amount", "", "text", 'required inputmode="decimal" maxlength="18" placeholder="0,00"')}${selectField("Dia de vencimento mensal *", "due", dueOptions, "10", "Selecione o dia", true)}<small class="muted" id="f-due-help">Disponível entre os dias 1 e 28 para compatibilidade com todos os meses.</small><small class="muted">O comprovante de adesão não representa confirmação de pagamento.</small>`,
       async (d) => {
         const modalidade = d.mode === "Pontual" ? "Pontual" : "Recorrente";
-        const valor = Number(d.amount);
+        const valor = D.parseCurrencyBRL(d.amount);
         if (!Number.isFinite(valor) || valor <= 0) {
-          throw Error("Informe um valor maior que zero.");
+          const err = Error("Informe um valor maior que zero (ex.: 50,00).");
+          err.field = "amount";
+          throw err;
+        }
+        if (valor > 999999999999.99) {
+          const err = Error("Informe um valor até 999.999.999.999,99.");
+          err.field = "amount";
+          throw err;
         }
         let diaVencimento = null;
         if (modalidade === "Recorrente") {
@@ -2538,7 +2843,9 @@ export function createCRMController(model) {
             rawDue < 1 ||
             rawDue > 28
           ) {
-            throw Error("Escolha o dia de vencimento entre 1 e 28.");
+            const err = Error("Escolha o dia de vencimento entre 1 e 28.");
+            err.field = "due";
+            throw err;
           }
           diaVencimento = rawDue;
         }
@@ -2601,8 +2908,34 @@ export function createCRMController(model) {
       "Confirmar adesão",
     );
     const modeSelect = $f("[name=mode]"),
+      amountField = $f("[name=amount]"),
       dueField = $f("[name=due]"),
       dueHelp = $f("#f-due-help");
+    amountField.oninput = () => {
+      formatWithCursor(amountField, D.sanitizeCurrencyInput, /[\d,]/);
+      if (amountField.getAttribute("aria-invalid")) {
+        const v = D.parseCurrencyBRL(amountField.value);
+        if (Number.isFinite(v) && v > 0 && v <= 999999999999.99) {
+          setFieldError("amount", "");
+        }
+      }
+    };
+    amountField.onblur = () => {
+      const raw = String(amountField.value || "").trim();
+      if (!raw) {
+        setFieldError("amount", "Informe um valor maior que zero (ex.: 50,00).");
+        return;
+      }
+      const v = D.parseCurrencyBRL(raw);
+      if (!Number.isFinite(v) || v <= 0) {
+        setFieldError("amount", "Informe um valor maior que zero (ex.: 50,00).");
+      } else if (v > 999999999999.99) {
+        setFieldError("amount", "Informe um valor até 999.999.999.999,99.");
+      } else {
+        amountField.value = D.formatCurrencyInput(v);
+        setFieldError("amount", "");
+      }
+    };
     dueField.closest(".field").hidden = modeSelect.value !== "Recorrente";
     dueField.required = modeSelect.value === "Recorrente";
     dueField.disabled = modeSelect.value !== "Recorrente";
@@ -2630,7 +2963,7 @@ export function createCRMController(model) {
       : "";
     modal(
       "Comprovante de adesão",
-      `<div class="receipt">${brand()}<div class="eyebrow">Cuidar, contribuir, transformar</div><h2>Compromisso de contribuição</h2><p>${esc(c.name)} · ${esc(c.type || "PF")}${c.document ? " · " + esc(c.document) : ""}</p><p>${esc(c.email || c.phone || "Sem contato informado")}</p><strong class="amount">${money(c.plan.amount)}</strong><dl class="details"><div><dt>Modalidade</dt><dd>${esc(c.plan.mode)}</dd></div><div><dt>Adesão</dt><dd>${monthLabel(c.plan.since)}</dd></div><div><dt>Vencimento</dt><dd>${c.plan.due ? "Todo dia " + c.plan.due : "Contribuição única"}</dd></div><div><dt>Situação</dt><dd>${esc(c.plan.status)}</dd></div></dl><p>Obrigado por caminhar com a Luz da Esperança.</p><small>Aviso legal: este termo de adesão institucional não comprova liquidação financeira de doação.</small>${integrityNote}</div>`,
+      `<div class="receipt">${brand()}<div class="eyebrow">Cuidar, contribuir, transformar</div><h2>Compromisso de contribuição</h2><p>${esc(c.name)} · ${esc(c.type || "PF")}${c.document ? " · " + esc(D.formatDocument(c.document, c.type)) : ""}</p><p>${esc(c.email || D.formatPhone(c.phone) || "Sem contato informado")}</p><strong class="amount">${money(c.plan.amount)}</strong><dl class="details"><div><dt>Modalidade</dt><dd>${esc(c.plan.mode)}</dd></div><div><dt>Adesão</dt><dd>${monthLabel(c.plan.since)}</dd></div><div><dt>Vencimento</dt><dd>${c.plan.due ? "Todo dia " + c.plan.due : "Contribuição única"}</dd></div><div><dt>Situação</dt><dd>${esc(c.plan.status)}</dd></div></dl><p>Obrigado por caminhar com a Luz da Esperança.</p><small>Aviso legal: este termo de adesão institucional não comprova liquidação financeira de doação.</small>${integrityNote}</div>`,
       button("Fechar", "close") +
         (canUseServerPdf
           ? button("Imprimir", "print", "", "secondary") +
@@ -2884,7 +3217,130 @@ export function createCRMController(model) {
     );
   }
   function statusForm(id) {
-    const c = state.contacts.find((c) => c.id === id);
+    const c = findContactById(id);
+    if (!c || !c.plan) {
+      throw Error("Este contato não possui plano de adesão confirmado.");
+    }
+    const isServerPlan =
+      typeof fetch === "function" && isUuid(c.id) && isUuid(c.plan.id);
+
+    if (isServerPlan) {
+      if (c.plan.mode !== "Recorrente") {
+        modal(
+          "Suspensões do plano",
+          `<p class="notice">${esc(c.name)} possui plano <strong>${esc(c.plan.mode)}</strong> (${esc(c.plan.status)}).</p><p class="notice">Somente planos recorrentes podem receber suspensões temporais. Recebimentos já registrados e o histórico permanecem preservados.</p>`,
+          button("Fechar", "close"),
+        );
+        return;
+      }
+
+      const planId = c.plan.id;
+      const reqId = ++currentSuspensionReqId;
+      const formatSuspensionDate = (iso) =>
+        iso ? date(String(iso).slice(0, 10)) : "Indeterminado";
+      let lastPayload = "";
+      let idempotencyKey = "";
+
+      formModal(
+        "Cuidar do ciclo do doador · Suspensões",
+        `<p class="notice green">${esc(c.name)} · ${esc(c.plan.mode)} (${money(c.plan.amount)}) · Situação atual: <strong>${esc(c.plan.status)}</strong></p><div id="plan-suspensions-list" style="margin-bottom:14px"><p class="muted" role="status">Carregando suspensões registradas…</p></div><div class="form-grid">${field("Início da suspensão *", "inicioEm", D.today(), "date", "required")}${field("Fim da suspensão (opcional)", "fimEm", "", "date")}<div class="full"><small class="muted">Deixe o fim em branco para suspensão sem data de término definida.</small></div></div><p class="notice">Suspensões inativam apenas competências recorrentes agendadas no intervalo [início, fim). Débitos anteriores e recebimentos já registrados permanecem preservados. Sobreposição de períodos é bloqueada.</p><div class="field"><label for="f-motivo">Motivo da suspensão *</label><textarea id="f-motivo" name="motivo" required maxlength="500"></textarea></div>`,
+        async (d) => {
+          const inicioEm = String(d.inicioEm || "").trim();
+          const fimEmRaw = String(d.fimEm || "").trim();
+          const fimEm = fimEmRaw || null;
+          const motivo = String(d.motivo || "").trim();
+          if (!inicioEm) {
+            throw Error("Informe uma data de início válida para a suspensão.");
+          }
+          if (fimEm && fimEm <= inicioEm) {
+            throw Error("O fim da suspensão deve ser posterior ao início.");
+          }
+          if (!motivo) {
+            throw Error("Informe o motivo da suspensão.");
+          }
+          if (motivo.length > 500) {
+            throw Error(
+              "O motivo da suspensão deve ter no máximo 500 caracteres.",
+            );
+          }
+
+          const payloadKey = JSON.stringify([inicioEm, fimEm, motivo]);
+          if (payloadKey !== lastPayload) {
+            lastPayload = payloadKey;
+            idempotencyKey = generateIdempotencyKey();
+          }
+
+          const response = await fetch(`/api/plans/${planId}/suspensions`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "Idempotency-Key": idempotencyKey,
+            },
+            body: JSON.stringify({ inicioEm, fimEm, motivo }),
+          });
+          if (response.status === 401) {
+            logout("Sua sessão expirou. Entre novamente.");
+            return;
+          }
+          const result = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            throw Error(
+              result.error || "Não foi possível registrar a suspensão.",
+            );
+          }
+
+          serverContactCache.delete(id);
+          lastContactsRequestKey = "";
+          closeModal();
+          if (isContactsListingPage()) await fetchServerContacts(true);
+          await profile(id);
+          const inativadas = Number(result.inativadas || 0);
+          toast(
+            inativadas > 0
+              ? `Suspensão registrada (${inativadas} competência(s) agendada(s) inativada(s)).`
+              : "Suspensão registrada e histórico preservado.",
+          );
+        },
+        "Registrar suspensão",
+      );
+
+      fetch(`/api/plans/${planId}/suspensions`, { cache: "no-store" })
+        .then(async (res) => {
+          if (!user || reqId !== currentSuspensionReqId) return;
+          if (res.status === 401) {
+            logout("Sua sessão expirou. Entre novamente.");
+            return;
+          }
+          const listEl = $("#plan-suspensions-list");
+          if (!listEl) return;
+          if (!res.ok) {
+            listEl.markup =
+              '<p class="muted">Não foi possível carregar suspensões anteriores.</p>';
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (!user || reqId !== currentSuspensionReqId) return;
+          const items = Array.isArray(data.suspensions) ? data.suspensions : [];
+          listEl.markup = items.length
+            ? `<div class="notice"><strong>Suspensões registradas (${items.length}):</strong>${items
+                .map(
+                  (s) =>
+                    `<div class="list-row" style="margin-top:6px"><span>${esc(formatSuspensionDate(s.inicioEm))} → ${esc(formatSuspensionDate(s.fimEm))}</span></div>`,
+                )
+                .join("")}</div>`
+            : '<p class="muted">Nenhuma suspensão registrada para este plano.</p>';
+        })
+        .catch(() => {
+          if (!user || reqId !== currentSuspensionReqId) return;
+          const listEl = $("#plan-suspensions-list");
+          if (listEl) {
+            listEl.markup =
+              '<p class="muted">Não foi possível carregar suspensões anteriores.</p>';
+          }
+        });
+      return;
+    }
+
     formModal(
       "Cuidar do ciclo do doador",
       `${selectField("Novo status", "status", D.DONOR_STATUSES, c.plan.status)}${field("Data do evento", "date", D.today(), "date", `required max="${D.today()}"`)}<p class="notice">Suspenso interrompe competências cujo vencimento ocorre entre a suspensão (inclusive) e a retomada (exclusive). Débitos anteriores permanecem. Recebimentos não reativam automaticamente o doador.</p><div class="field"><label for="f-reason">Motivo da alteração *</label><textarea id="f-reason" name="reason" required maxlength="2000"></textarea></div>`,
@@ -2921,21 +3377,48 @@ export function createCRMController(model) {
         state.contacts.filter((c) => c.plan).map((c) => [c.id, c.name]),
         d.contactId,
         "Selecione um doador",
-      )}${field("Valor recebido (R$) *", "amount", d.amount, "number", 'required min="0.01" max="999999999" step="0.01"')}${field("Data do pagamento *", "date", d.date, "date", 'required max="' + D.today() + '"')}${field("Competência mensal *", "period", d.period, "month", "required")}${selectField("Destinação do recurso", "destination", D.DESTINATIONS, d.destination)}<div class="full"><small>Informe o valor que já foi efetivamente recebido, em reais, e a data do pagamento. Este registro gera o recebimento e o recibo da doação.</small></div></div>`,
+      )}${field("Valor recebido (R$) *", "amount", d.amount ? D.formatCurrencyInput(d.amount) || d.amount : "", "text", 'required inputmode="decimal" maxlength="18" placeholder="0,00"')}${field("Data do pagamento *", "date", d.date, "date", 'required max="' + D.today() + '"')}${field("Competência mensal *", "period", d.period, "month", "required")}${selectField("Destinação do recurso", "destination", D.DESTINATIONS, d.destination)}<div class="full"><small>Informe o valor que já foi efetivamente recebido, em reais, e a data do pagamento. Este registro gera o recebimento e o recibo da doação.</small></div></div>`,
       (data) => {
-        if (!data.contactId) throw Error("Selecione um doador.");
-        if (Number(data.amount) <= 0)
-          throw Error("Informe um valor maior que zero.");
-        paymentStepTwo({ ...data, amount: Number(data.amount) });
+        if (!data.contactId) {
+          const err = Error("Selecione um doador.");
+          err.field = "contactId";
+          throw err;
+        }
+        const amount = D.parseCurrencyBRL(data.amount);
+        if (!Number.isFinite(amount) || amount <= 0) {
+          const err = Error("Informe um valor maior que zero (ex.: 50,00).");
+          err.field = "amount";
+          throw err;
+        }
+        paymentStepTwo({ ...data, amount });
       },
       "Continuar",
     );
-    const pick = $f("[name=contactId]");
+    const pick = $f("[name=contactId]"),
+      payAmount = $f("[name=amount]");
+    payAmount.oninput = () => {
+      formatWithCursor(payAmount, D.sanitizeCurrencyInput, /[\d,]/);
+      if (payAmount.getAttribute("aria-invalid")) {
+        const v = D.parseCurrencyBRL(payAmount.value);
+        if (Number.isFinite(v) && v > 0) setFieldError("amount", "");
+      }
+    };
+    payAmount.onblur = () => {
+      const raw = String(payAmount.value || "").trim();
+      const v = D.parseCurrencyBRL(raw);
+      if (!Number.isFinite(v) || v <= 0) {
+        setFieldError("amount", "Informe um valor maior que zero (ex.: 50,00).");
+      } else {
+        payAmount.value = D.formatCurrencyInput(v);
+        setFieldError("amount", "");
+      }
+    };
     pick.required = true;
     pick.onchange = () => {
       const donor = state.contacts.find((c) => c.id === pick.value);
       if (donor) {
-        $f("[name=amount]").value = donor.plan.amount;
+        payAmount.value = D.formatCurrencyInput(donor.plan.amount);
+        setFieldError("amount", "");
         $f("[name=period]").min = donor.plan.since;
         $f("[name=period]").closest(".field").hidden =
           donor.plan.mode === "Pontual";
@@ -3329,7 +3812,7 @@ export function createCRMController(model) {
           current
             .map(
               (c) =>
-                `<label><input type="checkbox" value="${esc(c.id)}" ${chosen.has(c.id) ? "checked" : ""}>${esc(c.name)} <small>${esc(c.plan?.status || "Potencial doador")}${D.enrolled(state, c) ? " · Sócio Inscrito" : ""} · ${esc(c.email || c.phone)}</small></label>`,
+                `<label><input type="checkbox" value="${esc(c.id)}" ${chosen.has(c.id) ? "checked" : ""}>${esc(c.name)} <small>${esc(c.plan?.status || "Potencial doador")}${D.enrolled(state, c) ? " · Sócio Inscrito" : ""} · ${esc(c.email || D.formatPhone(c.phone))}</small></label>`,
             )
             .join("") || empty("Nenhum contato atende aos filtros.");
         results.findAll("input").forEach(
@@ -4021,6 +4504,9 @@ export function createCRMController(model) {
           render();
           automationRunDetail(id);
           break;
+        case "retry-losses":
+          fetchServerLosses();
+          break;
         case "cadence-exit":
           exitCadenceForm(id);
           break;
@@ -4536,9 +5022,11 @@ export function createCRMController(model) {
 
   $("#modal").on("cancel", () => {
     currentAdherenceReqId++;
+    currentSuspensionReqId++;
   });
   $("#modal").on("close", () => {
     currentAdherenceReqId++;
+    currentSuspensionReqId++;
     if (!$("#modal").open && user && ["contacts", "donors"].includes(page))
       render();
   });

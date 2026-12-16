@@ -53,6 +53,7 @@ const EVENT_NAMES: Record<string, string> = {
   drop: "onDrop",
   pointerdown: "onPointerDown",
   keydown: "onKeyDown",
+  blur: "onBlur",
 };
 
 const VOID_TAGS = new Set([

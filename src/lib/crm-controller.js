@@ -158,7 +158,7 @@ export function createCRMController(model) {
     (D.outsideCadence(c) ? " " + badge("Fora da cadência", "red") : "");
   const avatar = (c) => `<span class="avatar">${esc(initials(c.name))}</span>`;
   const contactCell = (c) =>
-    `<div class="contact-cell">${avatar(c)}<div><button class="contact-name" data-action="profile" data-id="${c.id}">${esc(c.name)}</button><small>${esc(c.email || c.phone)}</small>${isEnrolled(c) ? '<small class="enrolled-alert">Nenhuma doação financeira registrada</small>' : ""}</div></div>`;
+    `<div class="contact-cell">${avatar(c)}<div><button class="contact-name" data-action="profile" data-id="${c.id}">${esc(c.name)}</button><small>${esc(c.email || D.formatPhone(c.phone))}</small>${isEnrolled(c) ? '<small class="enrolled-alert">Nenhuma doação financeira registrada</small>' : ""}</div></div>`;
   const empty = (msg) => `<div class="empty">${icon("leaf")}${esc(msg)}</div>`;
   const select = (name, options, value = "", placeholder = "Todos") =>
     `<select name="${name}" aria-label="${esc(name)}">${placeholder ? `<option value="">${placeholder}</option>` : ""}${options
@@ -169,9 +169,64 @@ export function createCRMController(model) {
       .join("")}</select>`;
   const $f = (s) => $(s, $("#modal"));
   const field = (label, name, value = "", type = "text", extra = "") =>
-    `<div class="field"><label for="f-${name}">${label}</label><input id="f-${name}" name="${name}" type="${type}" value="${esc(value)}" ${extra}></div>`;
+    `<div class="field"><label for="f-${name}">${label}</label><input id="f-${name}" name="${name}" type="${type}" value="${esc(value)}" ${extra}><small class="field-error" id="err-${name}" role="alert"></small></div>`;
   const selectField = (label, name, options, value = "", placeholder = "", required = false) =>
-    `<div class="field"><label for="f-${name}">${label}${required ? " *" : ""}</label>${select(name, options, value, placeholder).replace("<select ", `<select id="f-${name}" ${required ? "required " : ""}`)}</div>`;
+    `<div class="field"><label for="f-${name}">${label}${required ? " *" : ""}</label>${select(name, options, value, placeholder).replace("<select ", `<select id="f-${name}" ${required ? "required " : ""}`)}<small class="field-error" id="err-${name}" role="alert"></small></div>`;
+  function setFieldError(name, message = "", root = $("#modal")) {
+    const input = $(`[name="${name}"]`, root);
+    const errEl = $(`#err-${name}`, root);
+    if (errEl) errEl.textContent = message || "";
+    if (input) {
+      if (message) {
+        input.setAttribute("aria-invalid", "true");
+        input.setAttribute("aria-describedby", `err-${name}`);
+      } else {
+        input.removeAttribute("aria-invalid");
+        input.removeAttribute("aria-describedby");
+      }
+    }
+  }
+  function clearFieldErrors(root = $("#modal")) {
+    if (!root) return;
+    for (const el of $$(".field-error", root)) el.textContent = "";
+    for (const input of $$("[aria-invalid]", root)) {
+      input.removeAttribute("aria-invalid");
+      input.removeAttribute("aria-describedby");
+    }
+  }
+  function formatWithCursor(el, formatter, tokenPattern = /\d/) {
+    const raw = String(el.value ?? "");
+    const caret = el.selectionStart;
+    const countTokens = (text) => {
+      let count = 0;
+      for (let i = 0; i < text.length; i++) {
+        if (tokenPattern.test(text[i])) count++;
+      }
+      return count;
+    };
+    const tokensBefore =
+      typeof caret === "number" ? countTokens(raw.slice(0, caret)) : null;
+    const formatted = formatter(raw);
+    el.value = formatted;
+    if (tokensBefore !== null) {
+      let seen = 0;
+      let pos = formatted.length;
+      if (tokensBefore === 0) {
+        pos = 0;
+      } else {
+        for (let i = 0; i < formatted.length; i++) {
+          if (tokenPattern.test(formatted[i])) {
+            seen++;
+            if (seen === tokensBefore) {
+              pos = i + 1;
+              break;
+            }
+          }
+        }
+      }
+      el.setSelectionRange(pos, pos);
+    }
+  }
   let emailTab = "messages";
   let selectedContacts = new Set(),
     funnelView = "board",
@@ -2330,10 +2385,19 @@ export function createCRMController(model) {
       const f = e.currentTarget,
         submit = $("[type=submit]", f);
       submit.disabled = true;
+      clearFieldErrors(f);
+      $(".error", f).textContent = "";
       try {
         if (!auth) activeUser();
         await onSubmit(Object.fromEntries(runtime.formEntries(f)), f);
       } catch (err) {
+        if (err && err.errors && typeof err.errors === "object") {
+          for (const [fieldName, msg] of Object.entries(err.errors)) {
+            setFieldError(fieldName, String(msg), f);
+          }
+        } else if (err && err.field) {
+          setFieldError(String(err.field), err.message, f);
+        }
         $(".error", f).textContent = err.message;
         submit.disabled = false;
       }
@@ -2353,9 +2417,16 @@ export function createCRMController(model) {
         stage: 0,
         owner: user.id,
       };
+    const isPJ = c.type === "PJ";
+    const initialPhone = D.formatPhone(c.phone);
+    const initialDoc = D.formatDocument(c.document, c.type);
+    const getKnownContacts = () =>
+      Array.isArray(serverContacts) && serverContacts.length > 0
+        ? [...serverContactCache.values()]
+        : state.contacts;
     formModal(
       existing ? "Editar relacionamento" : "Um novo relacionamento",
-      `<div class="step-label">1 de 2 · Conhecer a pessoa</div><div class="form-grid">${field("Nome completo / razão social *", "name", c.name, "text", 'required maxlength="180"')}${selectField(
+      `<div class="step-label">1 de 2 · Conhecer a pessoa</div><div class="form-grid">${field("Nome completo / razão social *", "name", c.name, "text", 'required maxlength="180" autocomplete="name"')}${selectField(
         "Tipo de pessoa",
         "type",
         [
@@ -2363,50 +2434,114 @@ export function createCRMController(model) {
           ["PJ", "Pessoa jurídica"],
         ],
         c.type,
-      )}${field("E-mail", "email", c.email, "email", 'maxlength="254"')}${field("Telefone / WhatsApp", "phone", c.phone, "tel", 'maxlength="16" placeholder="(86) 99999-9999"')}${field("CPF / CNPJ (opcional)", "document", c.document, "text", 'inputmode="numeric" maxlength="18"')}<div class="full"><small>Informe pelo menos um e-mail ou telefone para mantermos esse laço.</small></div></div>`,
+      )}${field("E-mail", "email", c.email, "email", 'maxlength="254" placeholder="nome@exemplo.com" autocomplete="email"')}${field("Telefone / WhatsApp", "phone", initialPhone, "tel", 'inputmode="tel" maxlength="20" placeholder="(86) 99999-9999" autocomplete="tel"')}${field(isPJ ? "CNPJ (opcional)" : "CPF (opcional)", "document", initialDoc, "text", `inputmode="numeric" maxlength="${isPJ ? 18 : 14}" placeholder="${isPJ ? "00.000.000/0000-00" : "000.000.000-00"}"`)}<div class="full"><small>Informe pelo menos um e-mail ou telefone para mantermos esse laço.</small></div></div>`,
       (d) => {
-        const merged = { ...c, ...d, email: String(d.email ?? "").trim() };
-        const knownContacts =
-          Array.isArray(serverContacts) && serverContacts.length > 0
-            ? [...serverContactCache.values()]
-            : state.contacts;
-        D.validateContact(merged, knownContacts, id, true);
+        const merged = {
+          ...c,
+          ...d,
+          name: D.normalizeName(d.name),
+          email: String(d.email ?? "").trim(),
+          phone: D.normalizePhoneDigits(d.phone),
+          document: D.normalizeDocumentDigits(d.document, d.type || c.type),
+        };
+        D.validateContact(merged, getKnownContacts(), id, true);
         contactStepTwo(id, merged);
       },
       "Continuar",
     );
-    const phone = $f("[name=phone]"),
-      doc = $f("[name=document]");
+    const nameInput = $f("[name=name]"),
+      typeSelect = $f("[name=type]"),
+      emailInput = $f("[name=email]"),
+      phone = $f("[name=phone]"),
+      doc = $f("[name=document]"),
+      docLabel = $('label[for="f-document"]', $("#modal"));
+    const readStepOne = () => ({
+      ...c,
+      name: nameInput.value,
+      type: typeSelect.value,
+      email: emailInput.value,
+      phone: phone.value,
+      document: doc.value,
+    });
+    const validateFieldInline = (fieldName) => {
+      const check = D.validateContactFields(
+        readStepOne(),
+        getKnownContacts(),
+        id,
+        true,
+      );
+      if (fieldName === "email" || fieldName === "phone") {
+        const hasEmail = Boolean(String(emailInput.value || "").trim());
+        const hasPhone = Boolean(String(phone.value || "").trim());
+        if (!hasEmail && !hasPhone) {
+          setFieldError(fieldName, check.errors[fieldName] || "");
+        } else {
+          setFieldError("email", hasEmail ? check.errors.email || "" : "");
+          setFieldError("phone", hasPhone ? check.errors.phone || "" : "");
+        }
+        return;
+      }
+      setFieldError(fieldName, check.errors[fieldName] || "");
+    };
+    const syncDocumentMeta = () => {
+      const pj = typeSelect.value === "PJ";
+      if (docLabel) docLabel.textContent = pj ? "CNPJ (opcional)" : "CPF (opcional)";
+      doc.setAttribute("maxlength", pj ? "18" : "14");
+      doc.setAttribute("placeholder", pj ? "00.000.000/0000-00" : "000.000.000-00");
+    };
+    nameInput.oninput = () => {
+      const cleaned = String(nameInput.value ?? "")
+        .replace(/^\s+/, "")
+        .replace(/\s{2,}/g, " ");
+      if (cleaned !== nameInput.value) nameInput.value = cleaned;
+      if (nameInput.getAttribute("aria-invalid")) validateFieldInline("name");
+    };
+    nameInput.onblur = () => {
+      nameInput.value = D.normalizeName(nameInput.value);
+      validateFieldInline("name");
+    };
+    emailInput.oninput = () => {
+      const cleaned = String(emailInput.value ?? "").replace(/\s+/g, "");
+      if (cleaned !== emailInput.value) emailInput.value = cleaned;
+      if (emailInput.getAttribute("aria-invalid") || phone.getAttribute("aria-invalid")) {
+        validateFieldInline("email");
+      }
+    };
+    emailInput.onblur = () => {
+      emailInput.value = String(emailInput.value || "").trim();
+      validateFieldInline("email");
+    };
     phone.oninput = () => {
-      let n = phone.value.replace(/\D/g, "").slice(0, 11);
-      phone.value = n
-        .replace(/^(\d{2})(\d)/, "($1) $2")
-        .replace(/(\d{4,5})(\d{4})$/, "$1-$2");
+      formatWithCursor(phone, D.formatPhone);
+      if (phone.getAttribute("aria-invalid") || emailInput.getAttribute("aria-invalid")) {
+        validateFieldInline("phone");
+      }
+    };
+    phone.onblur = () => {
+      phone.value = D.formatPhone(phone.value);
+      validateFieldInline("phone");
     };
     doc.oninput = () => {
-      const n = doc.value
-        .replace(/\D/g, "")
-        .slice(0, $f("[name=type]").value === "PF" ? 11 : 14);
-      doc.value =
-        $f("[name=type]").value === "PF"
-          ? n
-            .replace(/^(\d{3})(\d)/, "$1.$2")
-            .replace(/^(\d{3})\.(\d{3})(\d)/, "$1.$2.$3")
-            .replace(/(\d{3})(\d{2})$/, "$1-$2")
-          : n
-            .replace(/^(\d{2})(\d)/, "$1.$2")
-            .replace(/^(\d{2})\.(\d{3})(\d)/, "$1.$2.$3")
-            .replace(/(\d{3})(\d{4})/, "$1/$2")
-            .replace(/(\d{4})(\d{2})$/, "$1-$2");
+      formatWithCursor(doc, (v) => D.formatDocument(v, typeSelect.value));
+      if (doc.getAttribute("aria-invalid")) validateFieldInline("document");
     };
-    $f("[name=type]").onchange = () => doc.oninput();
+    doc.onblur = () => {
+      doc.value = D.formatDocument(doc.value, typeSelect.value);
+      validateFieldInline("document");
+    };
+    typeSelect.onchange = () => {
+      syncDocumentMeta();
+      doc.value = D.formatDocument(doc.value, typeSelect.value);
+      if (String(doc.value || "").trim()) validateFieldInline("document");
+      else setFieldError("document", "");
+    };
   }
   function contactStepTwo(id, c) {
     const existing = findContactById(id);
     const activeOperators = availableUsers().filter((u) => u.active !== false);
     formModal(
       "Onde começa esse caminho?",
-      `<div class="step-label">2 de 2 · Origem e relacionamento</div><div class="notice green">${esc(c.name)} · ${esc(c.email || c.phone)}</div><div class="form-grid">${selectField("Origem", "origin", D.ORIGINS, c.origin)}${selectField("Classificação", "funnel", ["Inbound", "Outbound"], c.funnel)}${existing
+      `<div class="step-label">2 de 2 · Origem e relacionamento</div><div class="notice green">${esc(c.name)} · ${esc(c.email || D.formatPhone(c.phone))}</div><div class="form-grid">${selectField("Origem", "origin", D.ORIGINS, c.origin)}${selectField("Classificação", "funnel", ["Inbound", "Outbound"], c.funnel)}${existing
         ? `<div class="full"><small>Etapa atual: ${esc(D.STAGES[existing.stage])}. Para movimentar a etapa, use o funil.</small></div>`
         : selectField(
           "Etapa inicial",
@@ -2426,7 +2561,10 @@ export function createCRMController(model) {
         const merged = {
           ...c,
           ...d,
+          name: D.normalizeName(d.name ?? c.name),
           email: String(d.email ?? c.email ?? "").trim(),
+          phone: D.normalizePhoneDigits(d.phone ?? c.phone),
+          document: D.normalizeDocumentDigits(d.document ?? c.document, d.type ?? c.type),
           funnel: D.inboundOnly(d.origin || c.origin)
             ? "Inbound"
             : (d.funnel ?? c.funnel),
@@ -2552,7 +2690,7 @@ export function createCRMController(model) {
     const history = Array.isArray(c.history) ? c.history : [];
     modal(
       "Ficha de relacionamento",
-      `<div class="profile-hero">${avatar(c)}<div><h2>${esc(c.name)}</h2><p style="margin-top:7px">${statusBadge(c)} ${badge(c.type, "gold")}  ${hasOptOut ? badge("Descadastrado", "gray") : ""}</p></div></div>${hasOptOut ? `<div class="notice red" style="margin-bottom:18px"><strong>Contato com opt-out ativo</strong>${optOutAt ? " · " + date(optOutAt) + " " + time(optOutAt) : ""}${optOutActor ? " · " + esc(optOutActor) : ""}${optOutReason ? "<br><small>" + esc(optOutReason) + "</small>" : ""}</div>` : ""}<div class="profile-grid"><div><dl class="details"><div><dt>E-mail</dt><dd>${esc(c.email || "Não informado")}</dd></div><div><dt>Telefone</dt><dd>${esc(c.phone || "Não informado")}</dd></div><div><dt>CPF / CNPJ</dt><dd>${esc(c.document || "Não informado")}</dd></div><div><dt>Origem</dt><dd>${esc(c.origin)} · ${c.funnel}</dd></div><div><dt>Responsável</dt><dd>${esc(resolveOwnerName(c))}</dd></div><div><dt>Desde</dt><dd>${date(c.created)}</dd></div></dl><div class="notice green"><small>Etapa atual</small><p>${D.STAGES[c.stage]}</p>${D.outsideCadence(c) ? `<p>Etapa de perdas: ${esc(D.LOSS_STAGES[D.lossStage(c)])}</p>${c.cadenceExit.followUpDate ? `<p>Retomada agendada: ${date(c.cadenceExit.followUpDate)}</p>` : ""}<p><b>Fora da cadência</b> · ${esc(c.cadenceExit.reason)}</p><p>${esc(c.cadenceExit.note)}</p><p>Saída: ${date(c.cadenceExit.date)} · ${esc(c.cadenceExit.actorName)}</p><p>Última etapa: ${esc(lossCaptureStageName(c.cadenceExit))}</p>` : ""}${c.plan ? `<p style="margin-top:10px">Compromisso: <b>${money(c.plan.amount)}</b> · ${c.plan.mode}${c.plan.due ? " · Dia " + c.plan.due : ""}</p>` : ""}</div>${enrollmentInfo(c)}${intakeSummary(c)}${contactTasks(c)}<div class="profile-actions">${button("Editar", "contact", id, "secondary small", "edit")}${D.outsideCadence(c) ? button("Mover etapa de perdas", "loss-move", id, "secondary small") + button("Retomar cadência", "cadence-resume", id, "secondary small") : button("Registrar perda", "cadence-exit", id, "secondary small")}${!c.plan && !D.outsideCadence(c) ? button("Mover etapa", "move", id, "secondary small", "funnel") + button("Converter em doador", "convert", id, "small", "heart") : c.plan ? button("Registrar doação", "payment", id, "small", "plus") + button("Alterar status", "donor-status", id, "secondary small") : ""}${button("Registrar interação", "interaction", id, "secondary small", "plus")}${button("Registrar resposta", "response", id, "secondary small", "mail")}${c.plan ? button("Comprovante de adesão", "adherence", id, "quiet small", "file") : ""}${!hasOptOut && c.email ? button("Enviar mensagem", "contact-mail", id, "quiet small", "mail") : ""}${!hasOptOut ? button("Registrar opt-out", "optout", id, "secondary small") : ""}${user.role === "Administrador" ? button("Excluir contato", "delete-contact", id, "danger small") : ""}</div>${ps.length
+      `<div class="profile-hero">${avatar(c)}<div><h2>${esc(c.name)}</h2><p style="margin-top:7px">${statusBadge(c)} ${badge(c.type, "gold")}  ${hasOptOut ? badge("Descadastrado", "gray") : ""}</p></div></div>${hasOptOut ? `<div class="notice red" style="margin-bottom:18px"><strong>Contato com opt-out ativo</strong>${optOutAt ? " · " + date(optOutAt) + " " + time(optOutAt) : ""}${optOutActor ? " · " + esc(optOutActor) : ""}${optOutReason ? "<br><small>" + esc(optOutReason) + "</small>" : ""}</div>` : ""}<div class="profile-grid"><div><dl class="details"><div><dt>E-mail</dt><dd>${esc(c.email || "Não informado")}</dd></div><div><dt>Telefone</dt><dd>${esc(D.formatPhone(c.phone) || "Não informado")}</dd></div><div><dt>${c.type === "PJ" ? "CNPJ" : "CPF"}</dt><dd>${esc(D.formatDocument(c.document, c.type) || "Não informado")}</dd></div><div><dt>Origem</dt><dd>${esc(c.origin)} · ${c.funnel}</dd></div><div><dt>Responsável</dt><dd>${esc(resolveOwnerName(c))}</dd></div><div><dt>Desde</dt><dd>${date(c.created)}</dd></div></dl><div class="notice green"><small>Etapa atual</small><p>${D.STAGES[c.stage]}</p>${D.outsideCadence(c) ? `<p>Etapa de perdas: ${esc(D.LOSS_STAGES[D.lossStage(c)])}</p>${c.cadenceExit.followUpDate ? `<p>Retomada agendada: ${date(c.cadenceExit.followUpDate)}</p>` : ""}<p><b>Fora da cadência</b> · ${esc(c.cadenceExit.reason)}</p><p>${esc(c.cadenceExit.note)}</p><p>Saída: ${date(c.cadenceExit.date)} · ${esc(c.cadenceExit.actorName)}</p><p>Última etapa: ${esc(lossCaptureStageName(c.cadenceExit))}</p>` : ""}${c.plan ? `<p style="margin-top:10px">Compromisso: <b>${money(c.plan.amount)}</b> · ${c.plan.mode}${c.plan.due ? " · Dia " + c.plan.due : ""}</p>` : ""}</div>${enrollmentInfo(c)}${intakeSummary(c)}${contactTasks(c)}<div class="profile-actions">${button("Editar", "contact", id, "secondary small", "edit")}${D.outsideCadence(c) ? button("Mover etapa de perdas", "loss-move", id, "secondary small") + button("Retomar cadência", "cadence-resume", id, "secondary small") : button("Registrar perda", "cadence-exit", id, "secondary small")}${!c.plan && !D.outsideCadence(c) ? button("Mover etapa", "move", id, "secondary small", "funnel") + button("Converter em doador", "convert", id, "small", "heart") : c.plan ? button("Registrar doação", "payment", id, "small", "plus") + button("Alterar status", "donor-status", id, "secondary small") : ""}${button("Registrar interação", "interaction", id, "secondary small", "plus")}${button("Registrar resposta", "response", id, "secondary small", "mail")}${c.plan ? button("Comprovante de adesão", "adherence", id, "quiet small", "file") : ""}${!hasOptOut && c.email ? button("Enviar mensagem", "contact-mail", id, "quiet small", "mail") : ""}${!hasOptOut ? button("Registrar opt-out", "optout", id, "secondary small") : ""}${user.role === "Administrador" ? button("Excluir contato", "delete-contact", id, "danger small") : ""}</div>${ps.length
         ? `<h3 style="margin:22px 0 8px">Contribuições · ${money(total(ps))}</h3>${ps
           .slice(0, 4)
           .map(
@@ -2683,12 +2821,19 @@ export function createCRMController(model) {
     const dueOptions = Array.from({ length: 28 }, (_, i) => i + 1);
     formModal(
       "Formalizar adesão de doador",
-      `<div class="notice green">${esc(c.name)} passará a fazer parte da nossa rede de doadores.</div><div class="notice blue">Esta ação formaliza o plano sem gerar lançamento financeiro antecipado no caixa.</div>${selectField("Modalidade do plano *", "mode", ["Pontual", "Recorrente"], "Recorrente", "", true)}${field("Valor da contribuição (R$) *", "amount", "", "number", 'required min="0.01" max="999999999" step="0.01"')}${selectField("Dia de vencimento mensal *", "due", dueOptions, "10", "Selecione o dia", true)}<small class="muted" id="f-due-help">Disponível entre os dias 1 e 28 para compatibilidade com todos os meses.</small><small class="muted">O comprovante de adesão não representa confirmação de pagamento.</small>`,
+      `<div class="notice green">${esc(c.name)} passará a fazer parte da nossa rede de doadores.</div><div class="notice blue">Esta ação formaliza o plano sem gerar lançamento financeiro antecipado no caixa.</div>${selectField("Modalidade do plano *", "mode", ["Pontual", "Recorrente"], "Recorrente", "", true)}${field("Valor da contribuição (R$) *", "amount", "", "text", 'required inputmode="decimal" maxlength="18" placeholder="0,00"')}${selectField("Dia de vencimento mensal *", "due", dueOptions, "10", "Selecione o dia", true)}<small class="muted" id="f-due-help">Disponível entre os dias 1 e 28 para compatibilidade com todos os meses.</small><small class="muted">O comprovante de adesão não representa confirmação de pagamento.</small>`,
       async (d) => {
         const modalidade = d.mode === "Pontual" ? "Pontual" : "Recorrente";
-        const valor = Number(d.amount);
+        const valor = D.parseCurrencyBRL(d.amount);
         if (!Number.isFinite(valor) || valor <= 0) {
-          throw Error("Informe um valor maior que zero.");
+          const err = Error("Informe um valor maior que zero (ex.: 50,00).");
+          err.field = "amount";
+          throw err;
+        }
+        if (valor > 999999999999.99) {
+          const err = Error("Informe um valor até 999.999.999.999,99.");
+          err.field = "amount";
+          throw err;
         }
         let diaVencimento = null;
         if (modalidade === "Recorrente") {
@@ -2698,7 +2843,9 @@ export function createCRMController(model) {
             rawDue < 1 ||
             rawDue > 28
           ) {
-            throw Error("Escolha o dia de vencimento entre 1 e 28.");
+            const err = Error("Escolha o dia de vencimento entre 1 e 28.");
+            err.field = "due";
+            throw err;
           }
           diaVencimento = rawDue;
         }
@@ -2761,8 +2908,34 @@ export function createCRMController(model) {
       "Confirmar adesão",
     );
     const modeSelect = $f("[name=mode]"),
+      amountField = $f("[name=amount]"),
       dueField = $f("[name=due]"),
       dueHelp = $f("#f-due-help");
+    amountField.oninput = () => {
+      formatWithCursor(amountField, D.sanitizeCurrencyInput, /[\d,]/);
+      if (amountField.getAttribute("aria-invalid")) {
+        const v = D.parseCurrencyBRL(amountField.value);
+        if (Number.isFinite(v) && v > 0 && v <= 999999999999.99) {
+          setFieldError("amount", "");
+        }
+      }
+    };
+    amountField.onblur = () => {
+      const raw = String(amountField.value || "").trim();
+      if (!raw) {
+        setFieldError("amount", "Informe um valor maior que zero (ex.: 50,00).");
+        return;
+      }
+      const v = D.parseCurrencyBRL(raw);
+      if (!Number.isFinite(v) || v <= 0) {
+        setFieldError("amount", "Informe um valor maior que zero (ex.: 50,00).");
+      } else if (v > 999999999999.99) {
+        setFieldError("amount", "Informe um valor até 999.999.999.999,99.");
+      } else {
+        amountField.value = D.formatCurrencyInput(v);
+        setFieldError("amount", "");
+      }
+    };
     dueField.closest(".field").hidden = modeSelect.value !== "Recorrente";
     dueField.required = modeSelect.value === "Recorrente";
     dueField.disabled = modeSelect.value !== "Recorrente";
@@ -2790,7 +2963,7 @@ export function createCRMController(model) {
       : "";
     modal(
       "Comprovante de adesão",
-      `<div class="receipt">${brand()}<div class="eyebrow">Cuidar, contribuir, transformar</div><h2>Compromisso de contribuição</h2><p>${esc(c.name)} · ${esc(c.type || "PF")}${c.document ? " · " + esc(c.document) : ""}</p><p>${esc(c.email || c.phone || "Sem contato informado")}</p><strong class="amount">${money(c.plan.amount)}</strong><dl class="details"><div><dt>Modalidade</dt><dd>${esc(c.plan.mode)}</dd></div><div><dt>Adesão</dt><dd>${monthLabel(c.plan.since)}</dd></div><div><dt>Vencimento</dt><dd>${c.plan.due ? "Todo dia " + c.plan.due : "Contribuição única"}</dd></div><div><dt>Situação</dt><dd>${esc(c.plan.status)}</dd></div></dl><p>Obrigado por caminhar com a Luz da Esperança.</p><small>Aviso legal: este termo de adesão institucional não comprova liquidação financeira de doação.</small>${integrityNote}</div>`,
+      `<div class="receipt">${brand()}<div class="eyebrow">Cuidar, contribuir, transformar</div><h2>Compromisso de contribuição</h2><p>${esc(c.name)} · ${esc(c.type || "PF")}${c.document ? " · " + esc(D.formatDocument(c.document, c.type)) : ""}</p><p>${esc(c.email || D.formatPhone(c.phone) || "Sem contato informado")}</p><strong class="amount">${money(c.plan.amount)}</strong><dl class="details"><div><dt>Modalidade</dt><dd>${esc(c.plan.mode)}</dd></div><div><dt>Adesão</dt><dd>${monthLabel(c.plan.since)}</dd></div><div><dt>Vencimento</dt><dd>${c.plan.due ? "Todo dia " + c.plan.due : "Contribuição única"}</dd></div><div><dt>Situação</dt><dd>${esc(c.plan.status)}</dd></div></dl><p>Obrigado por caminhar com a Luz da Esperança.</p><small>Aviso legal: este termo de adesão institucional não comprova liquidação financeira de doação.</small>${integrityNote}</div>`,
       button("Fechar", "close") +
         (canUseServerPdf
           ? button("Imprimir", "print", "", "secondary") +
@@ -3204,21 +3377,48 @@ export function createCRMController(model) {
         state.contacts.filter((c) => c.plan).map((c) => [c.id, c.name]),
         d.contactId,
         "Selecione um doador",
-      )}${field("Valor recebido (R$) *", "amount", d.amount, "number", 'required min="0.01" max="999999999" step="0.01"')}${field("Data do pagamento *", "date", d.date, "date", 'required max="' + D.today() + '"')}${field("Competência mensal *", "period", d.period, "month", "required")}${selectField("Destinação do recurso", "destination", D.DESTINATIONS, d.destination)}<div class="full"><small>Informe o valor que já foi efetivamente recebido, em reais, e a data do pagamento. Este registro gera o recebimento e o recibo da doação.</small></div></div>`,
+      )}${field("Valor recebido (R$) *", "amount", d.amount ? D.formatCurrencyInput(d.amount) || d.amount : "", "text", 'required inputmode="decimal" maxlength="18" placeholder="0,00"')}${field("Data do pagamento *", "date", d.date, "date", 'required max="' + D.today() + '"')}${field("Competência mensal *", "period", d.period, "month", "required")}${selectField("Destinação do recurso", "destination", D.DESTINATIONS, d.destination)}<div class="full"><small>Informe o valor que já foi efetivamente recebido, em reais, e a data do pagamento. Este registro gera o recebimento e o recibo da doação.</small></div></div>`,
       (data) => {
-        if (!data.contactId) throw Error("Selecione um doador.");
-        if (Number(data.amount) <= 0)
-          throw Error("Informe um valor maior que zero.");
-        paymentStepTwo({ ...data, amount: Number(data.amount) });
+        if (!data.contactId) {
+          const err = Error("Selecione um doador.");
+          err.field = "contactId";
+          throw err;
+        }
+        const amount = D.parseCurrencyBRL(data.amount);
+        if (!Number.isFinite(amount) || amount <= 0) {
+          const err = Error("Informe um valor maior que zero (ex.: 50,00).");
+          err.field = "amount";
+          throw err;
+        }
+        paymentStepTwo({ ...data, amount });
       },
       "Continuar",
     );
-    const pick = $f("[name=contactId]");
+    const pick = $f("[name=contactId]"),
+      payAmount = $f("[name=amount]");
+    payAmount.oninput = () => {
+      formatWithCursor(payAmount, D.sanitizeCurrencyInput, /[\d,]/);
+      if (payAmount.getAttribute("aria-invalid")) {
+        const v = D.parseCurrencyBRL(payAmount.value);
+        if (Number.isFinite(v) && v > 0) setFieldError("amount", "");
+      }
+    };
+    payAmount.onblur = () => {
+      const raw = String(payAmount.value || "").trim();
+      const v = D.parseCurrencyBRL(raw);
+      if (!Number.isFinite(v) || v <= 0) {
+        setFieldError("amount", "Informe um valor maior que zero (ex.: 50,00).");
+      } else {
+        payAmount.value = D.formatCurrencyInput(v);
+        setFieldError("amount", "");
+      }
+    };
     pick.required = true;
     pick.onchange = () => {
       const donor = state.contacts.find((c) => c.id === pick.value);
       if (donor) {
-        $f("[name=amount]").value = donor.plan.amount;
+        payAmount.value = D.formatCurrencyInput(donor.plan.amount);
+        setFieldError("amount", "");
         $f("[name=period]").min = donor.plan.since;
         $f("[name=period]").closest(".field").hidden =
           donor.plan.mode === "Pontual";
@@ -3612,7 +3812,7 @@ export function createCRMController(model) {
           current
             .map(
               (c) =>
-                `<label><input type="checkbox" value="${esc(c.id)}" ${chosen.has(c.id) ? "checked" : ""}>${esc(c.name)} <small>${esc(c.plan?.status || "Potencial doador")}${D.enrolled(state, c) ? " · Sócio Inscrito" : ""} · ${esc(c.email || c.phone)}</small></label>`,
+                `<label><input type="checkbox" value="${esc(c.id)}" ${chosen.has(c.id) ? "checked" : ""}>${esc(c.name)} <small>${esc(c.plan?.status || "Potencial doador")}${D.enrolled(state, c) ? " · Sócio Inscrito" : ""} · ${esc(c.email || D.formatPhone(c.phone))}</small></label>`,
             )
             .join("") || empty("Nenhum contato atende aos filtros.");
         results.findAll("input").forEach(

@@ -252,6 +252,7 @@ export function createCRMController(model) {
     serverContacts = null,
     serverFunnel = null,
     serverLists = null,
+    listsDemoMode = false,
     listsLoading = false,
     listsError = null,
     listStatusFilter = "ativa",
@@ -533,9 +534,19 @@ export function createCRMController(model) {
       }
       const data = await res.json().catch(() => ({}));
       listsLoading = false;
-      if (res.ok && Array.isArray(data.lists)) serverLists = data.lists;
-      else if (res.status === 500 && data.error) listsError = data.error;
-      else serverLists = null; // sem banco: mantém as listas locais de demonstração
+      if (res.ok && Array.isArray(data.lists)) {
+        serverLists = data.lists;
+        listsDemoMode = false;
+      } else if (
+        res.status === 503 &&
+        data.code === "DATABASE_NOT_CONFIGURED"
+      ) {
+        // Único caso de modo demonstração: servidor sem banco configurado.
+        listsDemoMode = true;
+        serverLists = null;
+      } else {
+        listsError = data.error || "Não foi possível carregar as listas.";
+      }
     } catch (err) {
       if (reqId !== currentListsReqId) return;
       listsLoading = false;
@@ -2006,10 +2017,10 @@ export function createCRMController(model) {
     );
   }
   function lists() {
-    const onServer = serverLists !== null;
-    // Servidor já filtra por busca/situação; o modo local filtra aqui.
+    const onServer = !listsDemoMode;
+    // Servidor já filtra por busca/situação; o modo demonstração filtra aqui.
     const ls = onServer
-      ? serverLists
+      ? serverLists || []
       : state.lists.filter(
         (l) =>
           !filters.q ||
@@ -2044,7 +2055,7 @@ export function createCRMController(model) {
         button("Nova campanha", "campaign", "", "secondary", "mail") +
         button("Nova lista", "list", "", "", "plus"),
       ) +
-      `<div class="filters"><div class="search">${icon("search")}<input id="search" type="search" aria-label="Buscar listas" placeholder="Buscar uma lista…" value="${esc(filters.q)}"></div>${statusFilter}<span class="toolbar-end muted" style="font-size:11px">${ls.length} listas · ${state.campaigns.length} campanhas realizadas</span></div>${listsError ? `<div class="notice red" role="alert">${esc(listsError)} ${button("Tentar novamente", "retry-lists", "", "secondary small")}</div>` : listsLoading && !onServer ? '<p class="muted" role="status">Carregando listas…</p>' : ""}<div class="lists-grid">${ls.map((l) => `<article class="panel list-card${l.status === "arquivada" ? " archived" : ""}"><div class="flex between"><span class="list-icon">${icon("users")}</span><span class="flex">${l.status === "arquivada" ? badge("Arquivada", "gray") : ""}${badge(l.category, "gold")}</span></div><h2>${esc(l.name)}</h2><p>${esc(l.description)}</p><footer><small>${countText(l)}</small><span class="flex">${cardActions(l)}${button("Abrir lista", "list-detail", l.id, "quiet", "arrow")}</span></footer></article>`).join("") || empty("Nenhuma lista encontrada.")}</div><section class="panel" style="margin-top:26px"><div class="panel-header"><div><h2>Campanhas de relacionamento</h2><p>Mensagens e destinatários registrados na linha do tempo</p></div>${icon("mail")}</div>${state.campaigns.length ? `<div class="table-wrap"><table><thead><tr><th>Assunto</th><th>Destinatários</th><th>Data</th><th></th></tr></thead><tbody>${state.campaigns.map((c) => `<tr><td>${esc(c.subject)}</td><td>${c.contacts.length} contatos</td><td>${time(c.at)}</td><td>${button("Ver mensagem", "campaign-detail", c.id, "quiet")}</td></tr>`).join("")}</tbody></table></div>` : empty("Sua próxima mensagem pode iniciar uma bonita história. Crie uma campanha para começar.")}</section>`
+      `<div class="filters"><div class="search">${icon("search")}<input id="search" type="search" aria-label="Buscar listas" placeholder="Buscar uma lista…" value="${esc(filters.q)}"></div>${statusFilter}<span class="toolbar-end muted" style="font-size:11px">${ls.length} listas · ${state.campaigns.length} campanhas realizadas</span></div>${listsError ? `<div class="notice red" role="alert">${esc(listsError)} ${button("Tentar novamente", "retry-lists", "", "secondary small")}</div>` : listsLoading && onServer && serverLists === null ? '<p class="muted" role="status">Carregando listas…</p>' : ""}<div class="lists-grid">${listsError ? "" : ls.map((l) => `<article class="panel list-card${l.status === "arquivada" ? " archived" : ""}"><div class="flex between"><span class="list-icon">${icon("users")}</span><span class="flex">${l.status === "arquivada" ? badge("Arquivada", "gray") : ""}${badge(l.category, "gold")}</span></div><h2>${esc(l.name)}</h2><p>${esc(l.description)}</p><footer><small>${countText(l)}</small><span class="flex">${cardActions(l)}${button("Abrir lista", "list-detail", l.id, "quiet", "arrow")}</span></footer></article>`).join("") || (listsLoading && serverLists === null && onServer ? "" : empty("Nenhuma lista encontrada."))}</div><section class="panel" style="margin-top:26px"><div class="panel-header"><div><h2>Campanhas de relacionamento</h2><p>Mensagens e destinatários registrados na linha do tempo</p></div>${icon("mail")}</div>${state.campaigns.length ? `<div class="table-wrap"><table><thead><tr><th>Assunto</th><th>Destinatários</th><th>Data</th><th></th></tr></thead><tbody>${state.campaigns.map((c) => `<tr><td>${esc(c.subject)}</td><td>${c.contacts.length} contatos</td><td>${time(c.at)}</td><td>${button("Ver mensagem", "campaign-detail", c.id, "quiet")}</td></tr>`).join("")}</tbody></table></div>` : empty("Sua próxima mensagem pode iniciar uma bonita história. Crie uma campanha para começar.")}</section>`
     );
   }
   function paymentTable(ps, compact = false) {
@@ -3571,17 +3582,17 @@ export function createCRMController(model) {
     );
   }
   function listForm(id = "") {
-    const onServer = serverLists !== null;
+    const onServer = !listsDemoMode;
     const l = onServer
       ? serverListById(id)
       : state.lists.find((l) => l.id === id);
     formModal(
       l ? "Editar lista" : "Uma nova rede de conexões",
-      `${field("Nome da lista *", "name", l?.name || "", "text", `required maxlength="${onServer ? 180 : 120}"`)}${field("Categoria dos contatos *", "category", l?.category || "", "text", `required maxlength="${onServer ? 100 : 80}"`)}<div class="field"><label for="f-description">Descrição da lista</label><textarea id="f-description" name="description" maxlength="${onServer ? 2000 : 1500}">${esc(l?.description || "")}</textarea></div>`,
+      `${field("Nome da lista *", "name", l?.name || "", "text", `required maxlength="${onServer ? 180 : 120}"`)}${onServer ? field("Categoria dos contatos", "category", l?.category || "", "text", 'maxlength="100" placeholder="Sem categoria"') : field("Categoria dos contatos *", "category", l?.category || "", "text", 'required maxlength="80"')}<div class="field"><label for="f-description">Descrição da lista</label><textarea id="f-description" name="description" maxlength="${onServer ? 2000 : 1500}">${esc(l?.description || "")}</textarea></div>`,
       async (d) => {
-        if (!d.name.trim() || !d.category.trim())
-          throw Error("Informe nome e categoria.");
         if (onServer) {
+          // Categoria em branco assume "Sem categoria" no servidor (PB-022).
+          if (!d.name.trim()) throw Error("Informe o nome da lista.");
           const saved = await saveServerList(l?.id || "", {
             name: d.name,
             category: d.category,
@@ -3593,6 +3604,8 @@ export function createCRMController(model) {
           toast(l ? "Lista atualizada." : "Lista criada.");
           return;
         }
+        if (!d.name.trim() || !d.category.trim())
+          throw Error("Informe nome e categoria.");
         if (l) Object.assign(l, d);
         else
           state.lists.unshift({ ...d, id: D.uid(), contacts: [], imports: [] });
@@ -3612,6 +3625,17 @@ export function createCRMController(model) {
     );
   }
   function listDetail(id) {
+    if (!listsDemoMode) {
+      const sl = serverListById(id);
+      if (!sl) throw Error("Lista não encontrada. Atualize a página.");
+      modal(
+        esc(sl.name),
+        `<p class="muted" style="margin-bottom:12px">${esc(sl.description)}</p><div class="flex" style="flex-wrap:wrap;margin-bottom:16px">${badge(sl.category, "gold")}${sl.status === "arquivada" ? badge("Arquivada", "gray") : ""}<span class="muted">${sl.contactCount} ${sl.contactCount === 1 ? "contato vinculado" : "contatos vinculados"}</span>${button("Editar lista", "list", sl.id, "quiet small", "edit")}</div><p class="notice">A consulta de contatos vinculados, a importação e as campanhas desta lista chegam nas próximas entregas (PB-023 e issues #76, #77 e #78).</p>`,
+        "",
+        true,
+      );
+      return;
+    }
     const l = state.lists.find((l) => l.id === id);
     modal(
       esc(l.name),

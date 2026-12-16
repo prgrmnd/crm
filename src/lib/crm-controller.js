@@ -257,6 +257,7 @@ export function createCRMController(model) {
     listsError = null,
     listStatusFilter = "ativa",
     currentListsReqId = 0,
+    currentListDetailReqId = 0,
     funnelLoading = false,
     funnelError = null,
     currentFunnelReqId = 0,
@@ -722,6 +723,7 @@ export function createCRMController(model) {
     serverLists = null;
     listsError = null;
     currentListsReqId++;
+    currentListDetailReqId++;
     funnelLoading = false;
     funnelError = null;
     currentFunnelReqId++;
@@ -2455,6 +2457,7 @@ export function createCRMController(model) {
   function closeModal() {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
+    currentListDetailReqId++;
     const m = $("#modal");
     if (m.open) m.close();
     m.markup = "";
@@ -3627,7 +3630,6 @@ export function createCRMController(model) {
   // PB-023: detalhe persistido da lista — membros vigentes, filtros internos e
   // resumo do último lote importado, com desvinculação auditada no servidor.
   let listDetailFilters = { q: "", funnel: "" };
-  let currentListDetailReqId = 0;
   async function serverListDetail(id, keepFilters = false) {
     if (!keepFilters) listDetailFilters = { q: "", funnel: "" };
     const reqId = ++currentListDetailReqId;
@@ -3646,13 +3648,19 @@ export function createCRMController(model) {
       data = await res.json().catch(() => ({}));
       if (!res.ok) throw Error(data.error || "Não foi possível abrir a lista.");
     } catch (err) {
-      if (reqId === currentListDetailReqId) toast(err.message, "error");
+      if (user && reqId === currentListDetailReqId) toast(err.message, "error");
       return;
     }
-    if (reqId !== currentListDetailReqId) return;
+    if (!user || reqId !== currentListDetailReqId) return;
     renderServerListDetail(data);
   }
   function renderServerListDetail({ list: l, members = [], totalMembers = 0, lastImport = null }) {
+    // Mantém o card do catálogo coerente com o detalhe (ex.: outro operador já desvinculou).
+    const cached = serverListById(l.id);
+    if (cached && cached.contactCount !== l.contactCount) {
+      cached.contactCount = l.contactCount;
+      if (page === "lists") render();
+    }
     const filtered = Boolean(listDetailFilters.q || listDetailFilters.funnel);
     const importStatus = {
       pendente: "Aguardando processamento",
@@ -3671,7 +3679,7 @@ export function createCRMController(model) {
       : `<p class="muted" style="margin-top:18px">Nenhum lote importado para esta lista.</p>`;
     modal(
       esc(l.name),
-      `<p class="muted" style="margin-bottom:12px">${esc(l.description)}</p><div class="flex" style="flex-wrap:wrap;margin-bottom:16px">${badge(l.category, "gold")}${l.status === "arquivada" ? badge("Arquivada", "gray") : ""}<span class="muted">${l.contactCount} ${l.contactCount === 1 ? "contato vinculado" : "contatos vinculados"}</span>${button("Editar lista", "list", l.id, "quiet small", "edit")}</div><form class="filters" id="list-detail-filters" data-list-id="${esc(l.id)}"><div class="search">${icon("search")}<input name="q" type="search" aria-label="Buscar contatos da lista" placeholder="Buscar por nome ou e-mail…" value="${esc(listDetailFilters.q)}"></div><select name="funnel" aria-label="Filtrar por funil"><option value="">Todos os funis</option>${["Inbound", "Outbound"].map((f) => `<option${f === listDetailFilters.funnel ? " selected" : ""}>${f}</option>`).join("")}</select><button class="button secondary small" type="submit">Filtrar</button></form>${members.length ? `<div class="table-wrap"><table><thead><tr><th>Contato</th><th>Origem</th><th>Na lista desde</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${totalMembers > members.length ? `<p class="muted">Exibindo ${members.length} de ${totalMembers} contatos. Refine a busca.</p>` : ""}` : empty(filtered ? "Nenhum contato encontrado para estes filtros." : "Esta lista ainda não tem contatos vinculados.")}${importBlock}`,
+      `<p class="muted" style="margin-bottom:12px">${esc(l.description)}</p><div class="flex" style="flex-wrap:wrap;margin-bottom:16px">${badge(l.category, "gold")}${l.status === "arquivada" ? badge("Arquivada", "gray") : ""}<span class="muted">${l.contactCount} ${l.contactCount === 1 ? "contato vinculado" : "contatos vinculados"}</span>${button("Editar lista", "list", l.id, "quiet small", "edit")}</div><form class="filters" id="list-detail-filters" data-list-id="${esc(l.id)}"><div class="search">${icon("search")}<input name="q" type="search" aria-label="Buscar contatos da lista" placeholder="Buscar por nome ou e-mail…" value="${esc(listDetailFilters.q)}"></div><select name="funnel" aria-label="Filtrar por funil"><option value="">Todos os funis</option>${["Inbound", "Outbound"].map((f) => `<option${f === listDetailFilters.funnel ? " selected" : ""}>${f}</option>`).join("")}</select><button class="btn secondary small" type="submit">Filtrar</button></form>${members.length ? `<div class="table-wrap"><table><thead><tr><th>Contato</th><th>Origem</th><th>Na lista desde</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${totalMembers > members.length ? `<p class="muted">Exibindo ${members.length} de ${totalMembers} contatos. Refine a busca.</p>` : ""}` : empty(filtered ? "Nenhum contato encontrado para estes filtros." : "Esta lista ainda não tem contatos vinculados.")}${importBlock}`,
       "",
       true,
     );
@@ -3680,8 +3688,8 @@ export function createCRMController(model) {
       form.onsubmit = (e) => {
         e.preventDefault();
         listDetailFilters = {
-          q: String(form.elements.q.value || "").trim(),
-          funnel: form.elements.funnel.value,
+          q: String($('[name="q"]', form).value || "").trim(),
+          funnel: $('[name="funnel"]', form).value,
         };
         serverListDetail(l.id, true);
       };
@@ -5269,10 +5277,12 @@ export function createCRMController(model) {
   $("#modal").on("cancel", () => {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
+    currentListDetailReqId++;
   });
   $("#modal").on("close", () => {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
+    currentListDetailReqId++;
     if (!$("#modal").open && user && ["contacts", "donors"].includes(page))
       render();
   });

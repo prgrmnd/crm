@@ -7,6 +7,7 @@ import {
   verificarTentativaRecuperacao,
 } from "@/lib/rate-limit.ts";
 import { recordAuditEvent } from "@/lib/audit-service.ts";
+import { dispatchPasswordRecoveryEmail } from "@/lib/email-provider.ts";
 import { getTrustedClientIp } from "@/lib/request-security.ts";
 
 const MENSAGEM_NEUTRA = "Se o e-mail estiver cadastrado, você receberá as instruções.";
@@ -112,10 +113,16 @@ export async function POST(request: NextRequest) {
           );
         });
 
-        // Simulação do envio de e-mail em desenvolvimento
-        if (process.env.NODE_ENV === "development") {
-          console.log(`[DEV E-MAIL] Recuperação para: ${email} | Token (link): ${token}`);
-        }
+        // Envio real via adaptador configurável (INFRA-01). Falhas do provedor
+        // não podem vazar HTTP 500 diferenciável nem expor token/link em logs.
+        await dispatchPasswordRecoveryEmail({
+          recipientEmail: email,
+          recipientName: usuario.nome,
+          token,
+          ttlMinutes: Math.round(TTL_TOKEN_MS / 60_000),
+          correlationId,
+          requestUrl: request.url,
+        });
       }
     }
 

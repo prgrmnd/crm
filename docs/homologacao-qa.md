@@ -249,52 +249,52 @@ Antes de iniciar a homologação funcional, certifique-se de que o ambiente loca
 
 #### `CT-04.01` — Funil de Captação Kanban, Lista e Concorrência (`PB-012`)
 Validar movimentação nas 4 etapas oficiais, navegação mobile/teclado e conflito de edição simultânea por dois operadores.
-- [ ] **PASSOU**
+- [x] **PASSOU**
 - [ ] **FALHOU**
 - [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- **Observação / Issue:** #86 — Execução manual em 15–16/12/2026, Chrome. Quadro/Lista, filtros positivos/vazios, limpeza, janela estreita, Tab/Enter e percurso nas quatro etapas conferidos. Concorrência QA/UX preservou a alteração QA após tentativa com estado antigo; texto do aviso ficou encoberto e não foi capturado por extenso. Janela estreita no desktop, sem aparelho móvel físico. Ocorrência de histórico imediato em #155. [Relatório e evidências](./qa-86/relatorio.md#ct-0401--quadro-lista-movimentação-e-concorrência).
 
 #### `CT-04.02` — Movimentação Atômica e Evento Único via Outbox (`PB-013`)
 Confirmar gravação de histórico e ausência de duplicidade de evento ao confirmar duas vezes.
 - [ ] **PASSOU**
-- [ ] **FALHOU**
+- [x] **FALHOU**
 - [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- **Observação / Issue:** #86 — Anotação exigida e confirmação repetida testada funcionalmente. Ficha exibiu histórico vazio imediatamente após salvar, recuperado com atualização/reabertura (#155). Uma movimentação visível após a repetição, sem comprovação de evento Outbox único/atomicidade: auditoria Admin vazia. [Relatório e limites](./qa-86/relatorio.md#ct-0402--anotação-repetição-histórico-e-evento-único).
 
 #### `CT-04.03` — Funil de Perdas, Saída da Cadência e Cancelamento de Envios (`PB-014`, `PB-015`)
 Validar preservação da última etapa de captação, obrigatoriedade de texto em *Outros* e cancelamento de mensagens agendadas.
 - [ ] **PASSOU**
 - [ ] **FALHOU**
-- [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- [x] **BLOQUEADO**
+- **Observação / Issue:** #86 — Saída e motivo Outros com texto obrigatório, cinco etapas de perdas, última etapa e histórico preservados. Bloqueado para cancelamento de mensagens: não havia agendamentos identificados/preparados. [Relatório e dependência](./qa-86/relatorio.md#ct-0403--perdas-última-etapa-e-cancelamento).
 
 #### `CT-04.04` — Retomada Agendada e Retorno à Cadência (`PB-016`, `PB-017`)
 Exigir data futura em *Retomada agendada* (sem envio automático) e confirmar retorno sem reativar e-mails cancelados.
 - [ ] **PASSOU**
 - [ ] **FALHOU**
-- [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- [x] **BLOQUEADO**
+- **Observação / Issue:** #86 — Data vazia/passada recusadas, agendamento futuro em 17/12 preservado e retorno à etapa anterior confirmado. Ausência de envio automático e não reativação de mensagens canceladas não comprovadas por falta de massa/consulta. [Relatório e dependência](./qa-86/relatorio.md#ct-0404--agendamento-e-retorno-à-captação).
 
 #### `CT-05.01` — Consulta de Doadores e Tag Dinâmica Sócio Inscrito (`PB-018`)
 Verificar que contato convertido sem pagamento aparece como *Sócio Inscrito* (inclusive se Suspenso) e antigo doador não aparece.
 - [ ] **PASSOU**
 - [ ] **FALHOU**
-- [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- [x] **BLOQUEADO**
+- **Observação / Issue:** #86 — Sócio Inscrito observado em adesão sem recebimento, Ativa e Suspensa; filtro Suspenso funcional. Condição de doador com pagamento anterior e remoção da tag no primeiro recebimento não testadas por falta de massa. [Relatório e dependência](./qa-86/relatorio.md#ct-0501--sócio-inscrito-e-consulta-de-doadores).
 
 #### `CT-05.02` — Conversão/Adesão sem Receita Fictícia e Comprovante PDF (`PB-019`, `PB-020`)
 Validar vencimento `1-28`, ausência de lançamento no caixa e aviso expresso no PDF de que *adesão não comprova pagamento*.
 - [ ] **PASSOU**
-- [ ] **FALHOU**
+- [x] **FALHOU**
 - [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- **Observação / Issue:** #86 — Pontual R$25 e Recorrente R$50/dia28 registrados; zero e vencimento ausente recusados; opções visuais 1–28 e recebido R$0 após adesões. PDF baixado com dados/data válidos e aviso de não comprovar pagamento. Prévia exibe Invalid Date (#156). Limite1 apenas inspecionado; sem auditoria interna do caixa/storage. [Relatório e evidências](./qa-86/relatorio.md#ct-0502--adesão-vencimento-receita-e-pdf).
 
 #### `CT-05.03` — Ciclo de Status e Intervalos de Suspensão sem Sobreposição (`PB-021`)
 Tentar cadastrar duas suspensões com datas sobrepostas (deve bloquear via constraint GiST) e validar preservação de débitos anteriores.
 - [ ] **PASSOU**
 - [ ] **FALHOU**
-- [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- [x] **BLOQUEADO**
+- **Observação / Issue:** #86 — Suspensão 16–30/12 persistida, tentativa 20–31/12 recusada por sobreposição e fim anterior ao início recusado. Suspenso manteve Sócio Inscrito. Sem massa com débitos anteriores/competências agendadas para provar preservação/inativação financeira; GiST não inspecionado diretamente. [Relatório e dependência](./qa-86/relatorio.md#ct-0503--suspensões-e-integridade-temporalfinanceira).
 
 #### `QA-02.2` — Planilha Modelo Oficial e Massa de Estresse de 10.000 Linhas (`PB-025` / `WBS 6.5` / MUST)
 Criar o arquivo modelo oficial CSV/XLSX para download na tela de importação e preparar planilhas de estresse (até 10.000 linhas misturando registros válidos, inválidos e duplicados) para homologação da Sprint 3.
@@ -436,3 +436,4 @@ Executar junto com `LT-01`, `UX-01` e `DEVs` a regressão ponta a ponta dos 12 m
 - [ ] **FALHOU**
 - [ ] **BLOQUEADO**
 - **Observação / Issue:** `—`
+

@@ -253,6 +253,28 @@ testWithDatabase('[PB-063] versões congeladas e destinatários nominais impedem
     `UPDATE campanha_destinatarios SET status = 'bloqueado_opt_out', motivo_bloqueio = 'opt_out' WHERE id = $1`,
     [dest1.id],
   );
+  // Status final (bloqueado_opt_out / enviado) não pode regredir para pendente
+  await rejeita(
+    client,
+    () =>
+      client.query(
+        `UPDATE campanha_destinatarios SET status = 'pendente', motivo_bloqueio = NULL WHERE id = $1`,
+        [dest1.id],
+      ),
+    '55000',
+  );
+  const {
+    rows: [dest2],
+  } = await client.query(
+    `SELECT id FROM campanha_destinatarios WHERE versao_id = $1 AND contato_id = $2`,
+    [v1.id, c2.id],
+  );
+  await client.query(`UPDATE campanha_destinatarios SET status = 'enviado' WHERE id = $1`, [dest2.id]);
+  await rejeita(
+    client,
+    () => client.query(`UPDATE campanha_destinatarios SET status = 'pendente' WHERE id = $1`, [dest2.id]),
+    '55000',
+  );
   await rejeita(
     client,
     () =>
@@ -306,6 +328,23 @@ testWithDatabase('[PB-063] versões congeladas e destinatários nominais impedem
      WHERE id = $1`,
     [v2.id, f.usuario, sha256('c1')],
   );
+
+  // Versão cancelada ainda como rascunho (congelada_em NULL) também não pode ser reaberta
+  const {
+    rows: [v3],
+  } = await client.query(
+    `INSERT INTO campanha_versoes
+       (campanha_id, numero_versao, assunto, corpo, status, hash_conteudo, criada_por)
+     VALUES ($1, 3, 'Newsletter v3', 'Corpo v3', 'rascunho', $2, $3)
+     RETURNING id`,
+    [campanha.id, sha256('v3'), f.usuario],
+  );
+  await client.query(`UPDATE campanha_versoes SET status = 'cancelada' WHERE id = $1`, [v3.id]);
+  await rejeita(
+    client,
+    () => client.query(`UPDATE campanha_versoes SET status = 'rascunho' WHERE id = $1`, [v3.id]),
+    '55000',
+  );
 });
 
 testWithDatabase('[PB-063] agendas recorrentes validam fuso IANA, unicidade vigente e ocorrências', async (client) => {
@@ -336,7 +375,7 @@ testWithDatabase('[PB-063] agendas recorrentes validam fuso IANA, unicidade vige
     () =>
       client.query(
         `INSERT INTO campanha_agendas
-           (campanha_id, versao_id, modo, fuso_horario, frequencia, dia_semana, ordinal_mensal,
+           (campanha_id, versao_id, tipo_agenda, fuso_horario, frequencia, dia_semana, ordinal_mensal,
             horario_local, status, proxima_execucao_em, criada_por)
          VALUES ($1, $2, 'recorrente', 'America/Sao_Paulo', 'mensal', 2, 'ultima',
                  '09:00', 'ativa', CURRENT_TIMESTAMP + interval '1 day', $3)`,
@@ -354,27 +393,64 @@ testWithDatabase('[PB-063] agendas recorrentes validam fuso IANA, unicidade vige
     [versaoRascunho.id, f.usuario, sha256('dest')],
   );
 
-  // Rejeita fuso horário numérico (+03:00), horário inválido e mensal sem ordinal
+  // Rejeita offsets e nomes não-IANA pela CHECK constraint
+  for (const fusoInvalido of ['-03:00', '+03:00', 'UTC+3', 'GMT-3', 'Etc/GMT+3']) {
+    await rejeita(
+      client,
+      () =>
+        client.query(
+          `INSERT INTO campanha_agendas
+             (campanha_id, versao_id, tipo_agenda, fuso_horario, frequencia, dia_semana,
+              horario_local, status, proxima_execucao_em, criada_por)
+           VALUES ($1, $2, 'recorrente', $3, 'semanal', 2,
+                   '09:00', 'ativa', CURRENT_TIMESTAMP + interval '1 day', $4)`,
+          [campanha.id, versaoRascunho.id, fusoInvalido, f.usuario],
+        ),
+      '23514',
+      'campanha_agendas_fuso_iana_valido',
+    );
+  }
+
+  // Rejeita fuso sintaticamente semelhante a IANA mas inexistente em pg_timezone_names (ERRCODE 22023)
   await rejeita(
     client,
     () =>
       client.query(
         `INSERT INTO campanha_agendas
-           (campanha_id, versao_id, modo, fuso_horario, frequencia, dia_semana,
+           (campanha_id, versao_id, tipo_agenda, fuso_horario, frequencia, dia_semana,
             horario_local, status, proxima_execucao_em, criada_por)
-         VALUES ($1, $2, 'recorrente', '+03:00', 'semanal', 2,
+         VALUES ($1, $2, 'recorrente', 'America/Inexistente', 'semanal', 2,
                  '09:00', 'ativa', CURRENT_TIMESTAMP + interval '1 day', $3)`,
         [campanha.id, versaoRascunho.id, f.usuario],
       ),
-    '23514',
-    'campanha_agendas_fuso_iana_valido',
+    '22023',
   );
+
+  // Rejeita horario_local inválido
+  for (const horarioInvalido of ['25:00', '9:00', '09:60']) {
+    await rejeita(
+      client,
+      () =>
+        client.query(
+          `INSERT INTO campanha_agendas
+             (campanha_id, versao_id, tipo_agenda, frequencia, dia_semana,
+              horario_local, status, proxima_execucao_em, criada_por)
+           VALUES ($1, $2, 'recorrente', 'semanal', 2,
+                   $3, 'ativa', CURRENT_TIMESTAMP + interval '1 day', $4)`,
+          [campanha.id, versaoRascunho.id, horarioInvalido, f.usuario],
+        ),
+      '23514',
+      'campanha_agendas_horario_local_valido',
+    );
+  }
+
+  // Rejeita recorrência mensal sem ordinal_mensal
   await rejeita(
     client,
     () =>
       client.query(
         `INSERT INTO campanha_agendas
-           (campanha_id, versao_id, modo, frequencia, dia_semana,
+           (campanha_id, versao_id, tipo_agenda, frequencia, dia_semana,
             horario_local, status, proxima_execucao_em, criada_por)
          VALUES ($1, $2, 'recorrente', 'mensal', 2,
                  '09:00', 'ativa', CURRENT_TIMESTAMP + interval '1 day', $3)`,
@@ -389,7 +465,7 @@ testWithDatabase('[PB-063] agendas recorrentes validam fuso IANA, unicidade vige
     rows: [agenda],
   } = await client.query(
     `INSERT INTO campanha_agendas
-       (campanha_id, versao_id, modo, frequencia, dia_semana, ordinal_mensal,
+       (campanha_id, versao_id, tipo_agenda, frequencia, dia_semana, ordinal_mensal,
         horario_local, status, proxima_execucao_em, criada_por)
      VALUES ($1, $2, 'recorrente', 'mensal', 2, 'ultima',
              '09:00', 'ativa', '2026-12-29T12:00:00Z', $3)
@@ -397,6 +473,7 @@ testWithDatabase('[PB-063] agendas recorrentes validam fuso IANA, unicidade vige
     [campanha.id, versaoRascunho.id, f.usuario],
   );
   assert.equal(agenda.fuso_horario, 'America/Sao_Paulo');
+  assert.equal(agenda.tipo_agenda, 'recorrente');
 
   // Segunda agenda ativa para a mesma campanha é bloqueada
   await rejeita(
@@ -404,7 +481,7 @@ testWithDatabase('[PB-063] agendas recorrentes validam fuso IANA, unicidade vige
     () =>
       client.query(
         `INSERT INTO campanha_agendas
-           (campanha_id, versao_id, modo, frequencia, dia_semana,
+           (campanha_id, versao_id, tipo_agenda, frequencia, dia_semana,
             horario_local, status, proxima_execucao_em, criada_por)
          VALUES ($1, $2, 'recorrente', 'semanal', 1,
                  '10:00', 'ativa', '2026-12-28T13:00:00Z', $3)`,
@@ -483,6 +560,23 @@ testWithDatabase('[PB-063] agendas recorrentes validam fuso IANA, unicidade vige
     () => client.query(`UPDATE campanha_agendas SET status = 'ativa', cancelada_em = NULL, pausada_em = NULL WHERE id = $1`, [agenda.id]),
     '55000',
   );
+
+  // Não pode ativar agenda para versão congelada porém já substituída
+  await client.query(`UPDATE campanha_versoes SET status = 'substituida' WHERE id = $1`, [versaoRascunho.id]);
+  await rejeita(
+    client,
+    () =>
+      client.query(
+        `INSERT INTO campanha_agendas
+           (campanha_id, versao_id, tipo_agenda, frequencia, dia_semana,
+            horario_local, status, proxima_execucao_em, criada_por)
+         VALUES ($1, $2, 'recorrente', 'semanal', 1,
+                 '10:00', 'ativa', '2026-12-28T13:00:00Z', $3)`,
+        [campanha.id, versaoRascunho.id, f.usuario],
+      ),
+    '55000',
+  );
+
   await rejeita(client, () => client.query(`DELETE FROM campanha_agendas WHERE id = $1`, [agenda.id]), '55000');
   await rejeita(client, () => client.query(`TRUNCATE campanha_agendas CASCADE`), '55000');
 });

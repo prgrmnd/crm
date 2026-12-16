@@ -5,6 +5,8 @@ import {
   classifyCampaignRecipient,
   hashCampaignContent,
   hashCampaignRecipients,
+  parseBlockedByReason,
+  summarizeBlockedByReason,
 } from "../src/lib/campaign-service.ts";
 
 const NOW = new Date("2026-12-12T12:00:00.000Z");
@@ -109,6 +111,18 @@ describe("Issue #78: regra única de elegibilidade de campanha", () => {
     });
   });
 
+  test("preferência descadastrada com vigente_ate futuro continua vigente", () => {
+    assert.deepEqual(
+      classify(
+        "maria@example.org",
+        preference("descadastrado", {
+          vigenteAte: "2027-01-01T00:00:00.000Z",
+        }),
+      ),
+      { eligible: false, reason: CAMPAIGN_BLOCK_REASONS.OPT_OUT },
+    );
+  });
+
   test("situação de preferência desconhecida é tratada como ausente", () => {
     assert.deepEqual(
       classifyCampaignRecipient(
@@ -138,6 +152,68 @@ describe("Issue #78: regra única de elegibilidade de campanha", () => {
         reason: CAMPAIGN_BLOCK_REASONS.CONTATO_INDISPONIVEL,
       },
     );
+  });
+
+  test("resumo por motivo consolida todos os bloqueios do conjunto", () => {
+    const recipients = [
+      {
+        contactId: "11111111-1111-4111-8111-111111111111",
+        nome: "Elegível",
+        email: "elegivel@example.org",
+        available: true,
+        preference: null,
+        eligible: true,
+        reason: null,
+      },
+      {
+        contactId: "22222222-2222-4222-8222-222222222222",
+        nome: "Opt-out",
+        email: "optout@example.org",
+        available: true,
+        preference: null,
+        eligible: false,
+        reason: CAMPAIGN_BLOCK_REASONS.OPT_OUT,
+      },
+      {
+        contactId: "33333333-3333-4333-8333-333333333333",
+        nome: "Sem e-mail",
+        email: null,
+        available: true,
+        preference: null,
+        eligible: false,
+        reason: CAMPAIGN_BLOCK_REASONS.EMAIL_AUSENTE,
+      },
+      {
+        contactId: "44444444-4444-4444-8444-444444444444",
+        nome: "Outro opt-out",
+        email: "outro@example.org",
+        available: true,
+        preference: null,
+        eligible: false,
+        reason: CAMPAIGN_BLOCK_REASONS.OPT_OUT,
+      },
+    ];
+
+    assert.deepEqual(summarizeBlockedByReason(recipients), {
+      opt_out: 2,
+      email_ausente: 1,
+      email_invalido: 0,
+      contato_indisponivel: 0,
+      preferencia_ausente: 0,
+    });
+  });
+
+  test("resumo persistido é validado na leitura", () => {
+    assert.deepEqual(parseBlockedByReason({ opt_out: 2 }), {
+      opt_out: 2,
+      email_ausente: 0,
+      email_invalido: 0,
+      contato_indisponivel: 0,
+      preferencia_ausente: 0,
+    });
+    assert.equal(parseBlockedByReason({ motivo_desconhecido: 1 }), null);
+    assert.equal(parseBlockedByReason({ opt_out: "2" }), null);
+    assert.equal(parseBlockedByReason(null), null);
   });
 
   test("hash de conteúdo é estável e ignora espaços externos", () => {

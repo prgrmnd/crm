@@ -440,14 +440,14 @@ export async function getListDetail(
   const [links, totalMembers, lastImport] = await Promise.all([
     db.listaContatoVinculo.findMany({
       where,
-      orderBy: [{ contato: { nome: "asc" } }, { criadoEm: "asc" }],
+      orderBy: [{ contato: { nome: "asc" } }, { criadoEm: "asc" }, { id: "asc" }],
       take: MEMBERS_LIMIT,
       include: { contato: { include: { origem: true } } },
     }),
     db.listaContatoVinculo.count({ where }),
     db.importacaoContato.findFirst({
       where: { listaId: id },
-      orderBy: { criadoEm: "desc" },
+      orderBy: [{ criadoEm: "desc" }, { id: "desc" }],
       include: {
         linhas: {
           where: { status: { in: ["duplicado", "invalido"] } },

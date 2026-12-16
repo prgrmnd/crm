@@ -314,7 +314,7 @@ async function loadListRecipients(
   now: Date = new Date(),
 ): Promise<CampaignRecipient[]> {
   const rows = await client.listaContatoVinculo.findMany({
-    where: { listaId: listId },
+    where: { listaId: listId, removidoEm: null },
     include: {
       contato: {
         include: {

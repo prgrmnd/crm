@@ -66,6 +66,7 @@ describe(
     let sequence = 0;
     const createdActorIds: string[] = [];
     const createdContactIds: string[] = [];
+    const createdListIds: string[] = [];
     const createdVinculoIds: string[] = [];
 
     before(async () => {
@@ -86,13 +87,25 @@ describe(
       etapaId = etapa.id;
     });
 
-    // Campanhas, prévias, destinatários, respostas e eventos são append-only;
-    // a limpeza remove apenas o que é mutável e preserva o histórico gerado.
+    // Listas, vínculos, campanhas, prévias, destinatários, respostas e eventos
+    // são append-only; a limpeza encerra vínculos/arquiva listas, faz
+    // soft-delete dos contatos e preserva o histórico gerado.
     after(async () => {
       try {
         if (createdVinculoIds.length > 0) {
-          await prisma.listaContatoVinculo.deleteMany({
-            where: { id: { in: createdVinculoIds } },
+          await prisma.listaContatoVinculo.updateMany({
+            where: { id: { in: createdVinculoIds }, removidoEm: null },
+            data: { removidoEm: new Date(), removidoPorId: ownerId },
+          });
+        }
+        if (createdListIds.length > 0) {
+          await prisma.listaContato.updateMany({
+            where: { id: { in: createdListIds }, situacao: "ativa" },
+            data: {
+              situacao: "arquivada",
+              arquivadaEm: new Date(),
+              arquivadaPorId: ownerId,
+            },
           });
         }
         if (createdContactIds.length > 0) {
@@ -164,13 +177,15 @@ describe(
     }
 
     async function createList(label: string) {
-      return prisma.listaContato.create({
+      const list = await prisma.listaContato.create({
         data: {
           nome: `Lista ${label} ${BATCH}`,
           categoria: "Teste #78",
           criadoPorId: ownerId,
         },
       });
+      createdListIds.push(list.id);
+      return list;
     }
 
     async function addToList(listId: string, contactId: string) {
@@ -536,8 +551,13 @@ describe(
           email: `${BATCH}-alterado-${randomUUID().slice(0, 4)}@luz.example`,
         },
       });
-      await prisma.listaContatoVinculo.deleteMany({
-        where: { listaId: list.id, contatoId: eligible.id },
+      await prisma.listaContatoVinculo.updateMany({
+        where: {
+          listaId: list.id,
+          contatoId: eligible.id,
+          removidoEm: null,
+        },
+        data: { removidoEm: new Date(), removidoPorId: ownerId },
       });
 
       const detail = await requestCampaign(campaign.id);

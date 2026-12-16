@@ -361,3 +361,191 @@ export async function updateContactList(
   const counts = await countActiveMembers(tx, [id]);
   return toContactList(row, counts.get(id) ?? 0);
 }
+
+export interface ListMember {
+  contactId: string;
+  name: string;
+  email: string;
+  phone: string;
+  origin: string;
+  funnel: "Inbound" | "Outbound";
+  linkedAt: string;
+}
+
+export interface ImportSummary {
+  id: string;
+  status: string;
+  createdAt: string;
+  finishedAt: string | null;
+  totalLines: number | null;
+  imported: number;
+  duplicates: number;
+  invalid: number;
+  /** Primeiras linhas descartadas (duplicadas/inválidas) para conferência. */
+  discarded: { line: number; status: string; reason: string }[];
+}
+
+export interface ListDetail {
+  list: ContactList;
+  members: ListMember[];
+  totalMembers: number;
+  lastImport: ImportSummary | null;
+}
+
+export interface MemberFilters {
+  q?: string | null;
+  origin?: string | null;
+  funnel?: string | null;
+}
+
+const MEMBERS_LIMIT = 500;
+const DISCARDED_LIMIT = 50;
+
+/**
+ * Detalhe da lista (PB-023): membros vigentes com filtros internos e resumo do
+ * último lote importado. Contatos excluídos logicamente não aparecem.
+ */
+export async function getListDetail(
+  db: Prisma.TransactionClient,
+  id: string,
+  filters: MemberFilters = {},
+): Promise<ListDetail> {
+  const list = await getContactList(db, id);
+
+  const contato: Prisma.ContatoWhereInput = { excluidoEm: null };
+  const q = typeof filters.q === "string" ? filters.q.trim() : "";
+  if (q) {
+    contato.OR = [
+      { nome: { contains: q, mode: "insensitive" } },
+      { email: { contains: q, mode: "insensitive" } },
+    ];
+  }
+  const origin =
+    typeof filters.origin === "string" ? filters.origin.trim() : "";
+  if (origin)
+    contato.origem = { nome: { equals: origin, mode: "insensitive" } };
+  const funnel =
+    typeof filters.funnel === "string" ? filters.funnel.trim() : "";
+  if (funnel === "Inbound" || funnel === "Outbound") {
+    contato.classificacao = funnel.toLowerCase();
+  } else if (funnel) {
+    contato.id = { in: [] };
+  }
+
+  const where: Prisma.ListaContatoVinculoWhereInput = {
+    listaId: id,
+    removidoEm: null,
+    contato,
+  };
+  const [links, totalMembers, lastImport] = await Promise.all([
+    db.listaContatoVinculo.findMany({
+      where,
+      orderBy: [{ contato: { nome: "asc" } }, { criadoEm: "asc" }],
+      take: MEMBERS_LIMIT,
+      include: { contato: { include: { origem: true } } },
+    }),
+    db.listaContatoVinculo.count({ where }),
+    db.importacaoContato.findFirst({
+      where: { listaId: id },
+      orderBy: { criadoEm: "desc" },
+      include: {
+        linhas: {
+          where: { status: { in: ["duplicado", "invalido"] } },
+          orderBy: { numeroLinha: "asc" },
+          take: DISCARDED_LIMIT,
+          select: { numeroLinha: true, status: true, motivo: true },
+        },
+      },
+    }),
+  ]);
+
+  return {
+    list,
+    totalMembers,
+    members: links.map((link) => ({
+      contactId: link.contatoId,
+      name: link.contato.nome,
+      email: link.contato.email ?? "",
+      phone: link.contato.telefone ?? "",
+      origin: link.contato.origem?.nome ?? "",
+      funnel:
+        link.contato.classificacao === "outbound" ? "Outbound" : "Inbound",
+      linkedAt: link.criadoEm.toISOString(),
+    })),
+    lastImport: lastImport
+      ? {
+          id: lastImport.id,
+          status: lastImport.status,
+          createdAt: lastImport.criadoEm.toISOString(),
+          finishedAt: lastImport.concluidoEm?.toISOString() ?? null,
+          totalLines: lastImport.totalLinhas,
+          imported: lastImport.importados,
+          duplicates: lastImport.duplicados,
+          invalid: lastImport.invalidos,
+          discarded: lastImport.linhas.map((row) => ({
+            line: row.numeroLinha,
+            status: row.status,
+            reason: row.motivo ?? "",
+          })),
+        }
+      : null,
+  };
+}
+
+/**
+ * Desvincula um contato da lista (PB-023): encerra apenas o vínculo vigente
+ * (removido_em), preservando o cadastro e o histórico do contato, e registra a
+ * operação na auditoria. Retorna a lista com o contador já atualizado.
+ */
+export async function unlinkContactFromList(
+  tx: Prisma.TransactionClient,
+  actor: AuthenticatedUser,
+  listId: string,
+  contactId: string,
+  correlationId: string,
+): Promise<ContactList> {
+  if (!isValidUuid(listId)) throw invalidListId();
+  if (!isValidUuid(contactId)) {
+    throw new ListServiceError(
+      400,
+      "Identificador de contato inválido.",
+      "INVALID_CONTACT_ID",
+    );
+  }
+  const list = await tx.listaContato.findUnique({ where: { id: listId } });
+  if (!list) {
+    throw new ListServiceError(404, "Lista não encontrada.", "LIST_NOT_FOUND");
+  }
+
+  const removedAt = new Date();
+  // Condição removido_em IS NULL torna a operação segura sob cliques concorrentes.
+  const result = await tx.listaContatoVinculo.updateMany({
+    where: { listaId: listId, contatoId: contactId, removidoEm: null },
+    data: { removidoEm: removedAt, removidoPorId: actor.id },
+  });
+  if (result.count === 0) {
+    throw new ListServiceError(
+      404,
+      "Este contato não faz parte da lista.",
+      "LINK_NOT_FOUND",
+    );
+  }
+
+  await recordAuditEvent(
+    {
+      actorType: "usuario",
+      actorId: actor.id,
+      contactId,
+      action: "lista.contato_desvinculado",
+      entityType: "ListaContato",
+      entityId: listId,
+      correlationId,
+      before: { lista: list.nome, vinculado: true },
+      after: { lista: list.nome, vinculado: false },
+    },
+    tx,
+  );
+
+  const counts = await countActiveMembers(tx, [listId]);
+  return toContactList(list, counts.get(listId) ?? 0);
+}

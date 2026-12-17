@@ -138,6 +138,7 @@ model Usuario {
   campanhaVersoesCriadas  CampanhaVersao[]      @relation("CampanhaVersaoCriadaPor")
   campanhaVersoesCongeladas CampanhaVersao[]    @relation("CampanhaVersaoCongeladaPor")
   campanhaAgendasCriadas  CampanhaAgenda[]
+  enviosSolicitados       Envio[]
   @@index([criadoPorId], map: "usuarios_criado_por_idx")
   @@map("usuarios")
 }
@@ -246,6 +247,7 @@ model Contato {
   listasVinculos          ListaContatoVinculo[]
   importacaoLinhas        ImportacaoLinha[]
   campanhaDestinatarios   CampanhaDestinatario[]
+  envios                  Envio[]
 
   @@index([responsavelId, dataCadastro], map: "contatos_responsavel_data_cadastro_idx")
   @@index([origemId, classificacao], map: "contatos_origem_classificacao_idx")
@@ -330,6 +332,7 @@ model EventoDominio {
   contato           Contato?    @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   ator              Usuario?    @relation(fields: [atorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   mensagem          CaixaSaida?
+  envios            Envio[]
 
   @@index([agregadoTipo, agregadoId, criadoEm], map: "eventos_dominio_agregado_idx")
   @@index([contatoId, criadoEm(sort: Desc)], map: "eventos_dominio_contato_idx")
@@ -543,6 +546,7 @@ model Recibo {
   instituicao      Instituicao   @relation(fields: [instituicaoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "recibos_instituicao_id_fkey")
   arquivo          ArquivoAnexo? @relation("ReciboArquivo", fields: [arquivoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "recibos_arquivo_id_fkey")
   emitidoPor       Usuario       @relation(fields: [emitidoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "recibos_emitido_por_fkey")
+  envios           Envio[]
 
   @@index([instituicaoId], map: "recibos_instituicao_idx")
   @@index([emitidoPorId], map: "recibos_emitido_por_idx")
@@ -703,6 +707,7 @@ model Campanha {
   destinatarios       CampanhaDestinatario[]
   agendas             CampanhaAgenda[]
   ocorrencias         CampanhaOcorrencia[]
+  envios              Envio[]
 
   @@index([listaId, criadoEm(sort: Desc)], map: "campanhas_lista_criado_em_idx")
   @@index([criadaPorId], map: "campanhas_criada_por_idx")
@@ -736,6 +741,7 @@ model CampanhaVersao {
   destinatarios      CampanhaDestinatario[]
   agendas            CampanhaAgenda[]
   ocorrencias        CampanhaOcorrencia[]
+  envios             Envio[]
 
   @@unique([campanhaId, numeroVersao], map: "campanha_versoes_campanha_numero_unico")
   @@index([campanhaId, numeroVersao(sort: Desc)], map: "campanha_versoes_campanha_versao_idx")
@@ -762,6 +768,7 @@ model CampanhaDestinatario {
   campanha       Campanha        @relation(fields: [campanhaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   versao         CampanhaVersao? @relation(fields: [versaoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   contato        Contato         @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  envios         Envio[]
 
   @@index([campanhaId, status], map: "campanha_destinatarios_campanha_status_idx")
   @@index([contatoId], map: "campanha_destinatarios_contato_idx")
@@ -826,9 +833,127 @@ model CampanhaOcorrencia {
   agenda           CampanhaAgenda @relation(fields: [agendaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   campanha         Campanha       @relation(fields: [campanhaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   versao           CampanhaVersao @relation(fields: [versaoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  envios           Envio[]
 
   @@unique([agendaId, agendadaPara], map: "campanha_ocorrencias_agenda_instante_unico")
   @@index([campanhaId, agendadaPara(sort: Desc)], map: "campanha_ocorrencias_campanha_agendada_idx")
   @@index([versaoId], map: "campanha_ocorrencias_versao_idx")
   @@map("campanha_ocorrencias")
+}
+
+// PB-065: hub central unificado de envios por destinatário. O índice único parcial
+// "envios_provedor_mensagem_unica" (provedor, mensagem_provedor_id) WHERE
+// provedor IS NOT NULL AND mensagem_provedor_id IS NOT NULL fica na migration.
+model Envio {
+  id                     String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm               DateTime              @default(now()) @map("criado_em") @db.Timestamptz(6)
+  atualizadoEm           DateTime              @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  // campanha | automacao | recibo | transacional | manual
+  origemTipo             String                @map("origem_tipo") @db.VarChar(30)
+  canal                  String                @default("email") @db.VarChar(15)
+  contatoId              String?               @map("contato_id") @db.Uuid
+  campanhaId             String?               @map("campanha_id") @db.Uuid
+  versaoId               String?               @map("versao_id") @db.Uuid
+  ocorrenciaId           String?               @map("ocorrencia_id") @db.Uuid
+  campanhaDestinatarioId String?               @map("campanha_destinatario_id") @db.Uuid
+  reciboId               String?               @map("recibo_id") @db.Uuid
+  eventoDominioId        String?               @map("evento_dominio_id") @db.Uuid
+  solicitadoPorId        String?               @map("solicitado_por") @db.Uuid
+  // Trigger normaliza lower(trim(email_destino)).
+  emailDestino           String                @map("email_destino") @db.VarChar(254)
+  nomeDestino            String?               @map("nome_destino") @db.VarChar(180)
+  assunto                String                @db.VarChar(180)
+  hashConteudo           String?               @map("hash_conteudo") @db.Char(64)
+  // pendente | aceito | entregue | bloqueado | falha
+  estado                 String                @default("pendente") @db.VarChar(20)
+  provedor               String?               @db.VarChar(40)
+  mensagemProvedorId     String?               @map("mensagem_provedor_id") @db.VarChar(255)
+  chaveIdempotencia      String?               @unique(map: "envios_chave_idempotencia_unica") @map("chave_idempotencia") @db.VarChar(200)
+  motivoBloqueio         String?               @map("motivo_bloqueio") @db.VarChar(60)
+  motivoFalha            String?               @map("motivo_falha") @db.VarChar(1000)
+  codigoErroProvedor     String?               @map("codigo_erro_provedor") @db.VarChar(80)
+  totalTentativas        Int                   @default(0) @map("total_tentativas")
+  aceitoEm               DateTime?             @map("aceito_em") @db.Timestamptz(6)
+  entregueEm             DateTime?             @map("entregue_em") @db.Timestamptz(6)
+  bloqueadoEm            DateTime?             @map("bloqueado_em") @db.Timestamptz(6)
+  falhouEm               DateTime?             @map("falhou_em") @db.Timestamptz(6)
+  ultimaTentativaEm      DateTime?             @map("ultima_tentativa_em") @db.Timestamptz(6)
+  contato                Contato?              @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  campanha               Campanha?             @relation(fields: [campanhaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  versao                 CampanhaVersao?       @relation(fields: [versaoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  ocorrencia             CampanhaOcorrencia?   @relation(fields: [ocorrenciaId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  campanhaDestinatario   CampanhaDestinatario? @relation(fields: [campanhaDestinatarioId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  recibo                 Recibo?               @relation(fields: [reciboId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  eventoDominio          EventoDominio?        @relation(fields: [eventoDominioId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  solicitadoPor          Usuario?              @relation(fields: [solicitadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "envios_solicitado_por_fkey")
+  tentativas             EnvioTentativa[]
+  webhooks               EnvioWebhook[]
+
+  @@index([criadoEm(sort: Desc), id(sort: Desc)], map: "envios_historico_consolidado_idx")
+  @@index([estado, criadoEm(sort: Desc)], map: "envios_estado_criado_em_idx")
+  @@index([origemTipo, criadoEm(sort: Desc)], map: "envios_origem_criado_em_idx")
+  @@index([contatoId, criadoEm(sort: Desc)], map: "envios_contato_auditoria_idx")
+  @@index([emailDestino, criadoEm(sort: Desc)], map: "envios_email_destino_auditoria_idx")
+  @@index([campanhaId, criadoEm(sort: Desc)], map: "envios_campanha_criado_em_idx")
+  @@index([ocorrenciaId, estado], map: "envios_ocorrencia_estado_idx")
+  @@index([versaoId], map: "envios_versao_idx")
+  @@index([campanhaDestinatarioId], map: "envios_campanha_destinatario_idx")
+  @@index([reciboId], map: "envios_recibo_idx")
+  @@index([eventoDominioId], map: "envios_evento_dominio_idx")
+  @@index([solicitadoPorId], map: "envios_solicitado_por_idx")
+  @@map("envios")
+}
+
+// PB-065: trilha imutável (append-only) de tentativas de disparo por envio.
+model EnvioTentativa {
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm           DateTime  @default(now()) @map("criado_em") @db.Timestamptz(6)
+  envioId            String    @map("envio_id") @db.Uuid
+  numeroTentativa    Int       @map("numero_tentativa")
+  // aceito | bloqueado | falha_transitoria | falha
+  resultado          String    @db.VarChar(20)
+  provedor           String?   @db.VarChar(40)
+  mensagemProvedorId String?   @map("mensagem_provedor_id") @db.VarChar(255)
+  codigoErro         String?   @map("codigo_erro") @db.VarChar(80)
+  detalhe            String?   @db.VarChar(1000)
+  metadados          Json      @default("{}") @db.JsonB
+  duracaoMs          Int?      @map("duracao_ms")
+  proximaTentativaEm DateTime? @map("proxima_tentativa_em") @db.Timestamptz(6)
+  envio              Envio     @relation(fields: [envioId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([envioId, numeroTentativa], map: "envio_tentativas_envio_numero_unico")
+  @@index([resultado, criadoEm(sort: Desc)], map: "envio_tentativas_resultado_criado_em_idx")
+  @@map("envio_tentativas")
+}
+
+// PB-065: registro idempotente de webhooks de e-mail. O índice único parcial
+// "envio_webhooks_provedor_evento_unico" (provedor, evento_provedor_id)
+// WHERE evento_provedor_id IS NOT NULL fica exclusivamente na migration.
+model EnvioWebhook {
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm              DateTime  @default(now()) @map("criado_em") @db.Timestamptz(6)
+  atualizadoEm          DateTime  @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  provedor              String    @db.VarChar(40)
+  chaveDeduplicacao     String    @map("chave_deduplicacao") @db.VarChar(255)
+  eventoProvedorId      String?   @map("evento_provedor_id") @db.VarChar(255)
+  tipoEvento            String    @map("tipo_evento") @db.VarChar(80)
+  // aceito | entregue | bloqueado | falha
+  estadoMapeado         String?   @map("estado_mapeado") @db.VarChar(20)
+  envioId               String?   @map("envio_id") @db.Uuid
+  mensagemProvedorId    String?   @map("mensagem_provedor_id") @db.VarChar(255)
+  emailDestinatario     String?   @map("email_destinatario") @db.VarChar(254)
+  ocorridoEm            DateTime? @map("ocorrido_em") @db.Timestamptz(6)
+  payload               Json      @default("{}") @db.JsonB
+  // recebido | aplicado | ignorado | erro
+  situacaoProcessamento String    @default("recebido") @map("situacao_processamento") @db.VarChar(20)
+  processadoEm          DateTime? @map("processado_em") @db.Timestamptz(6)
+  erroProcessamento     String?   @map("erro_processamento") @db.VarChar(1000)
+  envio                 Envio?    @relation(fields: [envioId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([provedor, chaveDeduplicacao], map: "envio_webhooks_chave_deduplicacao_unica")
+  @@index([envioId, criadoEm(sort: Desc)], map: "envio_webhooks_envio_criado_em_idx")
+  @@index([provedor, mensagemProvedorId], map: "envio_webhooks_provedor_mensagem_idx")
+  @@index([emailDestinatario, criadoEm(sort: Desc)], map: "envio_webhooks_email_criado_em_idx")
+  @@index([situacaoProcessamento, criadoEm(sort: Desc)], map: "envio_webhooks_situacao_criado_em_idx")
+  @@map("envio_webhooks")
 }

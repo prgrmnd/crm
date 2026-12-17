@@ -258,6 +258,29 @@ export function createCRMController(model) {
     listStatusFilter = "ativa",
     currentListsReqId = 0,
     currentListDetailReqId = 0,
+    messageHistoryItems = null,
+    messageHistoryTotals = {
+      total: 0,
+      pendente: 0,
+      aceito: 0,
+      entregue: 0,
+      bloqueado: 0,
+      falha: 0,
+    },
+    messageHistoryPagination = { page: 1, pageSize: 20, total: 0, totalPages: 1 },
+    messageHistorySender = null,
+    messageHistoryFilters = {
+      origin: "",
+      channel: "",
+      status: "",
+      dateFrom: "",
+      dateTo: "",
+    },
+    messageHistoryDemoMode = false,
+    messageHistoryLoading = false,
+    messageHistoryError = null,
+    currentMessageHistoryReqId = 0,
+    currentMessageDetailReqId = 0,
     funnelLoading = false,
     funnelError = null,
     currentFunnelReqId = 0,
@@ -576,6 +599,161 @@ export function createCRMController(model) {
   function serverListById(id) {
     return serverLists?.find((l) => l.id === id) || null;
   }
+  // PB-032: histórico consolidado de mensagens persistido no PostgreSQL
+  // (campanhas, réguas, recibos e envios manuais; sem recuperação de senha PB-002).
+  async function fetchServerMessageHistory() {
+    if (!user || typeof fetch !== "function") return;
+    const reqId = ++currentMessageHistoryReqId;
+    messageHistoryLoading = true;
+    messageHistoryError = null;
+    if (page === "emails" && emailTab === "history") render();
+    try {
+      const params = new URLSearchParams({
+        page: String(messageHistoryPagination.page || 1),
+        pageSize: String(messageHistoryPagination.pageSize || 20),
+      });
+      if (filters.q) params.set("q", filters.q);
+      if (messageHistoryFilters.origin)
+        params.set("origin", messageHistoryFilters.origin);
+      if (messageHistoryFilters.channel)
+        params.set("channel", messageHistoryFilters.channel);
+      if (messageHistoryFilters.status)
+        params.set("status", messageHistoryFilters.status);
+      if (messageHistoryFilters.dateFrom)
+        params.set("dateFrom", messageHistoryFilters.dateFrom);
+      if (messageHistoryFilters.dateTo)
+        params.set("dateTo", messageHistoryFilters.dateTo);
+
+      const res = await fetch(`/api/messages/history?${params.toString()}`, {
+        cache: "no-store",
+      });
+      if (reqId !== currentMessageHistoryReqId) return;
+      if (res.status === 401) {
+        messageHistoryLoading = false;
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (reqId !== currentMessageHistoryReqId) return;
+      messageHistoryLoading = false;
+      if (res.ok && Array.isArray(data.items)) {
+        messageHistoryItems = data.items;
+        messageHistoryTotals = data.totals || {
+          total: 0,
+          pendente: 0,
+          aceito: 0,
+          entregue: 0,
+          bloqueado: 0,
+          falha: 0,
+        };
+        messageHistoryPagination = data.pagination || {
+          page: 1,
+          pageSize: 20,
+          total: data.items.length,
+          totalPages: 1,
+        };
+        messageHistorySender = data.sender || null;
+        messageHistoryDemoMode = false;
+        messageHistoryError = null;
+      } else if (
+        res.status === 503 &&
+        data.code === "DATABASE_NOT_CONFIGURED"
+      ) {
+        messageHistoryDemoMode = true;
+        messageHistoryItems = null;
+        messageHistoryError = null;
+      } else {
+        messageHistoryError =
+          data.error ||
+          "Não foi possível carregar o histórico consolidado de mensagens.";
+      }
+    } catch (err) {
+      if (reqId !== currentMessageHistoryReqId) return;
+      messageHistoryLoading = false;
+      messageHistoryError =
+        err.message ||
+        "Não foi possível carregar o histórico consolidado de mensagens.";
+    }
+    if (page === "emails" && emailTab === "history") render();
+  }
+  async function openServerMessageDetail(id) {
+    if (!user || typeof fetch !== "function") return;
+    const reqId = ++currentMessageDetailReqId;
+    try {
+      const res = await fetch(
+        `/api/messages/history/${encodeURIComponent(id)}`,
+        { cache: "no-store" },
+      );
+      if (reqId !== currentMessageDetailReqId) return;
+      if (res.status === 401) {
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (reqId !== currentMessageDetailReqId) return;
+      if (!res.ok || !data.item) {
+        throw Error(
+          data.error || "Não foi possível carregar os detalhes do envio.",
+        );
+      }
+      const item = data.item;
+      const attemptLabel = {
+        aceito: "Aceito pelo provedor",
+        bloqueado: "Bloqueado",
+        falha_transitoria: "Falha transitória",
+        falha: "Falha definitiva",
+      };
+      const webhookLabel = {
+        recebido: "Recebido",
+        aplicado: "Aplicado",
+        ignorado: "Ignorado",
+        erro: "Erro",
+      };
+      const statusTone =
+        item.status === "falha" || item.status === "bloqueado"
+          ? "red"
+          : item.status === "pendente" || item.status === "aceito"
+            ? "gold"
+            : "";
+      const recipientText = item.recipientName
+        ? `${item.recipientName} (${item.recipientEmail})`
+        : item.recipientEmail;
+      const senderText = item.senderEmail
+        ? `${item.senderName} <${item.senderEmail}>`
+        : item.senderName;
+      modal(
+        "Detalhes do envio",
+        `<h3>${esc(item.subject)}</h3>
+        <p class="automation-subject">${badge(item.statusLabel, statusTone)} ${badge(item.channelLabel, "gray")} ${badge(item.originLabel, "gold")}</p>
+        <dl class="details">
+          <div><dt>Data e hora</dt><dd>${time(item.sentAt)}</dd></div>
+          <div><dt>Canal</dt><dd>${esc(item.channelLabel)}</dd></div>
+          <div><dt>Origem</dt><dd>${esc(item.originLabel)}${item.originDetail ? " · " + esc(item.originDetail) : ""}</dd></div>
+          <div><dt>Remetente</dt><dd>${esc(senderText)}</dd></div>
+          <div><dt>Solicitante</dt><dd>${esc(item.requestedByName)}</dd></div>
+          <div><dt>Destinatário</dt><dd>${esc(recipientText)}</dd></div>
+          <div><dt>Provedor</dt><dd>${esc(item.provider || "—")}</dd></div>
+          <div><dt>Tentativas</dt><dd>${item.totalAttempts}</dd></div>
+          ${item.acceptedAt ? `<div><dt>Aceito em</dt><dd>${time(item.acceptedAt)}</dd></div>` : ""}
+          ${item.deliveredAt ? `<div><dt>Entregue em</dt><dd>${time(item.deliveredAt)}</dd></div>` : ""}
+          ${item.blockedAt ? `<div><dt>Bloqueado em</dt><dd>${time(item.blockedAt)}</dd></div>` : ""}
+          ${item.failedAt ? `<div><dt>Falhou em</dt><dd>${time(item.failedAt)}</dd></div>` : ""}
+        </dl>
+        ${item.blockReason ? `<p class="notice red">Motivo do bloqueio: ${esc(item.blockReason)}</p>` : ""}
+        ${item.failureReason ? `<p class="notice red">Motivo da falha: ${esc(item.failureReason)}${item.providerErrorCode ? " (" + esc(item.providerErrorCode) + ")" : ""}</p>` : ""}
+        <h3 class="automation-subject">Tentativas de envio</h3>
+        ${item.attempts?.length ? `<div class="timeline">${item.attempts.map((a) => `<article class="event"><h3>Tentativa ${a.attemptNumber} · ${esc(attemptLabel[a.result] || a.result)}</h3><p>${esc(a.detail || (a.provider ? "Provedor: " + a.provider : "Sem detalhes adicionais"))}</p><small>${time(a.createdAt)}${a.errorCode ? " · Código " + esc(a.errorCode) : ""}${a.durationMs != null ? " · " + a.durationMs + " ms" : ""}</small></article>`).join("")}</div>` : empty("Nenhuma tentativa registrada para este envio.")}
+        <h3 class="automation-subject">Eventos de webhook</h3>
+        ${item.webhooks?.length ? `<div class="timeline">${item.webhooks.map((w) => `<article class="event"><h3>${esc(w.eventType)} · ${esc(webhookLabel[w.processingStatus] || w.processingStatus)}</h3><p>${esc(w.provider)}${w.mappedStatus ? " · " + esc(w.mappedStatus) : ""}${w.processingError ? " · " + esc(w.processingError) : ""}</p><small>${time(w.occurredAt || w.createdAt)}</small></article>`).join("")}</div>` : empty("Nenhum webhook recebido para este envio.")}`,
+        button("Fechar", "close"),
+        true,
+      );
+    } catch (err) {
+      if (user && reqId === currentMessageDetailReqId) {
+        toast(err.message, "error");
+      }
+    }
+  }
   function funnelContact(id) {
     return serverFunnel?.find((c) => c.id === id) || findContactById(id);
   }
@@ -724,6 +902,29 @@ export function createCRMController(model) {
     listsError = null;
     currentListsReqId++;
     currentListDetailReqId++;
+    messageHistoryItems = null;
+    messageHistoryTotals = {
+      total: 0,
+      pendente: 0,
+      aceito: 0,
+      entregue: 0,
+      bloqueado: 0,
+      falha: 0,
+    };
+    messageHistoryPagination = { page: 1, pageSize: 20, total: 0, totalPages: 1 };
+    messageHistorySender = null;
+    messageHistoryFilters = {
+      origin: "",
+      channel: "",
+      status: "",
+      dateFrom: "",
+      dateTo: "",
+    };
+    messageHistoryDemoMode = false;
+    messageHistoryLoading = false;
+    messageHistoryError = null;
+    currentMessageHistoryReqId++;
+    currentMessageDetailReqId++;
     funnelLoading = false;
     funnelError = null;
     currentFunnelReqId++;
@@ -789,6 +990,9 @@ export function createCRMController(model) {
       fetchServerLists();
     } else if (page === "losses") {
       fetchServerLosses();
+    } else if (page === "emails" && emailTab === "history") {
+      messageHistoryPagination.page = 1;
+      fetchServerMessageHistory();
     }
     render();
     if (typeof window !== "undefined") window.scrollTo(0, 0);
@@ -1165,7 +1369,7 @@ export function createCRMController(model) {
         "Escreva para a sua rede, programe recorrências e acompanhe as automações.",
         button("Novo e-mail", "email-new", "", "", "plus"),
       ) +
-      `<div class="tabs email-tabs" aria-label="Áreas de e-mail">${tabs.map(([id, label]) => `<button class="tab ${emailTab === id ? "active" : ""}" data-action="email-tab" data-id="${id}" aria-pressed="${emailTab === id}">${label}</button>`).join("")}</div><p class="notice email-simulation">Os envios são simulados. Agendamentos executam enquanto o sistema está aberto ou ao reabrir. Períodos perdidos de recorrência não geram disparos acumulados.</p>${emailTab === "automations" ? emailAutomationsSection() : emailTab === "history" ? emailHistoryHTML() : emailMessagesHTML()}`
+      `<div class="tabs email-tabs" aria-label="Áreas de e-mail">${tabs.map(([id, label]) => `<button class="tab ${emailTab === id ? "active" : ""}" data-action="email-tab" data-id="${id}" aria-pressed="${emailTab === id}">${label}</button>`).join("")}</div>${emailTab !== "history" || messageHistoryDemoMode ? '<p class="notice email-simulation">Os envios são simulados. Agendamentos executam enquanto o sistema está aberto ou ao reabrir. Períodos perdidos de recorrência não geram disparos acumulados.</p>' : ""}${emailTab === "automations" ? emailAutomationsSection() : emailTab === "history" ? emailHistoryHTML() : emailMessagesHTML()}`
     );
   }
   function emailMessagesHTML() {
@@ -1421,7 +1625,7 @@ export function createCRMController(model) {
       true,
     );
   }
-  function emailHistoryHTML() {
+  function localEmailHistoryHTML() {
     const entries = [
       ...state.mailingRuns.map((r) => ({
         subject: r.subject,
@@ -1476,6 +1680,119 @@ export function createCRMController(model) {
       )
       .sort((a, b) => b.at.localeCompare(a.at));
     return `<div class="filters"><div class="search">${icon("search")}<input id="search" type="search" aria-label="Buscar histórico de e-mails" placeholder="Buscar mensagem ou destinatário…" value="${esc(filters.q)}"></div>${select("status", Object.entries(automationStatus), filters.status, "Todos os resultados")}</div><section class="panel">${entries.length ? `<div class="table-wrap"><table><thead><tr><th>Mensagem / regra</th><th>Tipo</th><th>Data</th><th>Resultado</th><th></th></tr></thead><tbody>${entries.map((r) => `<tr><td>${esc(r.subject)}<small class="automation-meta">${esc(r.detail)}</small></td><td>${r.type}</td><td>${time(r.at)}</td><td>${badge(automationStatus[r.status], r.status === "blocked" || r.status === "failed" ? "red" : "")}</td><td>${button("Detalhes", r.action, r.id, "quiet small")}</td></tr>`).join("")}</tbody></table></div>` : empty("Nenhum registro de e-mail encontrado.")}</section>`;
+  }
+  function emailHistoryHTML() {
+    if (messageHistoryDemoMode || typeof fetch !== "function") {
+      return localEmailHistoryHTML();
+    }
+
+    const totals = messageHistoryTotals || {
+      total: 0,
+      pendente: 0,
+      aceito: 0,
+      entregue: 0,
+      bloqueado: 0,
+      falha: 0,
+    };
+    const pagination = messageHistoryPagination || {
+      page: 1,
+      pageSize: 20,
+      total: 0,
+      totalPages: 1,
+    };
+    const items = messageHistoryItems || [];
+    const hasActiveFilter = Boolean(
+      filters.q ||
+        messageHistoryFilters.origin ||
+        messageHistoryFilters.channel ||
+        messageHistoryFilters.status ||
+        messageHistoryFilters.dateFrom ||
+        messageHistoryFilters.dateTo,
+    );
+    const originOptions = [
+      ["campanha", "Campanhas"],
+      ["automacao", "Réguas automáticas"],
+      ["recibo", "Recibos"],
+      ["manual", "Envios manuais"],
+    ];
+    const channelOptions = [["email", "E-mail"]];
+    const statusOptions = [
+      ["pendente", "Pendente"],
+      ["aceito", "Aceito"],
+      ["entregue", "Entregue"],
+      ["bloqueado", "Bloqueado"],
+      ["falha", "Falha"],
+    ];
+    const statusTone = (status) =>
+      status === "falha" || status === "bloqueado"
+        ? "red"
+        : status === "pendente" || status === "aceito"
+          ? "gold"
+          : "";
+    const senderCaption = messageHistorySender
+      ? ` · Remetente padrão: ${esc(messageHistorySender.name)}${messageHistorySender.email ? " (" + esc(messageHistorySender.email) + ")" : ""}`
+      : "";
+
+    const metricsHTML = `<div class="metrics message-history-metrics" aria-label="Totalizadores de entrega">
+      ${metric("Total consolidado", totals.total, "Envios no recorte filtrado", "mail")}
+      ${metric("Entregues", totals.entregue, "Confirmados pelo provedor", "check")}
+      ${metric("Aceitos", totals.aceito, "Em processamento no provedor", "clock", true)}
+      ${metric("Pendentes", totals.pendente, "Aguardando disparo", "clock", true)}
+      ${metric("Bloqueados", totals.bloqueado, "Opt-out ou inelegível", "shield", true)}
+      ${metric("Falhas", totals.falha, "Erros ou bounces", "close", true)}
+    </div>`;
+
+    const filtersBarHTML = `<div class="filters">
+      <div class="search">${icon("search")}<input id="search" type="search" aria-label="Buscar histórico consolidado de mensagens" placeholder="Buscar assunto, destinatário ou código…" value="${esc(filters.q)}"></div>
+      ${select("historyOrigin", originOptions, messageHistoryFilters.origin, "Todas as origens")}
+      ${select("historyChannel", channelOptions, messageHistoryFilters.channel, "Todos os canais")}
+      ${select("historyStatus", statusOptions, messageHistoryFilters.status, "Todas as situações")}
+      <input type="date" name="historyDateFrom" value="${esc(messageHistoryFilters.dateFrom)}" aria-label="Data inicial">
+      <input type="date" name="historyDateTo" value="${esc(messageHistoryFilters.dateTo)}" aria-label="Data final">
+      ${hasActiveFilter ? button("Limpar filtros", "clear-message-history", "", "quiet") : ""}
+    </div>
+    <p class="muted message-history-note">Histórico operacional consolidado de campanhas, réguas automáticas, recibos e envios manuais. Mensagens de recuperação de senha são excluídas por segurança${senderCaption}.</p>`;
+
+    let bodyHTML = "";
+    if (messageHistoryError) {
+      bodyHTML = `<div class="notice red" role="alert" style="margin:20px;display:flex;align-items:center;justify-content:space-between"><span><strong>Erro ao carregar histórico:</strong> ${esc(messageHistoryError)}</span>${button("Tentar novamente", "retry-message-history", "", "secondary small")}</div>`;
+    } else if (messageHistoryLoading && messageHistoryItems === null) {
+      bodyHTML = `<div class="contacts-loading" aria-live="polite" style="padding:48px;text-align:center"><div class="empty">${icon("clock")}Carregando histórico consolidado de envios…</div></div>`;
+    } else if (!items.length) {
+      bodyHTML = empty(
+        hasActiveFilter
+          ? "Nenhum envio encontrado para os filtros informados."
+          : "Nenhum envio operacional registrado até o momento.",
+      );
+    } else {
+      const rowsHTML = items
+        .map((item) => {
+          const recipient = item.recipientName
+            ? `${item.recipientName} · ${item.recipientEmail}`
+            : item.recipientEmail;
+          const sender = `${item.senderName}${item.senderEmail ? " (" + item.senderEmail + ")" : ""}`;
+          return `<tr>
+            <td>${time(item.sentAt)}${item.deliveredAt ? `<small class="automation-meta">Entregue: ${time(item.deliveredAt)}</small>` : ""}</td>
+            <td>${badge(item.channelLabel, "gray")}</td>
+            <td><strong>${esc(item.subject)}</strong><small class="automation-meta">${esc(recipient)}</small></td>
+            <td><strong>${esc(item.originLabel)}</strong>${item.originDetail ? ` · <span class="muted">${esc(item.originDetail)}</span>` : ""}<small class="automation-meta">Remetente: ${esc(sender)} · Solicitado por ${esc(item.requestedByName)}</small></td>
+            <td>${badge(item.statusLabel, statusTone(item.status))}<small class="automation-meta">${item.totalAttempts} ${item.totalAttempts === 1 ? "tentativa" : "tentativas"}</small></td>
+            <td>${button("Detalhes", "message-history-detail", item.id, "quiet small")}</td>
+          </tr>`;
+        })
+        .join("");
+
+      bodyHTML = `<div class="table-wrap"><table><thead><tr><th>Data/hora</th><th>Canal</th><th>Assunto / Destinatário</th><th>Remetente / Origem</th><th>Entrega</th><th></th></tr></thead><tbody>${rowsHTML}</tbody></table></div>
+      <div class="flex between" style="padding:16px 22px;border-top:1px solid var(--line)">
+        <small>${pagination.total} ${pagination.total === 1 ? "envio" : "envios"} · Página ${pagination.page} de ${pagination.totalPages}</small>
+        <div class="flex">
+          <button class="btn secondary small" data-action="message-history-prev" ${pagination.page <= 1 ? "disabled" : ""}>Anterior</button>
+          <button class="btn secondary small" data-action="message-history-next" ${pagination.page >= pagination.totalPages ? "disabled" : ""}>Próxima</button>
+        </div>
+      </div>`;
+    }
+
+    return `${metricsHTML}${filtersBarHTML}<section class="panel">${bodyHTML}</section>`;
   }
   function emailAutomationsSection() {
     D.ensureAutomations(state);
@@ -2393,18 +2710,50 @@ export function createCRMController(model) {
         if (isContactsListingPage()) fetchServerContacts();
         if (page === "funnel") fetchServerFunnel();
         if (page === "lists") fetchServerLists();
+        if (
+          page === "emails" &&
+          emailTab === "history" &&
+          !messageHistoryDemoMode
+        ) {
+          messageHistoryPagination.page = 1;
+          fetchServerMessageHistory();
+        }
         const pos = e.target.selectionStart;
         $("#main").markup = content() + pageFooter();
         bindPage();
         $("#search")?.focus();
         $("#search")?.setSelectionRange(pos, pos);
       });
-    $$(".filters select,.filters input[type=month]").forEach(
+    $$(".filters select,.filters input[type=month],.filters input[type=date]").forEach(
       (el) =>
       (el.onchange = () => {
         if (el.name === "listStatus") {
           listStatusFilter = el.value;
           fetchServerLists();
+          return;
+        }
+        if (
+          page === "emails" &&
+          emailTab === "history" &&
+          !messageHistoryDemoMode &&
+          [
+            "historyOrigin",
+            "historyChannel",
+            "historyStatus",
+            "historyDateFrom",
+            "historyDateTo",
+          ].includes(el.name)
+        ) {
+          const map = {
+            historyOrigin: "origin",
+            historyChannel: "channel",
+            historyStatus: "status",
+            historyDateFrom: "dateFrom",
+            historyDateTo: "dateTo",
+          };
+          messageHistoryFilters[map[el.name]] = el.value;
+          messageHistoryPagination.page = 1;
+          fetchServerMessageHistory();
           return;
         }
         filters[el.name] = el.value;
@@ -4769,7 +5118,41 @@ export function createCRMController(model) {
           emailTab = id;
           filters.q = "";
           filters.status = "";
+          if (emailTab === "history") {
+            messageHistoryPagination.page = 1;
+            fetchServerMessageHistory();
+          }
           render();
+          break;
+        case "retry-message-history":
+          fetchServerMessageHistory();
+          break;
+        case "message-history-detail":
+          openServerMessageDetail(id);
+          break;
+        case "message-history-prev":
+          if (messageHistoryPagination.page > 1) {
+            messageHistoryPagination.page--;
+            fetchServerMessageHistory();
+          }
+          break;
+        case "message-history-next":
+          if (messageHistoryPagination.page < messageHistoryPagination.totalPages) {
+            messageHistoryPagination.page++;
+            fetchServerMessageHistory();
+          }
+          break;
+        case "clear-message-history":
+          filters.q = "";
+          messageHistoryFilters = {
+            origin: "",
+            channel: "",
+            status: "",
+            dateFrom: "",
+            dateTo: "",
+          };
+          messageHistoryPagination.page = 1;
+          fetchServerMessageHistory();
           break;
         case "email-edit": {
           const m = state.mailings.find((m) => m.id === id);
@@ -5190,6 +5573,8 @@ export function createCRMController(model) {
           fetchServerUsers();
           if (page === "funnel") fetchServerFunnel();
           if (page === "lists") fetchServerLists();
+          if (page === "emails" && emailTab === "history")
+            fetchServerMessageHistory();
         } else if (response.status !== 401) {
           const result = await response.json().catch(() => ({}));
           throw Error(result.error || "Não foi possível validar a sessão.");
@@ -5278,11 +5663,13 @@ export function createCRMController(model) {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
     currentListDetailReqId++;
+    currentMessageDetailReqId++;
   });
   $("#modal").on("close", () => {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
     currentListDetailReqId++;
+    currentMessageDetailReqId++;
     if (!$("#modal").open && user && ["contacts", "donors"].includes(page))
       render();
   });

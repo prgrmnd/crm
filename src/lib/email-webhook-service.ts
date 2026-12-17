@@ -1,27 +1,44 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { Prisma } from "@/generated/prisma/client.ts";
+import { getPrismaClient } from "@/lib/prisma.ts";
 
 /**
- * Estados canônicos de entrega do Hub Central de Envios (PB-065 / #73 e INFRA-01 / #126).
+ * Estados de entrega mapeáveis por webhook (PB-065 / #73 e INFRA-01 / #126).
  */
 export type EmailDeliveryStatus = "aceito" | "entregue" | "falha";
 
+/**
+ * Todos os estados possíveis persistidos na tabela `envios` (PB-065 / #73).
+ */
+export type StoredEmailDeliveryStatus =
+  | "pendente"
+  | "aceito"
+  | "entregue"
+  | "bloqueado"
+  | "falha";
+
 export interface NormalizedEmailWebhookEvent {
   eventId: string;
+  provider: string;
   providerMessageId: string;
   status: EmailDeliveryStatus;
   occurredAt: string;
   reason: string | null;
+  errorCode: string | null;
   recipient: string | null;
   rawType: string;
+  payload: Record<string, unknown>;
 }
 
 export interface WebhookProcessResult {
   deduplicated: boolean;
   applied: boolean;
   eventId: string;
+  provider: string;
   providerMessageId: string;
-  previousStatus: EmailDeliveryStatus | null;
-  currentStatus: EmailDeliveryStatus;
+  envioId: string | null;
+  previousStatus: StoredEmailDeliveryStatus | null;
+  currentStatus: StoredEmailDeliveryStatus;
 }
 
 export interface EmailDeliveryRecord {
@@ -34,11 +51,7 @@ export interface EmailDeliveryRecord {
 }
 
 /**
- * Contrato de persistência idempotente de eventos de webhook.
- *
- * TODO(#73 / PB-065): Assim que a migration do Hub Central de Envios (`envios`
- * e trilha de tentativas/deduplicação) for mergeada na `develop`, implementar
- * `PrismaEmailDeliveryStore` aqui e torná-lo o store padrão em `getEmailDeliveryStore()`.
+ * Contrato de persistência idempotente de eventos de webhook (PB-065 / #73).
  */
 export interface EmailDeliveryStore {
   recordWebhookEvent(
@@ -61,7 +74,12 @@ export class EmailWebhookError extends Error {
 const DEFAULT_TOLERANCE_SECONDS = 300;
 const MAX_TOLERANCE_SECONDS = 3600;
 const MAX_ID_LENGTH = 255;
+const MAX_PROVIDER_LENGTH = 40;
+const MAX_ERROR_CODE_LENGTH = 80;
 const MAX_REASON_LENGTH = 500;
+const BASIC_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const SENSITIVE_KEY_REGEX =
+  /(senha|password|credential|credencial|token|secret|segredo|salt|hash|authorization|cookie)/i;
 
 const STATUS_ALIASES: Record<string, EmailDeliveryStatus> = {
   aceito: "aceito",
@@ -88,6 +106,22 @@ const STATUS_ALIASES: Record<string, EmailDeliveryStatus> = {
   "email.delivery_delayed": "falha",
 };
 
+const STORED_STATUS_SET = new Set<StoredEmailDeliveryStatus>([
+  "pendente",
+  "aceito",
+  "entregue",
+  "bloqueado",
+  "falha",
+]);
+
+function normalizeStoredStatus(
+  raw: string | null | undefined,
+): StoredEmailDeliveryStatus | null {
+  if (!raw) return null;
+  const normalized = raw.trim().toLowerCase() as StoredEmailDeliveryStatus;
+  return STORED_STATUS_SET.has(normalized) ? normalized : null;
+}
+
 export function normalizeDeliveryStatus(
   rawType: unknown,
 ): EmailDeliveryStatus | null {
@@ -97,18 +131,53 @@ export function normalizeDeliveryStatus(
 }
 
 /**
- * Regras monotônicas de transição de estado de entrega para evitar regressões
- * causadas por webhooks recebidos fora de ordem.
+ * Regras monotônicas de transição de estado alinhadas à trigger
+ * `envios_validar_mutacao` da DDL PB-065 (#73):
+ * - `pendente` -> `aceito` | `falha`
+ * - `aceito` -> `entregue` | `falha`
+ * - `entregue`, `bloqueado` e `falha` são estados finais (imutáveis).
  */
 export function canTransitionDeliveryStatus(
-  current: EmailDeliveryStatus | null,
+  current: StoredEmailDeliveryStatus | null,
   next: EmailDeliveryStatus,
 ): boolean {
   if (current === null) return true;
   if (current === next) return false;
+  if (current === "pendente") return next === "aceito" || next === "falha";
   if (current === "aceito") return next === "entregue" || next === "falha";
-  if (current === "entregue") return next === "falha";
   return false;
+}
+
+/**
+ * Remove recursivamente chaves sensíveis de objetos JSONB para cumprir a
+ * constraint `envio_webhooks_payload_sanitizado` (`eventos_auditoria_contem_dado_sensivel`).
+ */
+export function sanitizeWebhookPayload(
+  value: unknown,
+  depth = 0,
+): Record<string, unknown> {
+  if (depth > 8 || !value || typeof value !== "object" || Array.isArray(value)) {
+    return {};
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_KEY_REGEX.test(key)) continue;
+    clean[key] = sanitizeJsonValue(entry, depth + 1);
+  }
+  return clean;
+}
+
+function sanitizeJsonValue(value: unknown, depth: number): unknown {
+  if (depth > 8 || value === null || value === undefined) return null;
+  if (typeof value === "string") return value.slice(0, 1000);
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) {
+    return value.slice(0, 50).map((item) => sanitizeJsonValue(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    return sanitizeWebhookPayload(value, depth);
+  }
+  return null;
 }
 
 function safeEqualUtf8(a: string, b: string): boolean {
@@ -291,6 +360,12 @@ function readOptionalString(value: unknown, maxLength: number): string | null {
   return trimmed.slice(0, maxLength);
 }
 
+function readValidRecipientEmail(value: unknown): string | null {
+  const email = readOptionalString(value, 254)?.toLowerCase() ?? null;
+  if (!email || !BASIC_EMAIL_REGEX.test(email)) return null;
+  return email;
+}
+
 function readOccurredAt(value: unknown): string {
   if (typeof value === "string" && value.trim()) {
     const parsed = Date.parse(value);
@@ -385,18 +460,31 @@ export function parseAndNormalizeWebhookPayload(
     );
   }
 
+  const provider =
+    readOptionalString(body.provider, MAX_PROVIDER_LENGTH)?.toLowerCase() ??
+    readOptionalString(
+      headers.get("x-crm-webhook-provider"),
+      MAX_PROVIDER_LENGTH,
+    )?.toLowerCase() ??
+    (headers.get("svix-id") ? "resend" : "email");
+
   const reason =
     readOptionalString(body.reason, MAX_REASON_LENGTH) ??
     readOptionalString(body.error, MAX_REASON_LENGTH) ??
     readOptionalString(bounce?.message, MAX_REASON_LENGTH) ??
     readOptionalString(data?.reason, MAX_REASON_LENGTH);
 
+  const errorCode =
+    readOptionalString(body.errorCode, MAX_ERROR_CODE_LENGTH) ??
+    readOptionalString(body.error_code, MAX_ERROR_CODE_LENGTH) ??
+    readOptionalString(bounce?.code, MAX_ERROR_CODE_LENGTH) ??
+    readOptionalString(data?.error_code, MAX_ERROR_CODE_LENGTH);
+
   const rawTo = Array.isArray(data?.to) ? data?.to[0] : data?.to;
   const recipient =
-    readOptionalString(body.recipient, 254)?.toLowerCase() ??
-    readOptionalString(body.email, 254)?.toLowerCase() ??
-    readOptionalString(rawTo, 254)?.toLowerCase() ??
-    null;
+    readValidRecipientEmail(body.recipient) ??
+    readValidRecipientEmail(body.email) ??
+    readValidRecipientEmail(rawTo);
 
   const occurredAt = readOccurredAt(
     body.occurredAt ?? body.occurred_at ?? body.created_at ?? body.timestamp,
@@ -404,19 +492,284 @@ export function parseAndNormalizeWebhookPayload(
 
   return {
     eventId,
+    provider,
     providerMessageId,
     status,
     occurredAt,
     reason,
+    errorCode,
     recipient,
     rawType,
+    payload: sanitizeWebhookPayload(body),
   };
+}
+
+function isUniqueConstraintError(error: unknown): boolean {
+  return (
+    (error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === "P2002") ||
+    (typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      (error as { code?: unknown }).code === "P2002")
+  );
+}
+
+type PrismaEnvioRow = {
+  id: string;
+  estado: string;
+  provedor: string | null;
+  mensagemProvedorId: string | null;
+  aceitoEm: Date | null;
+};
+
+type PrismaWebhookRow = {
+  envioId: string | null;
+  estadoMapeado: string | null;
+  envio: { id: string; estado: string } | null;
+};
+
+export interface PrismaEmailDeliveryClient {
+  envioWebhook: {
+    findUnique(args: {
+      where: {
+        provedor_chaveDeduplicacao: {
+          provedor: string;
+          chaveDeduplicacao: string;
+        };
+      };
+      include: { envio: { select: { id: true; estado: true } } };
+    }): Promise<PrismaWebhookRow | null>;
+    create(args: {
+      data: Prisma.EnvioWebhookUncheckedCreateInput;
+    }): Promise<unknown>;
+  };
+  envio: {
+    findFirst(args: {
+      where: Prisma.EnvioWhereInput;
+      orderBy?: Prisma.EnvioOrderByWithRelationInput;
+      select: {
+        id: true;
+        estado: true;
+        provedor: true;
+        mensagemProvedorId: true;
+        aceitoEm: true;
+      };
+    }): Promise<PrismaEnvioRow | null>;
+    updateMany(args: {
+      where: Prisma.EnvioWhereInput;
+      data: Prisma.EnvioUpdateManyMutationInput;
+    }): Promise<{ count: number }>;
+  };
+  $transaction<T>(
+    fn: (tx: Omit<PrismaEmailDeliveryClient, "$transaction">) => Promise<T>,
+  ): Promise<T>;
+}
+
+/**
+ * Persistência oficial de webhooks no Hub Central de Envios (`envios` +
+ * `envio_webhooks`, PB-065 / #73), com deduplicação idempotente, sanitização
+ * do payload JSONB e respeito estrito às triggers de imutabilidade (`55000`).
+ */
+export class PrismaEmailDeliveryStore implements EmailDeliveryStore {
+  private readonly resolveDb: () => PrismaEmailDeliveryClient;
+
+  constructor(
+    db: PrismaEmailDeliveryClient | (() => PrismaEmailDeliveryClient),
+  ) {
+    this.resolveDb = typeof db === "function" ? db : () => db;
+  }
+
+  async recordWebhookEvent(
+    event: NormalizedEmailWebhookEvent,
+  ): Promise<WebhookProcessResult> {
+    const db = this.resolveDb();
+    const provedor = event.provider.trim().toLowerCase().slice(0, MAX_PROVIDER_LENGTH) || "email";
+    const chaveDeduplicacao = event.eventId.trim().slice(0, MAX_ID_LENGTH);
+    const occurredAtDate = new Date(event.occurredAt);
+    const now = new Date();
+
+    const buildDeduplicatedResult = (
+      existing: PrismaWebhookRow | null,
+    ): WebhookProcessResult => {
+      const currentStatus =
+        normalizeStoredStatus(existing?.envio?.estado) ??
+        normalizeStoredStatus(existing?.estadoMapeado) ??
+        event.status;
+      return {
+        deduplicated: true,
+        applied: false,
+        eventId: event.eventId,
+        provider: provedor,
+        providerMessageId: event.providerMessageId,
+        envioId: existing?.envioId ?? null,
+        previousStatus: currentStatus,
+        currentStatus,
+      };
+    };
+
+    try {
+      return await db.$transaction(async (tx) => {
+        const existingWebhook = await tx.envioWebhook.findUnique({
+          where: {
+            provedor_chaveDeduplicacao: { provedor, chaveDeduplicacao },
+          },
+          include: { envio: { select: { id: true, estado: true } } },
+        });
+        if (existingWebhook) {
+          return buildDeduplicatedResult(existingWebhook);
+        }
+
+        const matchedByProvider = await tx.envio.findFirst({
+          where: {
+            provedor,
+            mensagemProvedorId: event.providerMessageId,
+          },
+          select: {
+            id: true,
+            estado: true,
+            provedor: true,
+            mensagemProvedorId: true,
+            aceitoEm: true,
+          },
+        });
+        const envio =
+          matchedByProvider ??
+          (await tx.envio.findFirst({
+            where: { mensagemProvedorId: event.providerMessageId },
+            orderBy: { criadoEm: "desc" },
+            select: {
+              id: true,
+              estado: true,
+              provedor: true,
+              mensagemProvedorId: true,
+              aceitoEm: true,
+            },
+          }));
+
+        const previousStatus = normalizeStoredStatus(envio?.estado);
+        let currentStatus: StoredEmailDeliveryStatus =
+          previousStatus ?? event.status;
+        let applied = false;
+
+        if (envio && previousStatus && canTransitionDeliveryStatus(previousStatus, event.status)) {
+          let updateData: Prisma.EnvioUpdateManyMutationInput | null = null;
+
+          if (event.status === "aceito" && previousStatus === "pendente") {
+            updateData = {
+              estado: "aceito",
+              aceitoEm: occurredAtDate,
+              provedor: envio.provedor ?? provedor,
+              mensagemProvedorId:
+                envio.mensagemProvedorId ?? event.providerMessageId,
+            };
+          } else if (event.status === "entregue" && previousStatus === "aceito") {
+            const aceitoMs = envio.aceitoEm
+              ? envio.aceitoEm.getTime()
+              : occurredAtDate.getTime();
+            const entregueEm =
+              occurredAtDate.getTime() >= aceitoMs
+                ? occurredAtDate
+                : new Date(aceitoMs);
+            updateData = {
+              estado: "entregue",
+              entregueEm,
+            };
+          } else if (
+            event.status === "falha" &&
+            (previousStatus === "pendente" || previousStatus === "aceito")
+          ) {
+            updateData = {
+              estado: "falha",
+              falhouEm: occurredAtDate,
+              motivoFalha:
+                event.reason?.trim() ||
+                "Falha reportada pelo provedor via webhook.",
+              ...(event.errorCode
+                ? { codigoErroProvedor: event.errorCode }
+                : {}),
+            };
+          }
+
+          if (updateData) {
+            // Filtro restritivo `estado: previousStatus` evita violar trigger
+            // `envios_validar_mutacao` (SQLSTATE 55000) sob concorrência.
+            const updated = await tx.envio.updateMany({
+              where: { id: envio.id, estado: previousStatus },
+              data: updateData,
+            });
+            if (updated.count === 1) {
+              applied = true;
+              currentStatus = event.status;
+            } else {
+              const latest = await tx.envio.findFirst({
+                where: { id: envio.id },
+                select: {
+                  id: true,
+                  estado: true,
+                  provedor: true,
+                  mensagemProvedorId: true,
+                  aceitoEm: true,
+                },
+              });
+              currentStatus =
+                normalizeStoredStatus(latest?.estado) ?? previousStatus;
+            }
+          }
+        }
+
+        await tx.envioWebhook.create({
+          data: {
+            provedor,
+            chaveDeduplicacao,
+            eventoProvedorId: chaveDeduplicacao,
+            tipoEvento: event.rawType.trim().toLowerCase().slice(0, 80),
+            estadoMapeado: event.status,
+            envioId: envio?.id ?? null,
+            mensagemProvedorId: event.providerMessageId,
+            emailDestinatario: event.recipient,
+            ocorridoEm: occurredAtDate,
+            payload: event.payload as Prisma.InputJsonValue,
+            situacaoProcessamento: applied ? "aplicado" : "ignorado",
+            processadoEm: now,
+          },
+        });
+
+        return {
+          deduplicated: false,
+          applied,
+          eventId: event.eventId,
+          provider: provedor,
+          providerMessageId: event.providerMessageId,
+          envioId: envio?.id ?? null,
+          previousStatus,
+          currentStatus,
+        };
+      });
+    } catch (error) {
+      if (!isUniqueConstraintError(error)) {
+        throw error;
+      }
+
+      // Concorrência em reentrega duplicada: a transação anterior sofreu
+      // rollback limpo; consultamos fora dela (sem risco de SQLSTATE 25P02).
+      const existing = await db.envioWebhook.findUnique({
+        where: {
+          provedor_chaveDeduplicacao: { provedor, chaveDeduplicacao },
+        },
+        include: { envio: { select: { id: true, estado: true } } },
+      });
+      if (!existing) {
+        throw error;
+      }
+      return buildDeduplicatedResult(existing);
+    }
+  }
 }
 
 /**
  * Implementação em memória com deduplicação idempotente por `eventId` para
- * ambiente de desenvolvimento e testes automatizados enquanto a DDL `PB-065`
- * (`#73`) ainda não foi integrada à `develop`.
+ * desenvolvimento/testes isolados sem PostgreSQL configurado.
  */
 export class InMemoryEmailDeliveryStore implements EmailDeliveryStore {
   private readonly processedEventIds = new Set<string>();
@@ -432,7 +785,9 @@ export class InMemoryEmailDeliveryStore implements EmailDeliveryStore {
         deduplicated: true,
         applied: false,
         eventId: event.eventId,
+        provider: event.provider,
         providerMessageId: event.providerMessageId,
+        envioId: null,
         previousStatus: existing?.status ?? null,
         currentStatus: existing?.status ?? event.status,
       };
@@ -456,7 +811,9 @@ export class InMemoryEmailDeliveryStore implements EmailDeliveryStore {
         deduplicated: false,
         applied: true,
         eventId: event.eventId,
+        provider: event.provider,
         providerMessageId: event.providerMessageId,
+        envioId: null,
         previousStatus: null,
         currentStatus: event.status,
       };
@@ -476,7 +833,9 @@ export class InMemoryEmailDeliveryStore implements EmailDeliveryStore {
       deduplicated: false,
       applied,
       eventId: event.eventId,
+      provider: event.provider,
       providerMessageId: event.providerMessageId,
+      envioId: null,
       previousStatus,
       currentStatus: existing.status,
     };
@@ -510,12 +869,17 @@ export function getEmailDeliveryStore(
 ): EmailDeliveryStore {
   if (testStoreOverride) return testStoreOverride;
 
+  if (env.DATABASE_URL?.trim()) {
+    return new PrismaEmailDeliveryStore(
+      () => getPrismaClient() as unknown as PrismaEmailDeliveryClient,
+    );
+  }
+
   const nodeEnv = (env.NODE_ENV ?? "development").trim().toLowerCase();
   if (nodeEnv === "production") {
-    // Fail-closed em produção até o merge da Issue #73 (PB-065 - tabela `envios`).
     throw new EmailWebhookError(
       "HUB_ENVIOS_NOT_CONFIGURED",
-      "Persistência do Hub Central de Envios (PB-065 / #73) ainda não está disponível neste ambiente.",
+      "Banco de dados do Hub Central de Envios (PB-065 / #73) não está configurado neste ambiente.",
       503,
     );
   }

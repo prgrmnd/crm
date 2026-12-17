@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import net from "node:net";
 import tls from "node:tls";
+import type { Prisma } from "@/generated/prisma/client.ts";
 
 export type EmailDriver = "dev" | "api" | "smtp";
 
@@ -997,16 +998,131 @@ export function buildPasswordRecoveryEmail(input: {
   };
 }
 
+export interface PasswordRecoveryEnvioDb {
+  envio: {
+    create(args: {
+      data: Prisma.EnvioUncheckedCreateInput;
+    }): Promise<{ id: string }>;
+    updateMany(args: {
+      where: Prisma.EnvioWhereInput;
+      data: Prisma.EnvioUpdateManyMutationInput;
+    }): Promise<{ count: number }>;
+  };
+  envioTentativa: {
+    create(args: {
+      data: Prisma.EnvioTentativaUncheckedCreateInput;
+    }): Promise<unknown>;
+  };
+  $transaction<T>(
+    fn: (tx: Omit<PasswordRecoveryEnvioDb, "$transaction">) => Promise<T>,
+  ): Promise<T>;
+}
+
 export interface PasswordRecoveryDispatchResult {
   dispatched: boolean;
+  envioId?: string;
   providerMessageId?: string;
   errorCode?: string;
   transient?: boolean;
 }
 
+async function recordPasswordRecoveryEnvio(input: {
+  db: PasswordRecoveryEnvioDb;
+  recipientEmail: string;
+  recipientName?: string | null;
+  subject: string;
+  correlationId: string;
+  driver: EmailDriver;
+  durationMs: number;
+  sent?: EmailSendResult;
+  errorCode?: string;
+  transient?: boolean;
+}): Promise<string> {
+  const now = new Date();
+  const normalizedEmail = input.recipientEmail.trim().toLowerCase();
+  const normalizedName = input.recipientName?.trim() || null;
+
+  return input.db.$transaction(async (tx) => {
+    const envio = await tx.envio.create({
+      data: {
+        origemTipo: "transacional",
+        canal: "email",
+        emailDestino: normalizedEmail,
+        nomeDestino: normalizedName,
+        assunto: input.subject,
+        estado: "pendente",
+        chaveIdempotencia: `pb-002:${input.correlationId}`.slice(0, 200),
+      },
+    });
+
+    if (input.sent) {
+      await tx.envioTentativa.create({
+        data: {
+          envioId: envio.id,
+          numeroTentativa: 1,
+          resultado: "aceito",
+          provedor: input.sent.driver,
+          mensagemProvedorId: input.sent.providerMessageId,
+          detalhe: input.sent.simulated
+            ? "Envio simulado aceito em desenvolvimento."
+            : "Envio aceito pelo provedor configurado.",
+          duracaoMs: input.durationMs,
+          metadados: {
+            flow: "password_recovery",
+            simulated: input.sent.simulated,
+          },
+        },
+      });
+      await tx.envio.updateMany({
+        where: { id: envio.id, estado: "pendente" },
+        data: {
+          estado: "aceito",
+          provedor: input.sent.driver,
+          mensagemProvedorId: input.sent.providerMessageId,
+          aceitoEm: new Date(input.sent.acceptedAt),
+        },
+      });
+    } else {
+      const code = (input.errorCode ?? "EMAIL_SEND_FAILED").slice(0, 80);
+      const safeReason = input.transient
+        ? "Falha transitória ao enviar e-mail de recuperação."
+        : "Falha definitiva ao enviar e-mail de recuperação.";
+
+      await tx.envioTentativa.create({
+        data: {
+          envioId: envio.id,
+          numeroTentativa: 1,
+          resultado: input.transient ? "falha_transitoria" : "falha",
+          provedor: input.driver,
+          codigoErro: code,
+          detalhe: safeReason,
+          duracaoMs: input.durationMs,
+          metadados: {
+            flow: "password_recovery",
+            transient: Boolean(input.transient),
+          },
+        },
+      });
+      await tx.envio.updateMany({
+        where: { id: envio.id, estado: "pendente" },
+        data: {
+          estado: "falha",
+          falhouEm: now,
+          motivoFalha: safeReason,
+          codigoErroProvedor: code,
+        },
+      });
+    }
+
+    return envio.id;
+  });
+}
+
 /**
- * Despacha o e-mail de recuperação de senha (PB-002) via adaptador configurado.
- * Nunca propaga exceções de envio para fora (preservando resposta neutra
+ * Despacha o e-mail de recuperação de senha (PB-002) via adaptador configurado
+ * e, quando `db` é informado, registra a trilha sanitizada (`origem_tipo =
+ * 'transacional'`, sem token ou link) no Hub Central de Envios (PB-065 / #73).
+ * Nunca propaga exceções para fora (preservando resposta neutra
  * anti-enumeração) e nunca escreve o token bruto ou o link em logs.
  */
 export async function dispatchPasswordRecoveryEmail(input: {
@@ -1018,9 +1134,14 @@ export async function dispatchPasswordRecoveryEmail(input: {
   requestUrl?: string;
   env?: Record<string, string | undefined>;
   provider?: EmailProvider;
+  db?: PasswordRecoveryEnvioDb;
   errorLogger?: (line: string) => void;
 }): Promise<PasswordRecoveryDispatchResult> {
   const errorLogger = input.errorLogger ?? ((line) => console.error(line));
+  const startedAt = Date.now();
+  let resolvedDriver: EmailDriver = "dev";
+  let emailSubject = "Redefinição de senha — CRM Luz da Esperança";
+
   try {
     const baseUrl = resolveAppBaseUrl(
       input.env ?? process.env,
@@ -1034,10 +1155,35 @@ export async function dispatchPasswordRecoveryEmail(input: {
       ttlMinutes: input.ttlMinutes,
       correlationId: input.correlationId,
     });
+    emailSubject = emailMessage.subject;
     const provider = input.provider ?? getEmailProvider();
+    resolvedDriver = provider.driver;
     const sent = await provider.send(emailMessage);
+    const durationMs = Math.max(0, Date.now() - startedAt);
+
+    let envioId: string | undefined;
+    if (input.db) {
+      try {
+        envioId = await recordPasswordRecoveryEnvio({
+          db: input.db,
+          recipientEmail: input.recipientEmail,
+          recipientName: input.recipientName,
+          subject: emailSubject,
+          correlationId: input.correlationId,
+          driver: sent.driver,
+          durationMs,
+          sent,
+        });
+      } catch {
+        errorLogger(
+          `Falha ao registrar envio PB-002 no hub | correlationId=${input.correlationId}`,
+        );
+      }
+    }
+
     return {
       dispatched: true,
+      ...(envioId ? { envioId } : {}),
       providerMessageId: sent.providerMessageId,
     };
   } catch (sendError) {
@@ -1047,11 +1193,36 @@ export async function dispatchPasswordRecoveryEmail(input: {
         : "EMAIL_SEND_FAILED";
     const transient =
       sendError instanceof EmailProviderError ? sendError.transient : true;
+    const durationMs = Math.max(0, Date.now() - startedAt);
+
     errorLogger(
       `Falha ao enviar e-mail de recuperação | correlationId=${input.correlationId} | code=${code} | transient=${transient}`,
     );
+
+    let envioId: string | undefined;
+    if (input.db) {
+      try {
+        envioId = await recordPasswordRecoveryEnvio({
+          db: input.db,
+          recipientEmail: input.recipientEmail,
+          recipientName: input.recipientName,
+          subject: emailSubject,
+          correlationId: input.correlationId,
+          driver: resolvedDriver,
+          durationMs,
+          errorCode: code,
+          transient,
+        });
+      } catch {
+        errorLogger(
+          `Falha ao registrar erro de envio PB-002 no hub | correlationId=${input.correlationId}`,
+        );
+      }
+    }
+
     return {
       dispatched: false,
+      ...(envioId ? { envioId } : {}),
       errorCode: code,
       transient,
     };

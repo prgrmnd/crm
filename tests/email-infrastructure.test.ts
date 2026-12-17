@@ -14,16 +14,20 @@ import {
   SmtpEmailProvider,
   type EmailMessage,
   type EmailProvider,
+  type PasswordRecoveryEnvioDb,
 } from "../src/lib/email-provider.ts";
 import {
   canTransitionDeliveryStatus,
   EmailWebhookError,
   getEmailDeliveryStore,
   InMemoryEmailDeliveryStore,
+  PrismaEmailDeliveryStore,
   resetDevEmailDeliveryStore,
+  sanitizeWebhookPayload,
   setEmailDeliveryStoreForTests,
   signCrmWebhookPayload,
   signSvixWebhookPayload,
+  type PrismaEmailDeliveryClient,
 } from "../src/lib/email-webhook-service.ts";
 import { POST as webhookPost } from "../src/app/api/webhooks/email/route.ts";
 import { POST as recoverPost } from "../src/app/api/auth/recuperar-senha/route.ts";
@@ -428,6 +432,108 @@ describe("Issue #126 [INFRA-01]: Ativação em PB-002 sem vazamento de token", (
     assert.match(errorLogs[0], new RegExp(correlationId));
   });
 
+  test("dispatchPasswordRecoveryEmail persiste trilha sanitizada (origem_tipo=transacional) em envios e envio_tentativas", async () => {
+    const rawToken = randomBytes(32).toString("hex");
+    const correlationId = randomUUID();
+    const recorded: {
+      envios: Array<Record<string, unknown>>;
+      tentativas: Array<Record<string, unknown>>;
+      updates: Array<{ where: Record<string, unknown>; data: Record<string, unknown> }>;
+    } = { envios: [], tentativas: [], updates: [] };
+
+    const mockDb: PasswordRecoveryEnvioDb = {
+      envio: {
+        create: async ({ data }) => {
+          recorded.envios.push(data as Record<string, unknown>);
+          return { id: `envio-${recorded.envios.length}` };
+        },
+        updateMany: async (args) => {
+          recorded.updates.push({
+            where: args.where as Record<string, unknown>,
+            data: args.data as Record<string, unknown>,
+          });
+          return { count: 1 };
+        },
+      },
+      envioTentativa: {
+        create: async ({ data }) => {
+          recorded.tentativas.push(data as Record<string, unknown>);
+          return data;
+        },
+      },
+      async $transaction(fn) {
+        return fn(mockDb);
+      },
+    };
+
+    const okResult = await dispatchPasswordRecoveryEmail({
+      recipientEmail: "Operador@Luz.Example",
+      recipientName: "Ana Paula",
+      token: rawToken,
+      ttlMinutes: 15,
+      correlationId,
+      env: { NODE_ENV: "production", CRM_APP_URL: "https://crm.luz.org" },
+      provider: {
+        driver: "api",
+        async send() {
+          return {
+            driver: "api",
+            providerMessageId: "re_pb002_ok",
+            acceptedAt: "2026-12-17T12:00:00.000Z",
+            simulated: false,
+          };
+        },
+      },
+      db: mockDb,
+      errorLogger: () => {},
+    });
+
+    assert.equal(okResult.dispatched, true);
+    assert.equal(okResult.envioId, "envio-1");
+    assert.equal(recorded.envios[0].origemTipo, "transacional");
+    assert.equal(recorded.envios[0].chaveIdempotencia, `pb-002:${correlationId}`);
+    assert.equal(recorded.envios[0].estado, "pendente");
+    assert.equal(recorded.tentativas[0].numeroTentativa, 1);
+    assert.equal(recorded.tentativas[0].resultado, "aceito");
+    assert.deepEqual(recorded.updates[0].where, {
+      id: "envio-1",
+      estado: "pendente",
+    });
+    assert.equal(recorded.updates[0].data.estado, "aceito");
+    assert.equal(recorded.updates[0].data.mensagemProvedorId, "re_pb002_ok");
+
+    // Falha transitória também grava tentativa antes de finalizar como falha, sem vazar token
+    const failCorrelation = randomUUID();
+    const failResult = await dispatchPasswordRecoveryEmail({
+      recipientEmail: "Operador@Luz.Example",
+      recipientName: "Ana Paula",
+      token: rawToken,
+      ttlMinutes: 15,
+      correlationId: failCorrelation,
+      env: { NODE_ENV: "production", CRM_APP_URL: "https://crm.luz.org" },
+      provider: {
+        driver: "smtp",
+        async send() {
+          throw new EmailProviderError(
+            "EMAIL_TRANSIENT_FAILURE",
+            `Falha SMTP com link secreto https://crm.luz.org/#redefinir=${rawToken}`,
+            { transient: true, status: 421 },
+          );
+        },
+      },
+      db: mockDb,
+      errorLogger: () => {},
+    });
+
+    assert.equal(failResult.dispatched, false);
+    assert.equal(failResult.envioId, "envio-2");
+    assert.equal(recorded.tentativas[1].resultado, "falha_transitoria");
+    assert.equal(recorded.updates[1].data.estado, "falha");
+    assert.equal(recorded.updates[1].data.codigoErroProvedor, "EMAIL_TRANSIENT_FAILURE");
+    assert.doesNotMatch(JSON.stringify(recorded), new RegExp(rawToken));
+    assert.doesNotMatch(JSON.stringify(recorded), /#redefinir=/);
+  });
+
   test(
     "POST /api/auth/recuperar-senha mantém 200 neutro em falha transitória e nunca grava token em auditoria/logs",
     { skip: !process.env.DATABASE_URL_TEST },
@@ -596,8 +702,8 @@ describe("Issue #126 [INFRA-01]: Webhook assinado e deduplicação idempotente",
     assert.equal(outOfOrderBody.applied, false);
     assert.equal(outOfOrderBody.currentStatus, "entregue");
 
-    // 5. Bounce tardio (entregue -> falha) é aplicado com motivo
-    const bounceRes = await webhookPost(
+    // 5. Estado final `entregue` é imutável na DDL PB-065 (#73)
+    const lateBounceRes = await webhookPost(
       signedCrmRequest({
         eventId: "evt_004",
         providerMessageId: "msg_abc",
@@ -605,11 +711,37 @@ describe("Issue #126 [INFRA-01]: Webhook assinado e deduplicação idempotente",
         reason: "550 5.1.1 Mailbox unavailable",
       }),
     );
+    assert.equal(lateBounceRes.status, 200);
+    const lateBounceBody = await lateBounceRes.json();
+    assert.equal(lateBounceBody.applied, false);
+    assert.equal(lateBounceBody.currentStatus, "entregue");
+    assert.equal(canTransitionDeliveryStatus("entregue", "falha"), false);
+
+    // 6. Transição válida `aceito -> falha` registra motivo e bloqueia regressão
+    await webhookPost(
+      signedCrmRequest({
+        eventId: "evt_005",
+        providerMessageId: "msg_bounce",
+        status: "accepted",
+      }),
+    );
+    const bounceRes = await webhookPost(
+      signedCrmRequest({
+        eventId: "evt_006",
+        providerMessageId: "msg_bounce",
+        status: "bounced",
+        reason: "550 5.1.1 Mailbox unavailable",
+      }),
+    );
     assert.equal(bounceRes.status, 200);
     const bounceBody = await bounceRes.json();
     assert.equal(bounceBody.applied, true);
+    assert.equal(bounceBody.previousStatus, "aceito");
     assert.equal(bounceBody.currentStatus, "falha");
-    assert.equal(store.getRecord("msg_abc")?.reason, "550 5.1.1 Mailbox unavailable");
+    assert.equal(
+      store.getRecord("msg_bounce")?.reason,
+      "550 5.1.1 Mailbox unavailable",
+    );
     assert.equal(canTransitionDeliveryStatus("falha", "entregue"), false);
   });
 
@@ -700,7 +832,7 @@ describe("Issue #126 [INFRA-01]: Webhook assinado e deduplicação idempotente",
     );
     assert.equal(badEvent.status, 400);
 
-    // Em produção, fail-closed até o merge da DDL PB-065 (#73)
+    // Em produção sem DATABASE_URL, fail-closed (503); com DATABASE_URL, usa PrismaEmailDeliveryStore
     assert.throws(
       () => getEmailDeliveryStore({ NODE_ENV: "production" }),
       (err: unknown) =>
@@ -708,5 +840,331 @@ describe("Issue #126 [INFRA-01]: Webhook assinado e deduplicação idempotente",
         err.code === "HUB_ENVIOS_NOT_CONFIGURED" &&
         err.status === 503,
     );
+    const prodStore = getEmailDeliveryStore({
+      NODE_ENV: "production",
+      DATABASE_URL: "postgresql://user:pass@127.0.0.1:5432/crm",
+    });
+    assert.ok(prodStore instanceof PrismaEmailDeliveryStore);
   });
+
+  test("PrismaEmailDeliveryStore persiste em envios/envio_webhooks, sanitiza payload, deduplica P2002 e respeita triggers PB-065", async () => {
+    const webhooks = new Map<
+      string,
+      {
+        provedor: string;
+        chaveDeduplicacao: string;
+        envioId: string | null;
+        estadoMapeado: string | null;
+        situacaoProcessamento: string;
+        payload: Record<string, unknown>;
+      }
+    >();
+    const envios = new Map<
+      string,
+      {
+        id: string;
+        estado: string;
+        provedor: string | null;
+        mensagemProvedorId: string | null;
+        aceitoEm: Date | null;
+        entregueEm: Date | null;
+        falhouEm: Date | null;
+        motivoFalha: string | null;
+        codigoErroProvedor: string | null;
+      }
+    >();
+
+    const aceitoAt = new Date("2026-12-17T15:00:00.000Z");
+    envios.set("envio-1", {
+      id: "envio-1",
+      estado: "aceito",
+      provedor: "api",
+      mensagemProvedorId: "re_msg_1",
+      aceitoEm: aceitoAt,
+      entregueEm: null,
+      falhouEm: null,
+      motivoFalha: null,
+      codigoErroProvedor: null,
+    });
+    envios.set("envio-2", {
+      id: "envio-2",
+      estado: "aceito",
+      provedor: "api",
+      mensagemProvedorId: "re_msg_2",
+      aceitoEm: aceitoAt,
+      entregueEm: null,
+      falhouEm: null,
+      motivoFalha: null,
+      codigoErroProvedor: null,
+    });
+
+    let simulateRaceP2002 = false;
+    let raceFindSkipped = false;
+    const mockClient: PrismaEmailDeliveryClient = {
+      envioWebhook: {
+        async findUnique({ where }) {
+          if (simulateRaceP2002 && !raceFindSkipped) {
+            raceFindSkipped = true;
+            return null;
+          }
+          const key = `${where.provedor_chaveDeduplicacao.provedor}:${where.provedor_chaveDeduplicacao.chaveDeduplicacao}`;
+          const row = webhooks.get(key);
+          if (!row) return null;
+          const envio = row.envioId ? envios.get(row.envioId) ?? null : null;
+          return {
+            envioId: row.envioId,
+            estadoMapeado: row.estadoMapeado,
+            envio: envio ? { id: envio.id, estado: envio.estado } : null,
+          };
+        },
+        async create({ data }) {
+          const key = `${data.provedor}:${data.chaveDeduplicacao}`;
+          if (simulateRaceP2002 || webhooks.has(key)) {
+            throw Object.assign(new Error("Unique constraint failed"), {
+              code: "P2002",
+            });
+          }
+          webhooks.set(key, {
+            provedor: data.provedor,
+            chaveDeduplicacao: data.chaveDeduplicacao,
+            envioId: data.envioId ?? null,
+            estadoMapeado: data.estadoMapeado ?? null,
+            situacaoProcessamento: data.situacaoProcessamento ?? "recebido",
+            payload: (data.payload ?? {}) as Record<string, unknown>,
+          });
+          return data;
+        },
+      },
+      envio: {
+        async findFirst({ where }) {
+          for (const row of envios.values()) {
+            if (where.id && row.id !== where.id) continue;
+            if (where.provedor && row.provedor !== where.provedor) continue;
+            if (
+              where.mensagemProvedorId &&
+              row.mensagemProvedorId !== where.mensagemProvedorId
+            ) {
+              continue;
+            }
+            return row;
+          }
+          return null;
+        },
+        async updateMany({ where, data }) {
+          let count = 0;
+          for (const row of envios.values()) {
+            if (where.id && row.id !== where.id) continue;
+            if (where.estado && row.estado !== where.estado) continue;
+            if (typeof data.estado === "string") row.estado = data.estado;
+            if (data.entregueEm instanceof Date) row.entregueEm = data.entregueEm;
+            if (data.falhouEm instanceof Date) row.falhouEm = data.falhouEm;
+            if (typeof data.motivoFalha === "string")
+              row.motivoFalha = data.motivoFalha;
+            if (typeof data.codigoErroProvedor === "string")
+              row.codigoErroProvedor = data.codigoErroProvedor;
+            count++;
+          }
+          return { count };
+        },
+      },
+      async $transaction(fn) {
+        return fn(mockClient);
+      },
+    };
+
+    const store = new PrismaEmailDeliveryStore(mockClient);
+    process.env.CRM_EMAIL_WEBHOOK_SECRET = SECRET;
+    setEmailDeliveryStoreForTests(store);
+
+    // 1. Transição aceito -> entregue com clock skew (ocorridoEm < aceitoEm) e payload com chave sensível
+    const deliveredRes = await webhookPost(
+      signedCrmRequest({
+        eventId: "evt_prisma_1",
+        provider: "resend",
+        providerMessageId: "re_msg_1",
+        status: "email.delivered",
+        occurredAt: "2026-12-17T14:59:00.000Z",
+        recipient: "doador@luz.example",
+        token: "segredo-que-deve-ser-removido",
+        nested: { authorization: "Bearer xyz", ok: true },
+      }),
+    );
+    assert.equal(deliveredRes.status, 200);
+    const deliveredBody = await deliveredRes.json();
+    assert.equal(deliveredBody.applied, true);
+    assert.equal(deliveredBody.envioId, "envio-1");
+    assert.equal(deliveredBody.previousStatus, "aceito");
+    assert.equal(deliveredBody.currentStatus, "entregue");
+    assert.equal(envios.get("envio-1")?.estado, "entregue");
+    // Clamp garante entregue_em >= aceito_em (CHECK envios_estado_consistente)
+    assert.equal(
+      envios.get("envio-1")?.entregueEm?.toISOString(),
+      aceitoAt.toISOString(),
+    );
+    const savedWh = webhooks.get("resend:evt_prisma_1");
+    assert.equal(savedWh?.situacaoProcessamento, "aplicado");
+    assert.equal("token" in (savedWh?.payload ?? {}), false);
+    assert.deepEqual(savedWh?.payload.nested, { ok: true });
+
+    // 2. Reentrega concorrente simulando P2002 -> deduplicada sem erro 500/25P02
+    simulateRaceP2002 = true;
+    const dupRaceRes = await webhookPost(
+      signedCrmRequest({
+        eventId: "evt_prisma_1",
+        provider: "resend",
+        providerMessageId: "re_msg_1",
+        status: "email.delivered",
+      }),
+    );
+    simulateRaceP2002 = false;
+    assert.equal(dupRaceRes.status, 200);
+    const dupRaceBody = await dupRaceRes.json();
+    assert.equal(dupRaceBody.deduplicated, true);
+    assert.equal(dupRaceBody.applied, false);
+    assert.equal(dupRaceBody.currentStatus, "entregue");
+
+    // 3. Evento tardio para envio já entregue -> ignorado sem mutar envio final
+    const lateRes = await webhookPost(
+      signedCrmRequest({
+        eventId: "evt_prisma_2",
+        provider: "resend",
+        providerMessageId: "re_msg_1",
+        status: "bounced",
+      }),
+    );
+    assert.equal(lateRes.status, 200);
+    const lateBody = await lateRes.json();
+    assert.equal(lateBody.applied, false);
+    assert.equal(lateBody.currentStatus, "entregue");
+    assert.equal(
+      webhooks.get("resend:evt_prisma_2")?.situacaoProcessamento,
+      "ignorado",
+    );
+
+    // 4. Transição aceito -> falha sem motivo usa fallback seguro + errorCode
+    const failRes = await webhookPost(
+      signedCrmRequest({
+        eventId: "evt_prisma_3",
+        provider: "resend",
+        providerMessageId: "re_msg_2",
+        status: "bounced",
+        errorCode: "SMTP_550",
+      }),
+    );
+    assert.equal(failRes.status, 200);
+    assert.equal(envios.get("envio-2")?.estado, "falha");
+    assert.equal(envios.get("envio-2")?.codigoErroProvedor, "SMTP_550");
+    assert.ok(envios.get("envio-2")?.motivoFalha);
+
+    // 5. Mensagem desconhecida -> gravada como ignorado com envioId=null
+    const unknownRes = await webhookPost(
+      signedCrmRequest({
+        eventId: "evt_prisma_4",
+        provider: "resend",
+        providerMessageId: "re_msg_desconhecida",
+        status: "delivered",
+      }),
+    );
+    assert.equal(unknownRes.status, 200);
+    const unknownBody = await unknownRes.json();
+    assert.equal(unknownBody.applied, false);
+    assert.equal(unknownBody.envioId, null);
+    assert.equal(
+      webhooks.get("resend:evt_prisma_4")?.situacaoProcessamento,
+      "ignorado",
+    );
+
+    // Sanitização recursiva direta
+    assert.deepEqual(
+      sanitizeWebhookPayload({
+        event: "delivered",
+        password: "x",
+        deep: { secretKey: "y", ok: 1 },
+      }),
+      { event: "delivered", deep: { ok: 1 } },
+    );
+  });
+
+  test(
+    "integração PostgreSQL (PB-065/#73): webhook assinado atualiza envios e deduplica no banco real",
+    { skip: !process.env.DATABASE_URL_TEST },
+    async () => {
+      const { getPrismaClient } = await import("../src/lib/prisma.ts");
+      const prisma = getPrismaClient();
+      const providerMessageId = `infra126-pg-${randomUUID()}`;
+      const eventDelivered = `evt-pg-del-${randomUUID()}`;
+      const eventLate = `evt-pg-late-${randomUUID()}`;
+
+      const envio = await prisma.envio.create({
+        data: {
+          origemTipo: "transacional",
+          canal: "email",
+          emailDestino: `infra126-wh-${randomUUID()}@luz.example`,
+          assunto: "Teste webhook INFRA-01",
+          estado: "aceito",
+          provedor: "api",
+          mensagemProvedorId: providerMessageId,
+          aceitoEm: new Date(),
+          chaveIdempotencia: `pb-002:${randomUUID()}`,
+        },
+      });
+
+      process.env.CRM_EMAIL_WEBHOOK_SECRET = SECRET;
+      setEmailDeliveryStoreForTests(
+        new PrismaEmailDeliveryStore(
+          prisma as unknown as PrismaEmailDeliveryClient,
+        ),
+      );
+
+      // 1. Entrega aplicada
+      const res1 = await webhookPost(
+        signedCrmRequest({
+          eventId: eventDelivered,
+          provider: "resend",
+          providerMessageId,
+          status: "email.delivered",
+          token: "nao-deve-violar-check-sanitizado",
+        }),
+      );
+      assert.equal(res1.status, 200);
+      const body1 = await res1.json();
+      assert.equal(body1.applied, true);
+      assert.equal(body1.envioId, envio.id);
+      assert.equal(body1.currentStatus, "entregue");
+
+      // 2. Reentrega idempotente
+      const res2 = await webhookPost(
+        signedCrmRequest({
+          eventId: eventDelivered,
+          provider: "resend",
+          providerMessageId,
+          status: "email.delivered",
+        }),
+      );
+      assert.equal(res2.status, 200);
+      const body2 = await res2.json();
+      assert.equal(body2.deduplicated, true);
+      assert.equal(body2.applied, false);
+
+      // 3. Evento tardio após estado final não dispara 55000 e fica ignorado
+      const res3 = await webhookPost(
+        signedCrmRequest({
+          eventId: eventLate,
+          provider: "resend",
+          providerMessageId,
+          status: "bounced",
+        }),
+      );
+      assert.equal(res3.status, 200);
+      const body3 = await res3.json();
+      assert.equal(body3.applied, false);
+      assert.equal(body3.currentStatus, "entregue");
+
+      const updated = await prisma.envio.findUniqueOrThrow({
+        where: { id: envio.id },
+      });
+      assert.equal(updated.estado, "entregue");
+      assert.ok(updated.entregueEm);
+    },
+  );
 });

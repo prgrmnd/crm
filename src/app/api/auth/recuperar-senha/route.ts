@@ -113,7 +113,8 @@ export async function POST(request: NextRequest) {
           );
         });
 
-        // Envio real via adaptador configurável (INFRA-01). Falhas do provedor
+        // Envio real via adaptador configurável (INFRA-01) com trilha
+        // sanitizada no Hub Central de Envios (PB-065). Falhas do provedor
         // não podem vazar HTTP 500 diferenciável nem expor token/link em logs.
         await dispatchPasswordRecoveryEmail({
           recipientEmail: email,
@@ -122,6 +123,7 @@ export async function POST(request: NextRequest) {
           ttlMinutes: Math.round(TTL_TOKEN_MS / 60_000),
           correlationId,
           requestUrl: request.url,
+          db: prisma,
         });
       }
     }

@@ -66,6 +66,20 @@ describe("Issue #74 [PB-022]: tela de listas integrada ao servidor", () => {
             json: async () => ({ list: JSON.parse(init.body) }),
           };
         }
+        // PB-023: o detalhe da lista busca os membros em /contacts.
+        if (url.includes("/contacts")) {
+          const { lists } = await listsResponse().json();
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              list: lists[0],
+              members: [],
+              totalMembers: 0,
+              lastImport: null,
+            }),
+          };
+        }
         return listsResponse();
       }
       return { ok: false, status: 404, json: async () => ({}) };

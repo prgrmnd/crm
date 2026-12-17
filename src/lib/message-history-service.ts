@@ -218,10 +218,20 @@ function parsePositiveInt(
   max?: number,
 ): number {
   if (value === undefined || value === null || value === "") return fallback;
-  const parsed =
-    typeof value === "number"
-      ? value
-      : Number.parseInt(String(value).trim(), 10);
+  let parsed: number;
+  if (typeof value === "number") {
+    parsed = value;
+  } else {
+    const raw = String(value).trim();
+    if (!/^\d+$/.test(raw)) {
+      throw new MessageHistoryError(
+        400,
+        "Parâmetro de paginação inválido.",
+        "INVALID_PAGINATION",
+      );
+    }
+    parsed = Number(raw);
+  }
   if (!Number.isSafeInteger(parsed) || parsed < 1) {
     throw new MessageHistoryError(
       400,
@@ -232,10 +242,7 @@ function parsePositiveInt(
   return typeof max === "number" ? Math.min(parsed, max) : parsed;
 }
 
-function parseDateBoundary(
-  value: string,
-  boundary: "start" | "end",
-): Date {
+function parseDateBoundary(value: string, boundary: "start" | "end"): Date {
   if (DATE_ONLY_REGEX.test(value)) {
     const [year, month, day] = value.split("-").map(Number);
     const parsed =
@@ -313,7 +320,12 @@ export function normalizeMessageHistoryQuery(
 
   const rawStatus = readOptionalText(input.status).toLowerCase();
   let status: MessageDeliveryStatus | null = null;
-  if (rawStatus && rawStatus !== "todos" && rawStatus !== "todas" && rawStatus !== "all") {
+  if (
+    rawStatus &&
+    rawStatus !== "todos" &&
+    rawStatus !== "todas" &&
+    rawStatus !== "all"
+  ) {
     if (!(ALLOWED_MESSAGE_STATUSES as readonly string[]).includes(rawStatus)) {
       throw new MessageHistoryError(
         400,
@@ -410,7 +422,10 @@ export function buildOperationalHistoryBaseWhere(): Prisma.EnvioWhereInput {
                 AND: [
                   ...SENSITIVE_RECOVERY_EVENT_PREFIXES.map((prefix) => ({
                     NOT: {
-                      tipo: { startsWith: prefix, mode: "insensitive" as const },
+                      tipo: {
+                        startsWith: prefix,
+                        mode: "insensitive" as const,
+                      },
                     },
                   })),
                   ...SENSITIVE_RECOVERY_EVENT_TERMS.map((term) => ({
@@ -485,7 +500,9 @@ export function isExcludedPasswordRecoveryMessage(record: {
 function buildWhere(
   query: NormalizedMessageHistoryQuery,
 ): Prisma.EnvioWhereInput {
-  const clauses: Prisma.EnvioWhereInput[] = [buildOperationalHistoryBaseWhere()];
+  const clauses: Prisma.EnvioWhereInput[] = [
+    buildOperationalHistoryBaseWhere(),
+  ];
 
   if (query.origin) {
     clauses.push({ origemTipo: query.origin });
@@ -656,11 +673,8 @@ function resolveRowSender(
 } {
   const inst = row.recibo?.instituicao;
   const senderName =
-    inst?.nomeRemetente?.trim() ||
-    inst?.nome?.trim() ||
-    defaultSender.name;
-  const senderEmail =
-    inst?.emailRemetente?.trim() || defaultSender.email;
+    inst?.nomeRemetente?.trim() || inst?.nome?.trim() || defaultSender.name;
+  const senderEmail = inst?.emailRemetente?.trim() || defaultSender.email;
   const requestedByName =
     row.solicitadoPor?.nome?.trim() ||
     (row.origemTipo === "automacao" ? "Sistema (régua)" : "Sistema");
@@ -718,8 +732,12 @@ function toMessageHistoryItem(
     statusLabel: STATUS_LABELS[status],
     totalAttempts: row.totalTentativas,
     provider: row.provedor,
-    blockReason: row.motivoBloqueio,
-    failureReason: row.motivoFalha,
+    blockReason: row.motivoBloqueio
+      ? sanitizeTextForDisplay(row.motivoBloqueio)
+      : null,
+    failureReason: row.motivoFalha
+      ? sanitizeTextForDisplay(row.motivoFalha)
+      : null,
     providerErrorCode: row.codigoErroProvedor,
     campaignId: row.campanhaId,
     receiptId: row.reciboId,

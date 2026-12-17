@@ -351,4 +351,86 @@ describe("Issue #84 [PB-032]: Serviço de Histórico Consolidado de Mensagens", 
         err.code === "MESSAGE_NOT_FOUND",
     );
   });
+  it("parsePositiveInt rejeita strings parcialmente numéricas ou decimais", () => {
+    for (const invalid of ["1abc", "10.5", "0", "-2", "abc", "1e2"]) {
+      assert.throws(
+        () => normalizeMessageHistoryQuery({ page: invalid }),
+        (err: unknown) =>
+          err instanceof MessageHistoryError &&
+          err.status === 400 &&
+          err.code === "INVALID_PAGINATION",
+      );
+      assert.throws(
+        () => normalizeMessageHistoryQuery({ pageSize: invalid }),
+        (err: unknown) =>
+          err instanceof MessageHistoryError &&
+          err.status === 400 &&
+          err.code === "INVALID_PAGINATION",
+      );
+    }
+  });
+
+  it("sanitiza failureReason e blockReason em listMessageHistory e getMessageHistoryDetail", async () => {
+    const now = new Date("2026-12-17T12:00:00.000Z");
+    const sampleRow = {
+      id: "11111111-1111-4111-8111-111111111111",
+      origemTipo: "campanha",
+      canal: "email",
+      estado: "falha",
+      assunto: "Campanha de Teste",
+      nomeDestino: "Doador Teste",
+      emailDestino: "doador@exemplo.com",
+      totalTentativas: 1,
+      provedor: "smtp",
+      motivoBloqueio: "Opt-out token=segredo123",
+      motivoFalha:
+        "SMTP error Authorization: Bearer abc.def.ghi password=minhasenha",
+      codigoErroProvedor: "535",
+      campanhaId: null,
+      reciboId: null,
+      recibo: null,
+      contato: null,
+      criadoEm: now,
+      aceitoEm: null,
+      entregueEm: null,
+      bloqueadoEm: null,
+      falhouEm: now,
+      ultimaTentativaEm: now,
+      chaveIdempotencia: null,
+      eventoDominioId: null,
+      tentativas: [],
+      webhooks: [],
+    };
+
+    const mockPrisma = {
+      envio: {
+        findMany: async () => [sampleRow],
+        count: async () => 1,
+        groupBy: async () => [{ estado: "falha", _count: { _all: 1 } }],
+        findFirst: async () => sampleRow,
+      },
+      instituicao: {
+        findFirst: async () => null,
+      },
+    } as any;
+
+    const listResult = await listMessageHistory(mockPrisma, {});
+    assert.equal(listResult.items.length, 1);
+    assert.doesNotMatch(
+      listResult.items[0].failureReason ?? "",
+      /abc\.def\.ghi|minhasenha/i,
+    );
+    assert.doesNotMatch(listResult.items[0].blockReason ?? "", /segredo123/i);
+
+    const detailResult = await getMessageHistoryDetail(
+      mockPrisma,
+      sampleRow.id,
+    );
+    assert.ok(detailResult);
+    assert.doesNotMatch(
+      detailResult.failureReason ?? "",
+      /abc\.def\.ghi|minhasenha/i,
+    );
+    assert.doesNotMatch(detailResult.blockReason ?? "", /segredo123/i);
+  });
 });

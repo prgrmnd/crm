@@ -15,9 +15,9 @@ import {
  * mensagens transacionais de recuperação de senha (PB-032 / PB-002).
  */
 export async function GET(request: NextRequest) {
+  if (!process.env.DATABASE_URL) return databaseNotConfigured();
   const user = await requireSession(request);
   if (user instanceof NextResponse) return user;
-  if (!process.env.DATABASE_URL) return databaseNotConfigured();
 
   const params = request.nextUrl.searchParams;
   const correlationId = resolveCorrelationId(request);

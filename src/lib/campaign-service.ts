@@ -133,16 +133,16 @@ export interface CampaignRecipientDetail {
 
 export interface CampaignDetail {
   id: string;
-  listId: string;
-  listName: string;
+  listId: string | null;
+  listName: string | null;
   createdById: string;
   createdByName: string;
-  previewId: string;
+  previewId: string | null;
   subject: string;
   body: string;
   status: string;
-  confirmedAt: string;
-  snapshotHash: string;
+  confirmedAt: string | null;
+  snapshotHash: string | null;
   totalAnalyzed: number;
   eligibleCount: number;
   blockedCount: number;
@@ -507,7 +507,10 @@ export async function createCampaignPreview(
   };
 }
 
-function dateToIso(value: Date | string): string {
+function dateToIso(value: Date | string): string;
+function dateToIso(value: Date | string | null | undefined): string | null;
+function dateToIso(value: Date | string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
   return value instanceof Date ? value.toISOString() : String(value);
 }
 
@@ -533,7 +536,7 @@ export async function getCampaignById(
   return {
     id: campaign.id,
     listId: campaign.listaId,
-    listName: campaign.lista.nome,
+    listName: campaign.lista?.nome ?? null,
     createdById: campaign.criadaPor.id,
     createdByName: campaign.criadaPor.nome,
     previewId: campaign.previaId,

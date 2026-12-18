@@ -1020,6 +1020,8 @@ export function createCRMController(model) {
     currentContactsReqId++;
     currentAdherenceReqId++;
     currentSuspensionReqId++;
+    currentMessageHistoryReqId++;
+    currentMessageDetailReqId++;
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelError = null;
@@ -1031,8 +1033,6 @@ export function createCRMController(model) {
       fetchServerLists();
     } else if (page === "losses") {
       fetchServerLosses();
-      currentMessageHistoryReqId++;
-      currentMessageDetailReqId++;
     } else if (page === "emails" && emailTab === "history") {
       messageHistoryPagination.page = 1;
       fetchServerMessageHistory();

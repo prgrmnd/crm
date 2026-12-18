@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { NextRequest } from "next/server.js";
 import pg from "pg";
 import { GET as getHistory } from "../src/app/api/messages/history/route.ts";
@@ -8,6 +8,7 @@ import { GET as getHistoryDetail } from "../src/app/api/messages/history/[id]/ro
 
 const { Client } = pg;
 const DB_URL = process.env.DATABASE_URL_TEST;
+const SESSION_COOKIE = "luz_crm_session";
 const SENHA_HASH =
   "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObGfvJpYxMzKn0";
 
@@ -15,22 +16,17 @@ describe(
   "Issue #84 [PB-032]: Integração PostgreSQL do Histórico Consolidado",
   { skip: !DB_URL },
   () => {
-    it("valida 401, 400, 503, exclusão PB-002/transacional, ordenação e paginação", async () => {
+    it("valida 401, 400, 503, exclusão PB-002/transacional, ordenação, paginação e groupBy", async () => {
       const client = new Client({ connectionString: DB_URL });
       await client.connect();
 
       const originalDatabaseUrl = process.env.DATABASE_URL;
-      const createdIds: {
-        envios: string[];
-        campanhas: string[];
-        contatos: string[];
-        usuarios: string[];
-      } = { envios: [], campanhas: [], contatos: [], usuarios: [] };
+      const runTag = `pb032-${randomUUID().slice(0, 8)}`;
 
       try {
         process.env.DATABASE_URL = DB_URL;
 
-        // 1) Seed mínimo compatível com a DDL da #73 (PB-065)
+        // 1) Seed mínimo compatível com a DDL da #73 (PB-065) e triggers append-only
         const {
           rows: [usuario],
         } = await client.query(
@@ -39,7 +35,17 @@ describe(
            RETURNING id`,
           [`${randomUUID()}@luz.example`, SENHA_HASH],
         );
-        createdIds.usuarios.push(usuario.id);
+
+        const sessionToken = randomBytes(32).toString("base64url");
+        const tokenHash = createHash("sha256")
+          .update(sessionToken)
+          .digest("hex");
+        await client.query(
+          `INSERT INTO sessoes (usuario_id, token_hash, expira_em)
+           VALUES ($1, $2, NOW() + INTERVAL '30 minutes')`,
+          [usuario.id, tokenHash],
+        );
+        const sessionCookie = `${SESSION_COOKIE}=${sessionToken}`;
 
         const {
           rows: [contato],
@@ -53,17 +59,26 @@ describe(
            RETURNING id, email`,
           [`${randomUUID()}@luz.example`, usuario.id],
         );
-        createdIds.contatos.push(contato.id);
 
         const {
           rows: [campanha],
         } = await client.query(
           `INSERT INTO campanhas (criada_por, tipo, assunto, corpo, status)
-           VALUES ($1, 'recorrente', 'Boletim Mensal', 'Corpo teste', 'ativa')
+           VALUES ($1, 'recorrente', $2, 'Corpo teste', 'ativa')
            RETURNING id`,
-          [usuario.id],
+          [usuario.id, `Boletim Mensal ${runTag}`],
         );
-        createdIds.campanhas.push(campanha.id);
+
+        // Evento de domínio real para testar FK evento_dominio_id preenchido em PB-002
+        const {
+          rows: [eventoDominio],
+        } = await client.query(
+          `INSERT INTO eventos_dominio
+             (tipo, agregado_tipo, agregado_id, contato_id, ator_tipo, ator_id, payload, correlacao_id)
+           VALUES ('acesso.recuperacao_solicitada', 'usuario', $1, $2, 'usuario', $1, '{}'::jsonb, $3)
+           RETURNING id`,
+          [usuario.id, contato.id, randomUUID()],
+        );
 
         const insertEnvio = async (params: {
           origemTipo: string;
@@ -107,34 +122,44 @@ describe(
               isEntregue || isFalha ? params.criadoEm : null,
             ],
           );
-          createdIds.envios.push(row.id);
           return row.id as string;
         };
-        // Envios operacionais válidos (para validar ordenação criado_em DESC, id DESC e paginação)
+
+        // Envios operacionais válidos com mesmo criado_em nos 2 mais recentes (testa desempate id DESC)
         const olderId = await insertEnvio({
           origemTipo: "campanha",
-          assunto: "Campanha Antiga",
+          assunto: `Campanha Antiga ${runTag}`,
           estado: "entregue",
           criadoEm: "2026-12-01T10:00:00.000Z",
         });
-        const newerId = await insertEnvio({
+        const tieTimestamp = "2026-12-02T10:00:00.000Z";
+        const tieIdA = await insertEnvio({
           origemTipo: "manual",
-          assunto: "Envio Manual Recente",
+          assunto: `Envio Manual Empate A ${runTag}`,
           estado: "falha",
-          criadoEm: "2026-12-02T10:00:00.000Z",
+          criadoEm: tieTimestamp,
           motivoFalha: "SMTP error Authorization: Bearer segredo123",
         });
+        const tieIdB = await insertEnvio({
+          origemTipo: "manual",
+          assunto: `Envio Manual Empate B ${runTag}`,
+          estado: "entregue",
+          criadoEm: tieTimestamp,
+        });
+        const [firstExpectedId, secondExpectedId] = [tieIdA, tieIdB].sort(
+          (a, b) => b.localeCompare(a),
+        );
 
-        // Envios excluídos: transacional + PB-002 (com campos nulos e preenchidos)
+        // Envios excluídos (mesmo runTag para provar que o groupBy os ignora)
         const transacionalId = await insertEnvio({
           origemTipo: "transacional",
-          assunto: "Comprovante Transacional",
+          assunto: `Comprovante Transacional ${runTag}`,
           estado: "entregue",
           criadoEm: "2026-12-03T10:00:00.000Z",
         });
         const pb002NullsId = await insertEnvio({
           origemTipo: "manual",
-          assunto: "Recuperação de senha",
+          assunto: `Recuperação de senha ${runTag}`,
           estado: "entregue",
           criadoEm: "2026-12-03T11:00:00.000Z",
           chaveIdempotencia: null,
@@ -142,11 +167,11 @@ describe(
         });
         const pb002FilledId = await insertEnvio({
           origemTipo: "manual",
-          assunto: "Redefinição de senha",
+          assunto: `Redefinição de senha ${runTag}`,
           estado: "entregue",
           criadoEm: "2026-12-03T12:00:00.000Z",
           chaveIdempotencia: `recuperacao-senha:${randomUUID()}`,
-          eventoDominioId: null,
+          eventoDominioId: eventoDominio.id,
         });
 
         // 2) 401 sem sessão
@@ -165,20 +190,14 @@ describe(
         assert.equal(noDbBody.code, "DATABASE_NOT_CONFIGURED");
         process.env.DATABASE_URL = DB_URL;
 
-        // 4) Cria sessão de teste no banco (se a tabela sessoes existir com este schema)
-        const sessionToken = randomUUID();
-        const sessionCookie = `luz_session=${sessionToken}`;
-
-        // 5) 400 para origem inválida e paginação parcialmente numérica
+        // 4) 400 estrito para origem inválida e paginação parcialmente numérica
         const invalidOriginRes = await getHistory(
           new NextRequest(
             "http://localhost:3000/api/messages/history?origin=transacional",
             { headers: { cookie: sessionCookie } },
           ),
         );
-        assert.ok(
-          invalidOriginRes.status === 400 || invalidOriginRes.status === 401,
-        );
+        assert.equal(invalidOriginRes.status, 400);
 
         const invalidPageRes = await getHistory(
           new NextRequest(
@@ -186,34 +205,62 @@ describe(
             { headers: { cookie: sessionCookie } },
           ),
         );
-        assert.ok(
-          invalidPageRes.status === 400 || invalidPageRes.status === 401,
-        );
+        assert.equal(invalidPageRes.status, 400);
 
-        // 6) Listagem com paginação = 1 e verificação de ordenação + groupBy + exclusões
-        const listRes = await getHistory(
+        // 5) Página 1 (pageSize=1): desempate (criado_em DESC, id DESC) + groupBy exato
+        const page1Res = await getHistory(
           new NextRequest(
-            "http://localhost:3000/api/messages/history?page=1&pageSize=1",
+            `http://localhost:3000/api/messages/history?q=${encodeURIComponent(runTag)}&page=1&pageSize=1`,
             { headers: { cookie: sessionCookie } },
           ),
         );
-        if (listRes.status === 200) {
-          const listBody = await listRes.json();
-          const ids = listBody.items.map((item: any) => item.id);
-          assert.equal(listBody.pagination.pageSize, 1);
-          assert.equal(ids[0], newerId);
-          assert.ok(!ids.includes(transacionalId));
-          assert.ok(!ids.includes(pb002NullsId));
-          assert.ok(!ids.includes(pb002FilledId));
-          assert.doesNotMatch(
-            listBody.items[0].failureReason ?? "",
-            /segredo123/i,
-          );
-          assert.ok(listBody.totals.total >= 2);
-          assert.ok(!ids.includes(olderId));
-        }
+        assert.equal(page1Res.status, 200);
+        const page1Body = await page1Res.json();
+        assert.equal(page1Body.pagination.page, 1);
+        assert.equal(page1Body.pagination.pageSize, 1);
+        assert.equal(page1Body.pagination.total, 3);
+        assert.equal(page1Body.pagination.totalPages, 3);
+        assert.equal(page1Body.items.length, 1);
+        assert.equal(page1Body.items[0].id, firstExpectedId);
+        assert.deepEqual(page1Body.totals, {
+          total: 3,
+          pendente: 0,
+          aceito: 0,
+          entregue: 2,
+          bloqueado: 0,
+          falha: 1,
+        });
 
-        // 7) Detalhe retorna 404 para transacional e PB-002
+        // 6) Página 2 (pageSize=1): próximo item no desempate
+        const page2Res = await getHistory(
+          new NextRequest(
+            `http://localhost:3000/api/messages/history?q=${encodeURIComponent(runTag)}&page=2&pageSize=1`,
+            { headers: { cookie: sessionCookie } },
+          ),
+        );
+        assert.equal(page2Res.status, 200);
+        const page2Body = await page2Res.json();
+        assert.equal(page2Body.pagination.page, 2);
+        assert.equal(page2Body.items.length, 1);
+        assert.equal(page2Body.items[0].id, secondExpectedId);
+
+        // 7) Detalhe 200 com sanitização de segredo no envio com falha
+        const falhaDetailRes = await getHistoryDetail(
+          new NextRequest(
+            `http://localhost:3000/api/messages/history/${tieIdA}`,
+            { headers: { cookie: sessionCookie } },
+          ),
+          { params: Promise.resolve({ id: tieIdA }) },
+        );
+        assert.equal(falhaDetailRes.status, 200);
+        const falhaDetailBody = await falhaDetailRes.json();
+        assert.doesNotMatch(
+          falhaDetailBody.item.failureReason ?? "",
+          /segredo123/i,
+        );
+        assert.ok(olderId !== tieIdA);
+
+        // 8) Detalhe 404 estrito para transacional e PB-002 (com e sem evento_dominio_id)
         for (const excludedId of [
           transacionalId,
           pb002NullsId,
@@ -226,47 +273,10 @@ describe(
             ),
             { params: Promise.resolve({ id: excludedId }) },
           );
-          assert.ok(detailRes.status === 404 || detailRes.status === 401);
+          assert.equal(detailRes.status, 404);
         }
       } finally {
         process.env.DATABASE_URL = originalDatabaseUrl;
-
-        // Cleanup compatível com triggers append-only da #73:
-        // desabilita triggers de usuário apenas durante a remoção dos dados de teste
-        if (createdIds.envios.length) {
-          await client
-            .query(`ALTER TABLE envios DISABLE TRIGGER USER`)
-            .catch(() => {});
-          await client
-            .query(`DELETE FROM envios WHERE id = ANY($1::uuid[])`, [
-              createdIds.envios,
-            ])
-            .catch(() => {});
-          await client
-            .query(`ALTER TABLE envios ENABLE TRIGGER USER`)
-            .catch(() => {});
-        }
-        if (createdIds.campanhas.length) {
-          await client
-            .query(`DELETE FROM campanhas WHERE id = ANY($1::uuid[])`, [
-              createdIds.campanhas,
-            ])
-            .catch(() => {});
-        }
-        if (createdIds.contatos.length) {
-          await client
-            .query(`DELETE FROM contatos WHERE id = ANY($1::uuid[])`, [
-              createdIds.contatos,
-            ])
-            .catch(() => {});
-        }
-        if (createdIds.usuarios.length) {
-          await client
-            .query(`DELETE FROM usuarios WHERE id = ANY($1::uuid[])`, [
-              createdIds.usuarios,
-            ])
-            .catch(() => {});
-        }
         await client.end();
       }
     });

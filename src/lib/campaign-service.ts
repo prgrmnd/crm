@@ -296,13 +296,20 @@ async function requireList(client: CampaignDatabase, listId: string) {
   }
   const list = await client.listaContato.findUnique({
     where: { id: listId },
-    select: { id: true, nome: true },
+    select: { id: true, nome: true, situacao: true },
   });
   if (!list) {
     throw new CampaignServiceError(
       404,
       "Lista de contatos não encontrada.",
       "LISTA_NAO_ENCONTRADA",
+    );
+  }
+  if (list.situacao !== "ativa") {
+    throw new CampaignServiceError(
+      409,
+      "A lista de contatos está arquivada. Selecione uma lista ativa.",
+      "LISTA_ARQUIVADA",
     );
   }
   return list;

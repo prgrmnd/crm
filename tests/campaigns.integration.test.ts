@@ -200,6 +200,18 @@ describe(
       return vinculo;
     }
 
+    /** Arquivamento lógico conforme a DDL de listas (PB-022/#71). */
+    async function archiveList(listId: string) {
+      await prisma.listaContato.update({
+        where: { id: listId, situacao: "ativa" },
+        data: {
+          situacao: "arquivada",
+          arquivadaEm: new Date(),
+          arquivadaPorId: ownerId,
+        },
+      });
+    }
+
     async function registerOptOut(contactId: string) {
       await prisma.respostaContato.create({
         data: {
@@ -433,6 +445,89 @@ describe(
         reasons({ opt_out: 1 }),
       );
       assert.equal(preview.body.recipients[0].reason, "opt_out");
+    });
+
+    test("lista arquivada recusa prévia e confirmação (inclusive arquivada após a prévia)", async () => {
+      const archivedList = await createList("arquivada");
+      const archivedContact = await createContact("Arquivada Antes");
+      await addToList(archivedList.id, archivedContact.id);
+      await archiveList(archivedList.id);
+
+      const refusedPreview = await requestPreview(archivedList.id, {
+        subject: "Assunto lista arquivada",
+        body: "Corpo lista arquivada",
+      });
+      assert.equal(refusedPreview.response.status, 409);
+      assert.equal(refusedPreview.body.code, "LISTA_ARQUIVADA");
+
+      const previewCount = await prisma.campanhaPrevia.count({
+        where: { listaId: archivedList.id },
+      });
+      assert.equal(previewCount, 0);
+
+      const list = await createList("arquivada-apos-previa");
+      const contact = await createContact("Arquivada Depois");
+      await addToList(list.id, contact.id);
+
+      const preview = await requestPreview(list.id, {
+        subject: "Assunto arquivado depois",
+        body: "Corpo arquivado depois",
+      });
+      assert.equal(preview.response.status, 201);
+      assert.equal(preview.body.eligibleCount, 1);
+
+      await archiveList(list.id);
+
+      const confirmation = await requestConfirmation({
+        listId: list.id,
+        previewToken: preview.body.previewToken,
+        subject: "Assunto arquivado depois",
+        body: "Corpo arquivado depois",
+      });
+      assert.equal(confirmation.response.status, 409);
+      assert.equal(confirmation.body.code, "LISTA_ARQUIVADA");
+
+      const campaign = await prisma.campanha.findFirst({
+        where: { previaId: preview.body.previewToken },
+      });
+      assert.equal(campaign, null);
+    });
+
+    test("contato com excluidoEm preenchido é bloqueado como contato_indisponivel", async () => {
+      const list = await createList("contato-excluido");
+      const contact = await createContact("Excluído");
+      await addToList(list.id, contact.id);
+      await prisma.contato.update({
+        where: { id: contact.id, excluidoEm: null },
+        data: { excluidoEm: new Date() },
+      });
+
+      const preview = await requestPreview(list.id, {
+        subject: "Assunto contato excluído",
+        body: "Corpo contato excluído",
+      });
+      assert.equal(preview.response.status, 201);
+      assert.equal(preview.body.total, 1);
+      assert.equal(preview.body.eligibleCount, 0);
+      assert.equal(preview.body.blockedCount, 1);
+      assert.deepEqual(
+        preview.body.blockedByReason,
+        reasons({ contato_indisponivel: 1 }),
+      );
+      assert.equal(preview.body.recipients[0].status, "bloqueado");
+      assert.equal(
+        preview.body.recipients[0].reason,
+        "contato_indisponivel",
+      );
+
+      const confirmation = await requestConfirmation({
+        listId: list.id,
+        previewToken: preview.body.previewToken,
+        subject: "Assunto contato excluído",
+        body: "Corpo contato excluído",
+      });
+      assert.equal(confirmation.response.status, 422);
+      assert.equal(confirmation.body.code, "SEM_DESTINATARIOS_ELEGIVEIS");
     });
 
     test("x-correlation-id é validado e propagado na prévia, confirmação e consulta", async () => {

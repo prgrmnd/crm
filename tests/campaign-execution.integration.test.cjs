@@ -7,6 +7,11 @@ const at = (n = 0) => new Date(start + n * week);
 
 // O teste usa conexões distintas e dados sintéticos persistentes no banco descartável.
 testWithDatabase("[PB-031] execução no servidor e Hub", async (client, t) => {
+  const previousDatabaseUrl = process.env.DATABASE_URL;
+  t.after(() => {
+    if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = previousDatabaseUrl;
+  });
   process.env.DATABASE_URL = process.env.DATABASE_URL_TEST;
   const { getPrismaClient } = await import("../src/lib/prisma.ts");
   const { changeCampaign } = await import("../src/lib/campaign-lifecycle.ts");
@@ -238,6 +243,93 @@ testWithDatabase("[PB-031] execução no servidor e Hub", async (client, t) => {
         ["falha_transitoria", "bloqueado"],
       );
       assert.equal(f.calls.length, 1);
+    },
+  );
+  await t.test(
+    "orçamento esgotado antes do envio permite retentativa segura",
+    async (t) => {
+      const f = await fixture(2, true);
+      await f.activate();
+      // Avança apenas o relógio monotônico na primeira consulta de elegibilidade.
+      let elapsed = 0;
+      t.mock.method(performance, "now", () => elapsed);
+      const delayed = db.$extends({
+        query: {
+          campanhaDestinatario: {
+            findUniqueOrThrow({ args, query }) {
+              elapsed = 12_000;
+              return query(args);
+            },
+          },
+        },
+      });
+      const result = await f.run(0, f.accept, delayed);
+      assert.equal(result.pending, 1);
+      assert.equal(f.calls.length, 1);
+      const [pending] = (await f.history()).filter(
+        (row) => row.estado === "pendente",
+      );
+      assert.equal(pending.resultado, "falha_transitoria");
+      assert.equal(pending.codigo_erro, "prazo_insuficiente_antes_do_envio");
+      assert.equal(await f.run(), null);
+      await f.expire();
+      assert.equal((await f.run()).status, "executada");
+      assert.deepEqual(
+        f.calls.map((m) => m.to).sort(),
+        f.contacts.map((c) => c.email).sort(),
+      );
+      assert.deepEqual((await f.history()).map((r) => r.resultado).sort(), [
+        "aceito",
+        "aceito",
+        "falha_transitoria",
+      ]);
+    },
+  );
+  await t.test(
+    "transporte lento registra resultado incerto e libera o próximo destinatário",
+    async () => {
+      const f = await fixture(2, true);
+      await f.activate();
+      // O primeiro adaptador ignora o sinal e só responderia após a transação.
+      let late, rejectLate;
+      try {
+        const result = await f.run(0, () => {
+          if (f.calls.length > 1) {
+            rejectLate(new Error("Resposta tardia após o timeout"));
+            return f.accept();
+          }
+          return new Promise((resolve, reject) => {
+            rejectLate = reject;
+            late = setTimeout(() => resolve(f.accept()), 16_000);
+          });
+        });
+        assert.equal(result.failed, 1);
+        assert.equal(result.pending, 0);
+        assert.equal(result.status, "falhou");
+        assert.equal(f.calls.length, 2);
+        assert.equal(f.calls[0].signal.aborted, true);
+        assert.equal(f.calls[1].signal.aborted, false);
+        const rows = await sql(
+          `SELECT estado, resultado, codigo_erro FROM envios e
+         JOIN envio_tentativas t ON t.envio_id=e.id WHERE e.id=$1`,
+          f.calls[0].correlationId,
+        );
+        assert.deepEqual(rows, [
+          {
+            estado: "falha",
+            resultado: "falha",
+            codigo_erro: "resultado_incerto",
+          },
+        ]);
+        assert.deepEqual((await f.history()).map((r) => r.estado).sort(), [
+          "aceito",
+          "falha",
+        ]);
+        assert.equal(await f.run(), null);
+        assert.equal(f.calls.length, 2);
+      } finally {
+        clearTimeout(late);
+      }
     },
   );
   await t.test("erro sem confirmação não é reenviado", async () => {

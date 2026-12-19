@@ -4,6 +4,9 @@ import { planRecovery } from "./campaign-recovery.ts";
 type Tx = Prisma.TransactionClient;
 const LEASE_MS = 60_000;
 const MAX_ATTEMPTS = 3;
+const DELIVERY_TRANSACTION_MS = 15_000;
+const TRANSPORT_TIMEOUT_MS = 8_000;
+const RECORD_MARGIN_MS = 3_000;
 const IN_FLIGHT = "PB031_AGUARDANDO_CONFIRMACAO";
 
 // A chamada deve submeter imediatamente. Só a recusa comprovada admite retry.
@@ -14,6 +17,7 @@ export interface CampaignTransport {
     text: string;
     idempotencyKey: string;
     correlationId: string;
+    signal?: AbortSignal;
   }): Promise<
     | {
         driver: string;
@@ -23,6 +27,30 @@ export interface CampaignTransport {
       }
     | { rejected: true; transient: boolean }
   >;
+}
+
+async function sendWithTimeout(
+  transport: CampaignTransport,
+  message: Parameters<CampaignTransport["send"]>[0],
+  timeoutMs: number,
+) {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      // O prazo vence mesmo se o adaptador ignorar o sinal ou reportar recusa ao abortar.
+      reject(new Error("Tempo de submissão excedido"));
+      controller.abort();
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([
+      transport.send({ ...message, signal: controller.signal }),
+      deadline,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function reserve(tx: Tx, reference: Date, agendaId?: string) {
@@ -287,20 +315,32 @@ async function deliver(
   try {
     await db.$transaction(
       async (tx) => {
+        const sendDeadline =
+          performance.now() + DELIVERY_TRANSACTION_MS - RECORD_MARGIN_MS;
         const version = await lock(tx, work);
         checking = true;
         const reason = await blocked(tx, e);
         checking = false;
         if (reason) return record(tx, e, { kind: "bloqueado", reason });
+        const timeoutMs = Math.min(
+          TRANSPORT_TIMEOUT_MS,
+          sendDeadline - performance.now(),
+        );
+        if (timeoutMs <= 0)
+          return record(tx, e, retry(e, "prazo_insuficiente_antes_do_envio"));
         let outcome: Outcome;
         try {
-          const response = await transport.send({
-            to: e.emailDestino,
-            subject: e.assunto,
-            text: version.corpo,
-            idempotencyKey: e.chaveIdempotencia!,
-            correlationId: e.id,
-          });
+          const response = await sendWithTimeout(
+            transport,
+            {
+              to: e.emailDestino,
+              subject: e.assunto,
+              text: version.corpo,
+              idempotencyKey: e.chaveIdempotencia!,
+              correlationId: e.id,
+            },
+            timeoutMs,
+          );
           if ("rejected" in response && response.rejected) {
             outcome = response.transient
               ? retry(e, "recusa_transitoria")
@@ -324,7 +364,7 @@ async function deliver(
         }
         await record(tx, e, outcome);
       },
-      { timeout: 15000 },
+      { timeout: DELIVERY_TRANSACTION_MS },
     );
   } catch (error) {
     if (!checking) throw error;

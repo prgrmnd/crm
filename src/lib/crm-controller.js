@@ -4974,8 +4974,10 @@ export function createCRMController(model) {
 
   async function campaignForm(listId = "", contactId = "", draft = {}) {
     const selectedContact = contactId ? findContactById(contactId) : null;
-    if (contactId && !selectedContact)
-      throw Error("Contato não encontrado para a campanha.");
+    if (contactId && !selectedContact) {
+      toast("Contato não encontrado para a campanha.", "error");
+      return;
+    }
 
     let activeLists = [];
     try {
@@ -4984,8 +4986,10 @@ export function createCRMController(model) {
       toast(err.message, "error");
       return;
     }
-    if (!activeLists.length)
-      throw Error("Crie uma lista de contatos ativa antes da campanha.");
+    if (!activeLists.length) {
+      toast("Crie uma lista de contatos ativa antes da campanha.", "error");
+      return;
+    }
 
     const initialListId =
       (listId && activeLists.some((l) => l.id === listId) && listId) ||
@@ -5051,35 +5055,38 @@ export function createCRMController(model) {
     let totalPages = 1;
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     campaignAbort = controller;
+    try {
+      do {
+        const request = buildCampaignPreviewRequest({
+          subject,
+          body,
+          page,
+          pageSize: CAMPAIGN_PREVIEW_PAGE_SIZE,
+        });
+        const preview = await campaignApi(
+          `/api/lists/${encodeURIComponent(targetList.id)}/campaigns/preview`,
+          request,
+          {},
+          { signal: controller?.signal },
+        );
+        if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+        pages.push(preview);
+        totalPages = Number(preview.totalPages) || 1;
+        page++;
+      } while (page <= totalPages && page <= CAMPAIGN_PREVIEW_MAX_PAGES);
 
-    do {
-      const request = buildCampaignPreviewRequest({
+      const preview = mergeCampaignPreviewPages(pages);
+      if (!preview) throw Error("Não foi possível carregar o público da campanha.");
+      if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      campaignReview(preview, {
+        ...context,
+        list: targetList,
         subject,
         body,
-        page,
-        pageSize: CAMPAIGN_PREVIEW_PAGE_SIZE,
-      });
-      const preview = await campaignApi(
-        `/api/lists/${encodeURIComponent(targetList.id)}/campaigns/preview`,
-        request,
-        {},
-        { signal: controller?.signal },
-      );
-      if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
-      pages.push(preview);
-      totalPages = Number(preview.totalPages) || 1;
-      page++;
-    } while (page <= totalPages && page <= CAMPAIGN_PREVIEW_MAX_PAGES);
-
-    const preview = mergeCampaignPreviewPages(pages);
-    if (!preview) throw Error("Não foi possível carregar o público da campanha.");
-    if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
-    campaignReview(preview, {
-      ...context,
-      list: targetList,
-      subject,
-      body,
-    }, reqId);
+      }, reqId);
+    } finally {
+      if (campaignAbort === controller) campaignAbort = null;
+    }
   }
 
   function campaignRecipientRows(recipients, emptyMessage) {

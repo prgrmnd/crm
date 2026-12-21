@@ -168,7 +168,14 @@ export async function bulkAddContactsToList(
   const selection = parseSelection(input);
   const list = await tx.listaContato.findUnique({ where: { id: listId } });
   if (!list) {
-    throw new ContactServiceError(404, "Lista de contatos não encontrada.");
+    throw new ContactServiceError(404, "Lista de contatos não encontrada.", "LIST_NOT_FOUND");
+  }
+  if (list.situacao === "arquivada") {
+    throw new ContactServiceError(
+      409,
+      "Não é possível adicionar contatos a uma lista arquivada.",
+      "LIST_ARCHIVED",
+    );
   }
 
   let targetIds: string[] = [];
@@ -219,15 +226,20 @@ export async function bulkAddContactsToList(
     return { listId: list.id, requested, matched, added: 0, alreadyLinked: 0, correlationId };
   }
 
-  const insertResult = await tx.listaContatoVinculo.createMany({
-    data: targetIds.map((contatoId) => ({
-      listaId: list.id,
-      contatoId,
-      adicionadoPorId: actor.id,
-    })),
-    skipDuplicates: true,
-  });
-  const added = insertResult.count;
+  let added = 0;
+  const INSERT_BATCH_SIZE = 1000;
+  for (let offset = 0; offset < targetIds.length; offset += INSERT_BATCH_SIZE) {
+    const batch = targetIds.slice(offset, offset + INSERT_BATCH_SIZE);
+    const insertResult = await tx.listaContatoVinculo.createMany({
+      data: batch.map((contatoId) => ({
+        listaId: list.id,
+        contatoId,
+        adicionadoPorId: actor.id,
+      })),
+      skipDuplicates: true,
+    });
+    added += insertResult.count;
+  }
   const alreadyLinked = Math.max(0, targetIds.length - added);
 
   await recordAuditEvent(

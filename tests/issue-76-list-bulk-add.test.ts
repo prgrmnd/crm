@@ -578,6 +578,100 @@ describe(
       );
     });
 
+    test("retorna HTTP 409 LIST_ARCHIVED para lista arquivada", async () => {
+      const prisma = getPrismaClient();
+      const list = await seedList("Lista Arquivada #76");
+      await prisma.listaContato.update({
+        where: { id: list.id },
+        data: {
+          situacao: "arquivada",
+          arquivadaEm: new Date(),
+          arquivadaPorId: actorId,
+        },
+      });
+      const c1 = await seedContact({ nome: "Contato Lista Arquivada" });
+
+      const req = createRequest(
+        `http://localhost/api/lists/${list.id}/contacts/bulk`,
+        { selection: { mode: "explicit", contactIds: [c1.id] } },
+        sessionToken,
+      );
+      const res = await POST(req, { params: Promise.resolve({ id: list.id }) });
+      assert.equal(res.status, 409);
+      const payload = await res.json();
+      assert.equal(payload.code, "LIST_ARCHIVED");
+    });
+
+    test("permite reincluir contato previamente desvinculado mantendo histórico append-only", async () => {
+      const prisma = getPrismaClient();
+      const list = await seedList("Lista Reinclusao #76");
+      const c1 = await seedContact({ nome: "Contato Desvinculado" });
+
+      const res1 = await POST(
+        createRequest(
+          `http://localhost/api/lists/${list.id}/contacts/bulk`,
+          { selection: { mode: "explicit", contactIds: [c1.id] } },
+          sessionToken,
+        ),
+        { params: Promise.resolve({ id: list.id }) },
+      );
+      assert.equal(res1.status, 200);
+      const p1 = await res1.json();
+      assert.equal(p1.added, 1);
+
+      await prisma.listaContatoVinculo.updateMany({
+        where: { listaId: list.id, contatoId: c1.id, removidoEm: null },
+        data: { removidoEm: new Date(), removidoPorId: actorId },
+      });
+
+      const res2 = await POST(
+        createRequest(
+          `http://localhost/api/lists/${list.id}/contacts/bulk`,
+          { selection: { mode: "explicit", contactIds: [c1.id] } },
+          sessionToken,
+        ),
+        { params: Promise.resolve({ id: list.id }) },
+      );
+      assert.equal(res2.status, 200);
+      const p2 = await res2.json();
+      assert.equal(p2.added, 1);
+      assert.equal(p2.alreadyLinked, 0);
+
+      const activeLinks = await prisma.listaContatoVinculo.findMany({
+        where: { listaId: list.id, contatoId: c1.id, removidoEm: null },
+      });
+      assert.equal(activeLinks.length, 1);
+    });
+
+    test("retorna HTTP 503 DATABASE_NOT_CONFIGURED quando autenticado sem DATABASE_URL", async () => {
+      const listId = randomUUID();
+      const prevUrl = process.env.DATABASE_URL;
+      delete process.env.DATABASE_URL;
+      try {
+        const resNoCookie = await POST(
+          createRequest(`http://localhost/api/lists/${listId}/contacts/bulk`, {
+            selection: { mode: "explicit", contactIds: [randomUUID()] },
+          }),
+          { params: Promise.resolve({ id: listId }) },
+        );
+        assert.equal(resNoCookie.status, 401);
+
+        const resWithCookie = await POST(
+          createRequest(
+            `http://localhost/api/lists/${listId}/contacts/bulk`,
+            { selection: { mode: "explicit", contactIds: [randomUUID()] } },
+            sessionToken,
+          ),
+          { params: Promise.resolve({ id: listId }) },
+        );
+        assert.equal(resWithCookie.status, 503);
+        const payload = await resWithCookie.json();
+        assert.equal(payload.code, "DATABASE_NOT_CONFIGURED");
+      } finally {
+        if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+      }
+    });
+
     test("falha com payload inválido", async () => {
       const list = await seedList("Lista Payload Invalido");
       const req = createRequest(

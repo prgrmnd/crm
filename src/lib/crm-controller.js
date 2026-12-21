@@ -1,5 +1,16 @@
 import D from "./domain.cjs";
 import { lossCivilDate, nextLossCivilDate } from "./loss-dates.mjs";
+import {
+  CAMPAIGN_PREVIEW_MAX_PAGES,
+  CAMPAIGN_PREVIEW_PAGE_SIZE,
+  buildCampaignPreviewRequest,
+  buildLifecycleSaveRequest,
+  buildLifecycleTransitionRequest,
+  defaultCampaignSchedule,
+  groupCampaignRecipients,
+  isCampaignRequestCurrent,
+  mergeCampaignPreviewPages,
+} from "./campaign-editor.js";
 
 export function createCRMController(model) {
   const { view, runtime } = model;
@@ -266,6 +277,8 @@ export function createCRMController(model) {
     currentListsReqId = 0,
     currentListDetailReqId = 0,
     currentImportReportReqId = 0,
+    currentCampaignReqId = 0,
+    campaignAbort = null,
     activeImportReportState = { importId: "", listId: "", status: "", page: 1 },
     messageHistoryItems = null,
     messageHistoryTotals = {
@@ -939,6 +952,7 @@ export function createCRMController(model) {
     currentListsReqId++;
     currentListDetailReqId++;
     currentImportReportReqId++;
+    invalidateCampaignRequests();
     messageHistoryItems = null;
     messageHistoryTotals = {
       total: 0,
@@ -1027,6 +1041,7 @@ export function createCRMController(model) {
     currentSuspensionReqId++;
     currentMessageHistoryReqId++;
     currentMessageDetailReqId++;
+    invalidateCampaignRequests();
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelError = null;
@@ -2943,11 +2958,33 @@ export function createCRMController(model) {
     });
   }
   let returnFocus;
+  function invalidateCampaignRequests() {
+    currentCampaignReqId++;
+    if (campaignAbort) {
+      try {
+        campaignAbort.abort();
+      } catch {}
+      campaignAbort = null;
+    }
+  }
+  function startCampaignAbortController() {
+    if (campaignAbort) {
+      try {
+        campaignAbort.abort();
+      } catch {}
+      campaignAbort = null;
+    }
+    const controller =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
+    campaignAbort = controller;
+    return controller;
+  }
   function closeModal() {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
     currentListDetailReqId++;
     currentImportReportReqId++;
+    invalidateCampaignRequests();
     currentMessageDetailReqId++;
     const m = $("#modal");
     if (m.open) m.close();
@@ -4934,60 +4971,350 @@ export function createCRMController(model) {
       "Importar contatos",
     );
   }
-  function campaignForm(listId = "", contactId = "") {
-    if (!state.lists.length && !contactId)
-      throw Error("Crie uma lista de contatos antes da campanha.");
+  async function campaignApi(path, payload, headers = {}, options = {}) {
+    const response = await fetch(path, {
+      method: options.method || "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: payload === undefined ? undefined : JSON.stringify(payload),
+      signal: options.signal,
+      cache: options.cache,
+    });
+    if (response.status === 401) {
+      logout("Sua sessão expirou. Entre novamente.");
+      throw Error("Sua sessão expirou. Entre novamente.");
+    }
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = Error(
+        result.error || "Não foi possível concluir a operação da campanha.",
+      );
+      error.status = response.status;
+      error.code = result.code;
+      throw error;
+    }
+    return result;
+  }
+
+  async function loadCampaignLists(signal) {
+    const res = await fetch("/api/lists?status=ativa", {
+      cache: "no-store",
+      signal,
+    });
+    if (res.status === 401) {
+      logout("Sua sessão expirou. Entre novamente.");
+      throw Error("Sua sessão expirou. Entre novamente.");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !Array.isArray(data.lists)) {
+      throw Error(data.error || "Não foi possível carregar as listas de contatos.");
+    }
+    return data.lists;
+  }
+
+  async function campaignForm(listId = "", contactId = "", draft = {}) {
+    const selectedContact = contactId ? findContactById(contactId) : null;
+    if (contactId && !selectedContact) {
+      toast("Contato não encontrado para a campanha.", "error");
+      return;
+    }
+
+    const reqId = ++currentCampaignReqId;
+    const controller = startCampaignAbortController();
+    let activeLists = [];
+    try {
+      activeLists = await loadCampaignLists(controller?.signal);
+    } catch (err) {
+      if (err?.name === "AbortError" || !isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      toast(err.message, "error");
+      return;
+    } finally {
+      if (campaignAbort === controller) campaignAbort = null;
+    }
+    if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+    if (!activeLists.length) {
+      toast("Crie uma lista de contatos ativa antes da campanha.", "error");
+      return;
+    }
+
+    const initialListId =
+      (listId && activeLists.some((l) => l.id === listId) && listId) ||
+      activeLists[0]?.id ||
+      "";
+    const schedule = draft.schedule || defaultCampaignSchedule();
+
     formModal(
       "Uma mensagem pode aproximar",
-      `${
-        contactId
-          ? `<div class="notice green">Para ${esc(state.contacts.find((c) => c.id === contactId).name)}</div>`
-          : selectField(
-              "Lista de destinatários *",
-              "listId",
-              state.lists.map((l) => [l.id, l.name]),
-              listId || state.lists[0]?.id,
-            )
-      }${field("Assunto da mensagem *", "subject", "", "text", 'required maxlength="180"')}<div class="field"><label for="f-body">Mensagem *</label><textarea id="f-body" name="body" required maxlength="10000" rows="6" placeholder="Olá! Queremos compartilhar um pouco do que estamos construindo juntos…"></textarea></div><small>Contatos descadastrados ou sem e-mail ficam fora do envio.</small>`,
-      (d) => {
-        const ids = contactId
-          ? [contactId]
-          : state.lists.find((l) => l.id === d.listId).contacts;
-        const eligible = ids.filter((id) => {
-          const c = state.contacts.find((c) => c.id === id);
-          return c?.email && !c.optOut;
-        });
-        if (!eligible.length)
-          throw Error("Nenhum destinatário elegível nesta lista.");
-        modal(
-          "Revise a mensagem",
-          `<div class="notice green">${eligible.length} destinatário(s) elegível(is) · ${ids.length - eligible.length} excluído(s)</div><h3 style="margin-bottom:15px">${esc(d.subject)}</h3><div class="campaign-preview">${esc(d.body)}</div>`,
-          button("Voltar", "campaign-back") +
-            button("Confirmar envio", "campaign-send", "", "", "mail"),
-        );
-        $("[data-action=campaign-send]").onclick = (e) => {
-          e.stopPropagation();
-          try {
-            activeUser();
-            const n = D.send(state, user, ids, d.subject, d.body);
-            save();
-            closeModal();
-            render();
-            toast(n + " mensagens registradas nas linhas do tempo.");
-          } catch (err) {
-            toast(err.message, "error");
-          }
-        };
-        $("[data-action=campaign-back]").onclick = (e) => {
-          e.stopPropagation();
-          campaignForm(d.listId, contactId);
-          $("[name=subject]").value = d.subject;
-          $("[name=body]").value = d.body;
-        };
+      `${contactId
+        ? `<div class="notice green">Campanha para o contexto de ${esc(selectedContact.name)}. Selecione a lista ativa que contém o público desta campanha.</div>`
+        : ""}${selectField(
+            "Lista de destinatários *",
+            "listId",
+            activeLists.map((l) => [l.id, l.name + (l.contactCount != null ? ` (${l.contactCount})` : "")]),
+            initialListId,
+          )}${field("Assunto da mensagem *", "subject", draft.subject || "", "text", 'required maxlength="180"')}<div class="field"><label for="f-body">Mensagem *</label><textarea id="f-body" name="body" required maxlength="10000" rows="6" placeholder="Olá! Queremos compartilhar um pouco do que estamos construindo juntos…">${esc(draft.body || "")}</textarea></div><div class="notice">O público é calculado no servidor no momento da revisão. Contatos descadastrados, sem e-mail válido, indisponíveis ou sem preferência vigente ficam bloqueados. A aprovação só ocorre após revisão explícita e usa a janela mínima de 30 minutos.</div>`,
+      async (d) => {
+        const targetList = activeLists.find((l) => l.id === d.listId);
+        if (!targetList) throw Error("Selecione uma lista ativa.");
+
+        const reqId = ++currentCampaignReqId;
+        const controller = startCampaignAbortController();
+        try {
+          const saveResult = await campaignApi(
+            "/api/campaigns/lifecycle",
+            buildLifecycleSaveRequest({
+              campaignId: draft.campaignId,
+              versionId: draft.versionId,
+              listId: targetList.id,
+              subject: d.subject,
+              body: d.body,
+              schedule,
+            }),
+            { "Idempotency-Key": generateIdempotencyKey() },
+            { signal: controller?.signal },
+          );
+          if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+          await campaignPreview(targetList, d.subject, d.body, {
+            contactId,
+            sourceListId: contactId ? "" : targetList.id,
+            campaignId: saveResult.campaignId,
+            versionId: saveResult.versionId,
+            schedule,
+          }, reqId);
+        } catch (err) {
+          if (err?.name === "AbortError") return;
+          if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+          throw err;
+        } finally {
+          if (campaignAbort === controller) campaignAbort = null;
+        }
       },
-      "Revisar mensagem",
+      "Revisar público",
+      true,
     );
   }
+
+  async function campaignPreview(targetList, subject, body, context, reqId) {
+    const pages = [];
+    let page = 1;
+    let totalPages = 1;
+    const controller = startCampaignAbortController();
+    try {
+      do {
+        const request = buildCampaignPreviewRequest({
+          subject,
+          body,
+          page,
+          pageSize: CAMPAIGN_PREVIEW_PAGE_SIZE,
+        });
+        const preview = await campaignApi(
+          `/api/lists/${encodeURIComponent(targetList.id)}/campaigns/preview`,
+          request,
+          {},
+          { signal: controller?.signal },
+        );
+        if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+        pages.push(preview);
+        totalPages = Number(preview.totalPages) || 1;
+        page++;
+      } while (page <= totalPages && page <= CAMPAIGN_PREVIEW_MAX_PAGES);
+
+      const preview = mergeCampaignPreviewPages(pages);
+      if (!preview) throw Error("Não foi possível carregar o público da campanha.");
+      if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      let reviewResult = null;
+      if (preview.eligibleCount > 0) {
+        activeUser();
+        reviewResult = await campaignApi(
+          "/api/campaigns/lifecycle",
+          buildLifecycleTransitionRequest("review", context),
+          { "Idempotency-Key": generateIdempotencyKey() },
+          { signal: controller?.signal },
+        );
+        if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      }
+      campaignReview(preview, {
+        ...context,
+        campaignId: reviewResult?.campaignId || context.campaignId,
+        versionId: reviewResult?.versionId || context.versionId,
+        list: targetList,
+        subject,
+        body,
+      }, reqId);
+    } finally {
+      if (campaignAbort === controller) campaignAbort = null;
+    }
+  }
+
+  function campaignRecipientRows(recipients, emptyMessage) {
+    if (!recipients.length) return `<p class="muted">${esc(emptyMessage)}</p>`;
+    return `<div class="review-recipient-list">${recipients
+      .map(
+        (recipient) =>
+          `<div class="review-recipient"><b>${esc(recipient.name)}</b><small>${esc(recipient.email || "Sem e-mail")}${recipient.reasonLabel ? " · " + esc(recipient.reasonLabel) : " · Elegível"}</small></div>`,
+      )
+      .join("")}</div>`;
+  }
+
+  function campaignReview(preview, context, reqId) {
+    const { eligible, blocked } = groupCampaignRecipients(preview.recipients);
+    const canConfirm = preview.eligibleCount > 0;
+
+    modal(
+      "Revisar e aprovar campanha",
+      `<p class="notice green">${preview.total} analisados · ${preview.eligibleCount} elegíveis · ${preview.blockedCount} bloqueados</p><p class="muted"><b>${esc(context.list.name)}</b>${preview.totalPages > 1 ? " · relação nominal consolidada" : ""}</p><h3>${esc(preview.subject)}</h3><div class="campaign-preview">${esc(context.body)}</div><h3 style="margin-top:22px">Elegíveis (${eligible.length})</h3>${campaignRecipientRows(eligible, "Nenhum destinatário elegível nesta lista.")}<h3 style="margin-top:22px">Bloqueados (${blocked.length})</h3>${campaignRecipientRows(blocked, "Nenhum contato bloqueado.")}<p class="notice">A aprovação registra revisão explícita, congela a relação nominal no servidor e ativa a agenda (janela mínima de 30 minutos). Alterações posteriores na lista não afetam esta versão.</p>`,
+      button("Voltar", "campaign-back") +
+        (canConfirm
+          ? button("Aprovar e congelar público", "campaign-freeze", "", "", "check")
+          : ""),
+      true,
+    );
+
+    $("[data-action=campaign-back]").onclick = (e) => {
+      e.stopPropagation();
+      if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      campaignForm(context.sourceListId, context.contactId, {
+        campaignId: context.campaignId,
+        versionId: context.versionId,
+        subject: preview.subject,
+        body: context.body,
+        schedule: context.schedule,
+      });
+    };
+
+    const freezeButton = $("[data-action=campaign-freeze]");
+    if (!freezeButton) return;
+    const activateIdempotencyKey = generateIdempotencyKey();
+    freezeButton.onclick = async (e) => {
+      e.stopPropagation();
+      if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      freezeButton.disabled = true;
+      const controller = startCampaignAbortController();
+      try {
+        activeUser();
+        const activate = await campaignApi(
+          "/api/campaigns/lifecycle",
+          buildLifecycleTransitionRequest("activate", context),
+          { "Idempotency-Key": activateIdempotencyKey },
+          { signal: controller?.signal },
+        );
+        if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+
+        const campaignId = activate.campaignId || context.campaignId;
+        const versionId = activate.versionId || context.versionId;
+        const entry = {
+          id: campaignId,
+          subject: preview.subject,
+          body: context.body,
+          contacts: eligible.map((recipient) => recipient.contactId),
+          at: new Date().toISOString(),
+          serverCampaignId: campaignId,
+          versionId,
+          listId: context.list.id,
+          listName: context.list.name,
+          status: activate.status || "ativa",
+        };
+        const existing = state.campaigns.findIndex((item) => item.id === campaignId);
+        if (existing >= 0) state.campaigns[existing] = entry;
+        else state.campaigns.unshift(entry);
+        save();
+
+        render();
+        toast(`${preview.eligibleCount} destinatário(s) congelado(s) nesta campanha.`);
+        await campaignDetail(campaignId);
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+        if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+        freezeButton.disabled = false;
+        toast(err.message, "error");
+        // Recarrega a edição quando a revisão ficou desatualizada/expirada.
+        if (err.status === 409 || err.status === 422) {
+          campaignForm(context.sourceListId, context.contactId, {
+            campaignId: context.campaignId,
+            versionId: context.versionId,
+            subject: preview.subject,
+            body: context.body,
+            schedule: context.schedule,
+          });
+        }
+      } finally {
+        if (campaignAbort === controller) campaignAbort = null;
+      }
+    };
+  }
+  async function campaignDetail(id, options = {}) {
+    const local = state.campaigns.find((campaign) => campaign.id === id);
+    if (!local) throw Error("Campanha não encontrada.");
+
+    if (!local.serverCampaignId) {
+      modal(
+        esc(local.subject),
+        `<p class="muted" style="margin-bottom:18px">${time(local.at)} · ${(local.contacts || []).length} destinatários</p><div class="campaign-preview">${esc(local.body)}</div><h3 style="margin:22px 0 10px">Destinatários</h3><p style="font-size:12px">${(local.contacts || []).map((contactId) => esc(state.contacts.find((c) => c.id === contactId)?.name || "Contato removido")).join(", ")}</p>`,
+      );
+      return;
+    }
+
+    const reqId = options.reqId ?? ++currentCampaignReqId;
+    const controller = options.signal ? null : startCampaignAbortController();
+    try {
+      const response = await fetch(`/api/campaigns/${encodeURIComponent(local.serverCampaignId)}`, {
+        cache: "no-store",
+        signal: options.signal || controller?.signal,
+      });
+      if (response.status === 401) {
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      const result = await response.json().catch(() => ({}));
+      if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      if (!response.ok || !result.campaign)
+        throw Error(result.error || "Não foi possível consultar a campanha.");
+      const campaign = result.campaign;
+      const canClone = true;
+      modal(
+        esc(campaign.subject),
+        `<p class="notice green">Campanha ${esc(campaign.status)} · ${campaign.eligibleCount} destinatário(s) congelado(s) · ${campaign.blockedCount} bloqueado(s) na revisão</p><p class="muted" style="margin-bottom:14px">Lista de origem: <b>${esc(campaign.listName || local.listName || "—")}</b>${campaign.confirmedAt ? ` · Aprovada em ${date(campaign.confirmedAt)} ${time(campaign.confirmedAt)}` : ""}</p><div class="campaign-preview">${esc(campaign.body)}</div><h3 style="margin-top:22px">Relação nominal congelada</h3><div class="review-recipient-list">${(campaign.recipients || []).map((recipient) => `<div class="review-recipient"><b>${esc(recipient.name)}</b><small>${esc(recipient.email)} · ${esc(recipient.status)}</small></div>`).join("") || `<p class="muted">Nenhum destinatário congelado.</p>`}</div><p class="notice">Esta relação foi gravada no momento da aprovação. Inclusões, remoções ou alterações de cadastro posteriores na lista não modificam esta campanha.</p>`,
+        button("Fechar", "close") +
+          (canClone ? button("Nova versão", "campaign-new-version", campaign.id, "secondary") : ""),
+        true,
+      );
+      const cloneButton = $("[data-action=campaign-new-version]");
+      if (cloneButton) {
+        cloneButton.onclick = async (e) => {
+          e.stopPropagation();
+          if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+          // Nova versão da mesma campanha: reutiliza campaignId no save do lifecycle.
+          const listController = startCampaignAbortController();
+          let lists = [];
+          try {
+            lists = await loadCampaignLists(listController?.signal);
+          } catch (err) {
+            if (err?.name === "AbortError" || !isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+            toast(err.message, "error");
+            return;
+          } finally {
+            if (campaignAbort === listController) campaignAbort = null;
+          }
+          if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+          const sourceListId = lists.some((l) => l.id === campaign.listId) ? campaign.listId : (lists[0]?.id || "");
+          if (!sourceListId) { toast("Selecione uma lista ativa para criar uma nova versão.", "error"); return; }
+          campaignForm(sourceListId, "", {
+            campaignId: campaign.id,
+            versionId: campaign.versionId || local.versionId || "",
+            subject: campaign.subject,
+            body: campaign.body,
+            schedule: defaultCampaignSchedule(),
+          });
+        };
+      }
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+      if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      toast(err.message, "error");
+    } finally {
+      if (controller && campaignAbort === controller) campaignAbort = null;
+    }
+  }
+
   function userForm(id = "") {
     admin();
     const u = state.users.find((u) => u.id === id);
@@ -5525,6 +5852,7 @@ export function createCRMController(model) {
           emailComposeForm();
           break;
         case "email-tab":
+          invalidateCampaignRequests();
           emailTab = id;
           filters.q = "";
           filters.status = "";
@@ -5607,6 +5935,7 @@ export function createCRMController(model) {
           updateEmailRecipients();
           break;
         case "contact-tab":
+          invalidateCampaignRequests();
           tab = id;
           contactPage = 1;
           serverContacts = null;
@@ -5615,6 +5944,7 @@ export function createCRMController(model) {
           render();
           break;
         case "finance-tab":
+          invalidateCampaignRequests();
           financeTab = id;
           filters.mode = "";
           filters.status = "";
@@ -5706,14 +6036,9 @@ export function createCRMController(model) {
         case "contact-mail":
           campaignForm("", id);
           break;
-        case "campaign-detail": {
-          const c = state.campaigns.find((c) => c.id === id);
-          modal(
-            esc(c.subject),
-            `<p class="muted" style="margin-bottom:18px">${time(c.at)} · ${c.contacts.length} destinatários</p><div class="campaign-preview">${esc(c.body)}</div><h3 style="margin:22px 0 10px">Destinatários</h3><p style="font-size:12px">${c.contacts.map((id) => esc(state.contacts.find((c) => c.id === id)?.name || "Contato removido")).join(", ")}</p>`,
-          );
+        case "campaign-detail":
+          campaignDetail(id);
           break;
-        }
         case "remove-list-contact": {
           const [l, c] = id.split("|");
           if (!listsDemoMode) {
@@ -6118,6 +6443,7 @@ export function createCRMController(model) {
     currentSuspensionReqId++;
     currentListDetailReqId++;
     currentImportReportReqId++;
+    invalidateCampaignRequests();
     currentMessageDetailReqId++;
   });
   $("#modal").on("close", () => {
@@ -6125,6 +6451,7 @@ export function createCRMController(model) {
     currentSuspensionReqId++;
     currentListDetailReqId++;
     currentImportReportReqId++;
+    invalidateCampaignRequests();
     currentMessageDetailReqId++;
     if (!$("#modal").open && user && ["contacts", "donors"].includes(page))
       render();

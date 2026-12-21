@@ -5,13 +5,132 @@
   const uid = () => globalThis.crypto?.randomUUID?.() || 'id-' + Date.now().toString(36) + Math.random().toString(36).slice(2);
   const today = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') };
   const month = (date = new Date()) => typeof date === 'string' ? date.slice(0, 7) : date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0');
-  const emailValid = x => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x);
+  const VALID_BR_DDDS = new Set([
+    '11', '12', '13', '14', '15', '16', '17', '18', '19',
+    '21', '22', '24', '27', '28',
+    '31', '32', '33', '34', '35', '37', '38',
+    '41', '42', '43', '44', '45', '46', '47', '48', '49',
+    '51', '53', '54', '55',
+    '61', '62', '63', '64', '65', '66', '67', '68', '69',
+    '71', '73', '74', '75', '77', '79',
+    '81', '82', '83', '84', '85', '86', '87', '88', '89',
+    '91', '92', '93', '94', '95', '96', '97', '98', '99'
+  ]);
+  const normalizeName = x => String(x ?? '').trim().replace(/\s+/g, ' ');
+  const nameValid = x => {
+    const clean = normalizeName(x);
+    return clean.length >= 2 && clean.length <= 180 && /\p{L}/u.test(clean);
+  };
+  const emailValid = x => {
+    const email = String(x ?? '').trim();
+    if (!email || email.length > 254) return false;
+    const at = email.indexOf('@');
+    if (at <= 0 || at !== email.lastIndexOf('@')) return false;
+    const local = email.slice(0, at), domain = email.slice(at + 1);
+    if (local.length > 64 || domain.length < 4 || domain.length > 253) return false;
+    if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) return false;
+    if (!/^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+$/.test(local)) return false;
+    if (domain.startsWith('.') || domain.endsWith('.') || domain.includes('..')) return false;
+    const labels = domain.split('.');
+    if (labels.length < 2) return false;
+    if (labels.some(l => !l || l.length > 63 || !/^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?$/.test(l))) return false;
+    return /^[a-zA-Z]{2,}$/.test(labels[labels.length - 1]);
+  };
+  function normalizePhoneDigits(value) {
+    const raw = String(value ?? '').trim();
+    const digits = raw.replace(/\D/g, '');
+    if (
+      !raw.startsWith('(55)') &&
+      (digits.length === 12 || digits.length === 13) &&
+      digits.startsWith('55') &&
+      VALID_BR_DDDS.has(digits.slice(2, 4))
+    ) {
+      return digits.slice(2);
+    }
+    return digits;
+  }
+  function phoneValid(value) {
+    const d = normalizePhoneDigits(value);
+    if (!d) return true;
+    if (d.length !== 10 && d.length !== 11) return false;
+    if (/^(\d)\1+$/.test(d)) return false;
+    if (!VALID_BR_DDDS.has(d.slice(0, 2))) return false;
+    if (d.length === 11 && d[2] !== '9') return false;
+    if (d.length === 10 && (d[2] === '0' || d[2] === '1')) return false;
+    return true;
+  }
+  function formatPhone(value) {
+    const d = normalizePhoneDigits(value).slice(0, 11);
+    if (!d) return '';
+    if (d.length <= 2) return d;
+    if (d.length <= 6) return '(' + d.slice(0, 2) + ') ' + d.slice(2);
+    if (d.length <= 10) return '(' + d.slice(0, 2) + ') ' + d.slice(2, 6) + '-' + d.slice(6);
+    return '(' + d.slice(0, 2) + ') ' + d.slice(2, 7) + '-' + d.slice(7, 11);
+  }
+  function normalizeDocumentDigits(value, type) {
+    const digits = String(value ?? '').replace(/\D/g, '');
+    if (type === 'PF') return digits.slice(0, 11);
+    if (type === 'PJ') return digits.slice(0, 14);
+    return digits;
+  }
+  function formatDocument(value, type) {
+    const raw = String(value ?? '').replace(/\D/g, '');
+    if (!raw) return '';
+    const mode = type === 'PF' || type === 'PJ' ? type : (raw.length <= 11 ? 'PF' : 'PJ');
+    if (mode === 'PF') {
+      const d = raw.slice(0, 11);
+      if (d.length <= 3) return d;
+      if (d.length <= 6) return d.slice(0, 3) + '.' + d.slice(3);
+      if (d.length <= 9) return d.slice(0, 3) + '.' + d.slice(3, 6) + '.' + d.slice(6);
+      return d.slice(0, 3) + '.' + d.slice(3, 6) + '.' + d.slice(6, 9) + '-' + d.slice(9);
+    }
+    const d = raw.slice(0, 14);
+    if (d.length <= 2) return d;
+    if (d.length <= 5) return d.slice(0, 2) + '.' + d.slice(2);
+    if (d.length <= 8) return d.slice(0, 2) + '.' + d.slice(2, 5) + '.' + d.slice(5);
+    if (d.length <= 12) return d.slice(0, 2) + '.' + d.slice(2, 5) + '.' + d.slice(5, 8) + '/' + d.slice(8);
+    return d.slice(0, 2) + '.' + d.slice(2, 5) + '.' + d.slice(5, 8) + '/' + d.slice(8, 12) + '-' + d.slice(12);
+  }
+  function parseCurrencyBRL(value) {
+    if (typeof value === 'boolean' || value === null || value === undefined) return Number.NaN;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : Number.NaN;
+    if (typeof value !== 'string') return Number.NaN;
+    const cleaned = value.trim().replace(/^R\$\s*/i, '').replace(/\s+/g, '');
+    if (!cleaned || !/^[\d.,]+$/.test(cleaned)) return Number.NaN;
+    if (cleaned.includes(',')) {
+      if (!/^(?:\d{1,3}(?:\.\d{3})*|\d+),\d{1,2}$/.test(cleaned)) return Number.NaN;
+      return Number(cleaned.replace(/\./g, '').replace(',', '.'));
+    }
+    if (cleaned.includes('.')) {
+      if (/^\d+\.\d{1,2}$/.test(cleaned)) return Number(cleaned);
+      if (/^\d{1,3}(?:\.\d{3})+$/.test(cleaned)) return Number(cleaned.replace(/\./g, ''));
+      return Number.NaN;
+    }
+    return Number(cleaned);
+  }
+  function sanitizeCurrencyInput(value) {
+    const raw = String(value ?? '').replace(/^R\$\s*/i, '').replace(/[^\d.,]/g, '');
+    if (!raw) return '';
+    const commaIdx = raw.indexOf(',');
+    const rawInt = (commaIdx >= 0 ? raw.slice(0, commaIdx) : raw).replace(/\D/g, '').slice(0, 12);
+    const trimmedInt = rawInt.replace(/^0+(?=\d)/, '');
+    const groupedInt = trimmedInt.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+    if (commaIdx >= 0) {
+      const decPart = raw.slice(commaIdx + 1).replace(/\D/g, '').slice(0, 2);
+      return (groupedInt || '0') + ',' + decPart;
+    }
+    return groupedInt;
+  }
+  function formatCurrencyInput(value) {
+    const num = parseCurrencyBRL(value);
+    if (!Number.isFinite(num) || num <= 0) return '';
+    return num.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
   function validatePlanAdhesion(input) {
     const modalidade = input && (input.modalidade ?? input.mode);
     if (modalidade !== 'Pontual' && modalidade !== 'Recorrente') return { ok: false, field: 'modalidade', code: 'invalid_modalidade', message: 'Selecione uma modalidade válida (Pontual ou Recorrente).' };
     const rawValor = input.valor ?? input.amount;
-    if (typeof rawValor === 'boolean') return { ok: false, field: 'valor', code: 'invalid_valor', message: 'Informe um valor maior que zero.' };
-    const valor = Number(rawValor);
+    const valor = parseCurrencyBRL(rawValor);
     if (!Number.isFinite(valor) || valor <= 0) return { ok: false, field: 'valor', code: 'invalid_valor', message: 'Informe um valor maior que zero.' };
     if (valor > 999999999999.99) return { ok: false, field: 'valor', code: 'invalid_valor', message: 'Informe um valor até 999.999.999.999,99.' };
     const rawDue = input.diaVencimento ?? input.due;
@@ -130,7 +249,59 @@
     audit(s, a, 'Nova tentativa de automação', run.contactId, run.rule.name);
   }
   function documentValid(value, type) { const d = String(value).replace(/\D/g, ''); if (!d) return true; if (/^(\d)\1+$/.test(d)) return false; if (type === 'PF') { if (d.length !== 11) return false; for (let size = 9; size <= 10; size++) { const sum = [...d.slice(0, size)].reduce((s, n, i) => s + Number(n) * (size + 1 - i), 0); if ((sum * 10 % 11) % 10 !== Number(d[size])) return false } return true } if (d.length !== 14) return false; for (let size = 12; size <= 13; size++) { let w = size - 7; const sum = [...d.slice(0, size)].reduce((s, n) => { let v = s + Number(n) * w; w = w === 2 ? 9 : w - 1; return v }, 0), r = sum % 11; if ((r < 2 ? 0 : 11 - r) !== Number(d[size])) return false } return true }
-  function validateContact(d, contacts, id, detailsOnly = false) { const email = String(d.email || '').trim(), docNumber = String(d.document || '').replace(/\D/g, ''); if (!String(d.name || '').trim()) throw Error('Informe o nome ou razão social.'); if (!email && !d.phone) throw Error('Informe pelo menos um e-mail ou telefone.'); if (email && !emailValid(email)) throw Error('Informe um e-mail válido.'); if (d.phone && !/^\d{10,11}$/.test(String(d.phone).replace(/\D/g, ''))) throw Error('Informe um telefone com DDD.'); if (!documentValid(docNumber, d.type)) throw Error('CPF ou CNPJ inválido. Confira os dígitos.'); if (contacts.some(c => c.id !== id && ((email && String(c.email || '').trim().toLowerCase() === email.toLowerCase()) || (docNumber && String(c.document || '').replace(/\D/g, '') === docNumber)))) throw Error('Já existe um contato com este e-mail ou CPF/CNPJ.'); if (!detailsOnly && inboundOnly(d.origin) && d.funnel !== 'Inbound') throw Error('Contatos de origem ' + d.origin + ' devem ser Inbound.'); if (!ORIGINS.includes(d.origin) || !['Inbound', 'Outbound'].includes(d.funnel) || !Number.isInteger(Number(d.stage)) || Number(d.stage) < 0 || Number(d.stage) > 3) throw Error('Selecione origem, funil e etapa válidos.') }
+  function validateContactFields(d, contacts = [], id = '', detailsOnly = false) {
+    const errors = {};
+    const name = normalizeName(d.name);
+    const email = String(d.email || '').trim();
+    const rawPhone = String(d.phone || '').trim();
+    const phoneDigits = normalizePhoneDigits(rawPhone);
+    const docNumber = String(d.document || '').replace(/\D/g, '');
+    const type = d.type === 'PJ' ? 'PJ' : 'PF';
+
+    if (!name) errors.name = 'Informe o nome ou razão social.';
+    else if (!nameValid(name)) errors.name = 'Informe um nome ou razão social válido (mínimo 2 caracteres com letras).';
+
+    if (!email && !rawPhone) {
+      errors.email = 'Informe pelo menos um e-mail ou telefone.';
+      errors.phone = 'Informe pelo menos um e-mail ou telefone.';
+    } else {
+      if (email && !emailValid(email)) errors.email = 'Informe um e-mail válido.';
+      if (rawPhone && !phoneValid(rawPhone)) errors.phone = 'Informe um telefone válido com DDD (10 ou 11 dígitos).';
+    }
+
+    if (docNumber && !documentValid(docNumber, type)) {
+      errors.document = type === 'PF' ? 'CPF inválido. Confira os 11 dígitos.' : 'CNPJ inválido. Confira os 14 dígitos.';
+    }
+
+    const list = Array.isArray(contacts) ? contacts : [];
+    if (email && !errors.email && list.some(c => c.id !== id && String(c.email || '').trim().toLowerCase() === email.toLowerCase())) {
+      errors.email = 'Já existe um contato com este e-mail ou CPF/CNPJ.';
+    }
+    if (docNumber && !errors.document && list.some(c => c.id !== id && String(c.document || '').replace(/\D/g, '') === docNumber)) {
+      errors.document = 'Já existe um contato com este e-mail ou CPF/CNPJ.';
+    }
+
+    if (!detailsOnly) {
+      if (inboundOnly(d.origin) && d.funnel !== 'Inbound') {
+        errors.funnel = 'Contatos de origem ' + d.origin + ' devem ser Inbound.';
+      }
+      if (!ORIGINS.includes(d.origin) || !['Inbound', 'Outbound'].includes(d.funnel) || !Number.isInteger(Number(d.stage)) || Number(d.stage) < 0 || Number(d.stage) > 3) {
+        errors.origin = 'Selecione origem, funil e etapa válidos.';
+      }
+    }
+
+    const keys = Object.keys(errors);
+    return { ok: keys.length === 0, errors, firstField: keys[0] || null, firstMessage: keys.length ? errors[keys[0]] : '' };
+  }
+  function validateContact(d, contacts, id, detailsOnly = false) {
+    const result = validateContactFields(d, contacts, id, detailsOnly);
+    if (!result.ok) {
+      const err = Error(result.firstMessage);
+      err.field = result.firstField;
+      err.errors = result.errors;
+      throw err;
+    }
+  }
   function audit(s, a, action, contactId, details = '') {
     const e = { id: uid(), at: new Date().toISOString(), actor: a.id, actorName: a.name, action, contactId, details }; s.audit.unshift(e); if (contactId) s.contacts.find(c => c.id === contactId)?.history.unshift(e);
     if (contactId) {
@@ -709,5 +880,5 @@
     }
   }
 
-  const api = { canDeleteContact, deleteContact, registerInteraction, registerOptOut, revokeOptOut, getActiveOptOut, hasActiveOptOut, ensureOptOuts, optOutContact, INTERACTION_CHANNELS, INTERACTION_CHANNEL_LABELS, normalizeInteractionChannel, repairContactOrigins, firstMailingAt, ensureMailings, saveMailing, setMailingStatus, processMailings, simulateMailing, mailingOccurrence, mailingBlock, ensureExtensions, saveIntake, activateIntake, applyIntake, retryIntake, DONOR_STATUSES, enrolled, suspendedPeriod, changeStatus, validDate, segmentContacts, addToList, receiptSnapshot, sendReceipt, reportData, AUTO_EVENTS, ensureAutomations, saveAutomation, setAutomationActive, queueAutomations, processAutomations, retryAutomation, cancelAutomationRuns, renderAutomationMessage, LOSS_STAGES, lossStage, moveLoss, LOSS_REASONS, outsideCadence, exitCadence, resumeCadence, repairLegacyHistory, STAGES, ORIGINS, INBOUND_ONLY_ORIGINS, inboundOnly, DESTINATIONS, uid, today, month, emailValid, documentValid, validateContact, validatePlanAdhesion, audit, move, convert, payment, pending, reconcile, parseCSV, importRows, send, createEmptyState }; if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.CRM = api;
+  const api = { VALID_BR_DDDS, normalizeName, nameValid, normalizePhoneDigits, phoneValid, formatPhone, normalizeDocumentDigits, formatDocument, parseCurrencyBRL, sanitizeCurrencyInput, formatCurrencyInput, validateContactFields, canDeleteContact, deleteContact, registerInteraction, registerOptOut, revokeOptOut, getActiveOptOut, hasActiveOptOut, ensureOptOuts, optOutContact, INTERACTION_CHANNELS, INTERACTION_CHANNEL_LABELS, normalizeInteractionChannel, repairContactOrigins, firstMailingAt, ensureMailings, saveMailing, setMailingStatus, processMailings, simulateMailing, mailingOccurrence, mailingBlock, ensureExtensions, saveIntake, activateIntake, applyIntake, retryIntake, DONOR_STATUSES, enrolled, suspendedPeriod, changeStatus, validDate, segmentContacts, addToList, receiptSnapshot, sendReceipt, reportData, AUTO_EVENTS, ensureAutomations, saveAutomation, setAutomationActive, queueAutomations, processAutomations, retryAutomation, cancelAutomationRuns, renderAutomationMessage, LOSS_STAGES, lossStage, moveLoss, LOSS_REASONS, outsideCadence, exitCadence, resumeCadence, repairLegacyHistory, STAGES, ORIGINS, INBOUND_ONLY_ORIGINS, inboundOnly, DESTINATIONS, uid, today, month, emailValid, documentValid, validateContact, validatePlanAdhesion, audit, move, convert, payment, pending, reconcile, parseCSV, importRows, send, createEmptyState }; if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.CRM = api;
 })(globalThis);

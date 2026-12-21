@@ -46,7 +46,7 @@ npm.cmd run db:studio     # inspeciona tabelas no Prisma Studio
 ### Deploy em produção (Vercel + Neon)
 
 - **URL em produção:** [https://crm-serejodev.vercel.app](https://crm-serejodev.vercel.app)
-- **Build na Vercel ([vercel.json](../vercel.json)):** executa `npm run db:generate && npm run build`.
+- **Build na Vercel ([vercel.json](../vercel.json)):** executa `node scripts/vercel-build.mjs` (aplica `prisma migrate deploy` automaticamente em produção — ou quando `RUN_DB_DEPLOY=true` em previews com banco isolado — seguido de `prisma generate` e `next build`).
 - **Next.js ([next.config.mjs](../next.config.mjs)):** define `serverExternalPackages: ["argon2"]`, `poweredByHeader: false`, `reactStrictMode: false` e `devIndicators: false`.
 - **Neon PostgreSQL:** configure `DATABASE_URL` com a string **pooled** (runtime da aplicação) e `DIRECT_URL` (ou `DATABASE_URL_UNPOOLED`) com a string **direct/sem `-pooler`** para executar `npm run db:deploy`.
 

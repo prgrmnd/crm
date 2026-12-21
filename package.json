@@ -12,6 +12,7 @@
     "start": "next start --hostname 127.0.0.1",
     "test": "node scripts/test-with-postgres.cjs",
     "test:browser": "node tests/browser-parity.mjs",
+    "test:browser:conversao": "node --test tests/conversao-doador.browser.mjs",
     "test:visual": "node tests/visual-parity.mjs",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",

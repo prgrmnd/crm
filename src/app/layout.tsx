@@ -1,4 +1,6 @@
 import "./globals.css";
+import "./losses.css";
+import "./forms.css";
 
 export const metadata = {
   title: "Luz da Esperança · CRM",

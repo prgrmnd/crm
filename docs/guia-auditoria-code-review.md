@@ -2,7 +2,8 @@
 
 > **Versão:** 1.0 (Consolidação Sprint 1)  
 > **Público-alvo:** Engenheiros de Software, Revisores e Liderança Técnica (Tech Lead)  
-> **Caráter:** Referência normativa obrigatória para abertura, manutenção e homologação de Pull Requests (PRs)
+> **Caráter:** Referência normativa obrigatória para abertura, manutenção e homologação de Pull Requests (PRs)  
+> **Documentos relacionados:** [README](../README.md) · [Documentação Técnica](./documentacao-tecnica.md) · [Integração Sprint 1 → PostgreSQL](./integracao-sprint-1-postgresql.md)
 
 ---
 
@@ -38,10 +39,8 @@ Cada Pull Request deve conter **exclusivamente** os arquivos criados ou modifica
 | Correção de Bug / Hotfix | `fix/issue-<numero>-<slug>` | `fix/issue-24-trigger-tokens-recuperacao` |
 | Refatoração / Infraestrutura | `chore/issue-<numero>-<slug>` | `chore/issue-12-setup-prisma-docker` |
 
-- **Vinculação obrigatória no PR:** A descrição do Pull Request (e preferencialmente o commit principal de fechamento) deve conter a diretiva automática do GitHub:
-  ```markdown
-  Closes #<numero>
-  ```
+- **Proibição de fechamento automático por desenvolvedores:** Nenhum desenvolvedor (autor do PR) deve incluir diretivas de fechamento automático do GitHub (`Closes #<numero>`, `Fixes #<numero>`, `Resolves #<numero>`) na descrição do Pull Request ou nos commits. O autor deve apenas referenciar a issue (ex.: `#<numero>`).
+- **Fechamento exclusivo pela Auditoria:** **Somente quem realiza a auditoria e homologação** (Tech Lead / Revisor responsável pela verificação final e merge) tem permissão para incluir a diretiva de fechamento (`Closes #<numero>`) ou encerrar a Issue após a validação completa.
 
 ### 1.3. Política de Merge e Sincronização Prévia
 
@@ -226,7 +225,7 @@ Ao concluir a auditoria, publique o parecer técnico no Pull Request utilizando 
 
 ### 1. Verificação de Escopo e Governança
 - [x] Branch segue o padrão de nomenclatura (`feat/issue-...` ou `fix/issue-...`).
-- [x] PR vinculado corretamente à Issue (`Closes #<numero_issue>`).
+- [x] PR referencia a Issue sem diretiva de fechamento automático pelo dev (fechamento exclusivo de quem realiza a auditoria/homologação).
 - [x] Diff isolado (`git diff origin/develop...HEAD`) sem deleções ou regressões de arquivos de outras issues.
 - [x] Branch atualizada com `origin/develop` sem conflitos pendentes.
 

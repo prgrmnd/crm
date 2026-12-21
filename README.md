@@ -1,186 +1,279 @@
-# Luz da Esperança · React / Next.js
+# Luz da Esperança · CRM
 
-Aplicação independente em React e Next.js para gestão da Luz da Esperança. Não é necessário executar o servidor nem carregar arquivos do protótipo original.
+**Aplicação online:** [https://crm-serejodev.vercel.app](https://crm-serejodev.vercel.app)
 
-Requisito: Node.js 20.19 ou superior e PostgreSQL 13 ou superior para o Prisma.
+## Sobre o Projeto
+
+O **CRM Luz da Esperança** é uma aplicação web de gestão de relacionamento, captação de recursos e acompanhamento de doadores desenvolvida para a **Luz da Esperança — Centro Espírita e Obras Sociais** *(Parnaíba, PI)*.
+
+### Do que se trata
+O sistema centraliza toda a jornada de relacionamento com potenciais doadores e doadores recorrentes ou pontuais: cadastro unificado de contatos PF/PJ, Ficha 360° com histórico imutável de interações e controle de opt-out, condução pelos funis de captação e de perdas, organização de listas e campanhas de e-mail, acompanhamento de doações/pendências e trilha completa de auditoria.
+
+Construído em **Next.js 16 (App Router)**, **React 19**, **Prisma ORM 7** e **PostgreSQL 13+**.
+
+### Para quem foi feito
+O sistema foi projetado para os **voluntários e coordenadores da Luz da Esperança** envolvidos na captação de recursos, no cuidado com doadores e na gestão das obras sociais da instituição, centralizando o relacionamento diário, o acompanhamento de contribuições e o apoio às decisões administrativas.
+
+### Estado atual da entrega
+- **Integrado ao PostgreSQL (Sprint 1 completa):** autenticação, sessões revogáveis, recuperação e redefinição de senha (`PB-001` a `PB-003`), operadores e módulo completo de **Contatos / Ficha 360°** (`PB-007` a `PB-011`: listagem, filtros, CSV, cadastro/edição em 2 etapas, exclusão lógica, interações imutáveis e respostas/opt-out).
+- **Em evolução (Sprints 2 a 6):** Funis, Doadores/Adesões, Listas, E-mails/Automações, Doações e Pendências, Relatórios, Usuários e Auditoria na interface permanecem no armazenamento local (`luz-crm-v1`) até suas respectivas entregas. Fluxos de e-mail permanecem simulados no console (`[DEV E-MAIL]`).
+
+> Acompanhe a matriz detalhada por issue/PBI em [docs/integracao-sprint-1-postgresql.md](./docs/integracao-sprint-1-postgresql.md).
+
+---
+
+## Telas e Abas do Sistema
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Acesso · Login e Recuperação de Senha</strong><br />
+      <sub>Autenticação com proteção contra força bruta, sessão por inatividade, recuperação neutra e redefinição com token único.</sub><br /><br />
+      <img src="https://imgur.com/Z2lGCnk.png" alt="Tela de Login e Recuperação de Senha" width="100%" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>Visão geral</strong> <em>(Admin)</em><br />
+      <sub>Painel executivo com indicadores de relacionamento, evolução de arrecadação, pendências e ações prioritárias.</sub><br /><br />
+      <img src="https://imgur.com/jtLmXhM.png" alt="Aba Visão geral" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Funil de captação</strong><br />
+      <sub>Acompanhamento em quadro Kanban e lista pelas 4 etapas oficiais até a decisão de doação.</sub><br /><br />
+      <img src="https://imgur.com/9FHvgEz.png" alt="Aba Funil de captação" width="100%" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>Funil de perdas</strong><br />
+      <sub>Gestão de perdas nas 5 etapas oficiais, com motivos padronizados e agendamento de retomada.</sub><br /><br />
+      <img src="https://imgur.com/B6PZI8L.png" alt="Aba Funil de perdas" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Contatos e Ficha 360°</strong><br />
+      <sub>Base central PF/PJ com filtros, CSV, cadastro em 2 etapas, interações imutáveis, respostas e opt-out.</sub><br /><br />
+      <img src="https://imgur.com/KvOZYNt.png" alt="Aba Contatos e Ficha 360°" width="100%" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>Doadores</strong><br />
+      <sub>Acompanhamento de doadores ativos, planos pontuais ou recorrentes e comprovante de adesão.</sub><br /><br />
+      <img src="https://imgur.com/Z4UtXbN.png" alt="Aba Doadores" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Listas e campanhas</strong><br />
+      <sub>Segmentação de contatos, importação de planilhas e organização de listas para campanhas.</sub><br /><br />
+      <img src="https://imgur.com/3duaNnq.png" alt="Aba Listas e campanhas" width="100%" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>E-mails</strong><br />
+      <sub>Envios, templates institucionais, recorrências e automações respeitando o opt-out vigente.</sub><br /><br />
+      <img src="https://imgur.com/qh74qmM.png" alt="Aba E-mails" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Doações e pendências</strong><br />
+      <sub>Controle de contribuições recebidas, parcelas em aberto/atraso, baixa e emissão de recibos.</sub><br /><br />
+      <img src="https://imgur.com/3udzbwC.png" alt="Aba Doações e pendências" width="100%" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>Relatórios</strong> <em>(Admin)</em><br />
+      <sub>Consolidados analíticos de captação, conversão, perdas e arrecadação com suporte à impressão.</sub><br /><br />
+      <img src="https://imgur.com/DEM9Fpe.png" alt="Aba Relatórios" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Usuários e acessos</strong> <em>(Admin)</em><br />
+      <sub>Gestão de contas da equipe, atribuição de perfis de permissão e ativação/inativação de acessos.</sub><br /><br />
+      <img src="https://imgur.com/jqlaUd7.png" alt="Aba Usuários e acessos" width="100%" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>Histórico de auditoria</strong> <em>(Admin)</em><br />
+      <sub>Trilha imutável (<code>append-only</code>) de eventos críticos com ator, entidade, antes/depois sanitizado e correlação.</sub><br /><br />
+      <img src="https://imgur.com/B0DULX9.png" alt="Aba Histórico de auditoria" width="100%" />
+    </td>
+  </tr>
+</table>
+
+---
+
+## Pré-requisitos
+
+- **Node.js 20.19+**
+- **PostgreSQL 13+** (necessário para autenticação, APIs e migrations)
+- **Docker Desktop** (necessário para a suíte automatizada `npm test`)
+- **Google Chrome / Chromium** (opcional, para `test:browser` e `test:visual`)
+
+---
+
+## Início Rápido
+
+1. **Clone e instale as dependências:**
 
 ```powershell
 git clone --branch develop https://github.com/prgrmnd/crm.git
 cd crm
 npm.cmd ci
-npm.cmd run dev
 ```
 
-A interface carrega sem conexão com o banco, mas o login exige PostgreSQL acessível. Copie `.env.example` para `.env`, informe `DATABASE_URL` e aplique as migrations antes de autenticar usuários.
+2. **Configure o ambiente:**
 
-Para criar o primeiro acesso administrativo, defina `BOOTSTRAP_ADMIN_NAME`, `BOOTSTRAP_ADMIN_EMAIL` e `BOOTSTRAP_ADMIN_PASSWORD` no ambiente (a senha deve ter pelo menos 12 caracteres) e execute `npm run db:bootstrap-admin`. O comando só funciona quando a tabela `usuarios` está vazia, armazena senha com Argon2id e registra o provisionamento na auditoria. Não armazene essas variáveis no repositório; remova-as do ambiente após o uso. Para uma conta já existente, não execute o bootstrap.
+Copie [`.env.example`](./.env.example) para `.env` e informe `DATABASE_URL` apontando para o seu PostgreSQL.
 
-## Banco de dados e Prisma
+> A interface carrega sem banco, mas login e rotas da API exigem PostgreSQL acessível. [prisma.config.ts](./prisma.config.ts) prioriza `DIRECT_URL` → `DATABASE_URL_UNPOOLED` → `DATABASE_URL` (com fallback local apenas para `db:generate`).
 
-O projeto usa Prisma ORM 7 com PostgreSQL. O modelo fica em `prisma/schema.prisma`, a configuração da CLI em `prisma.config.ts`, o cliente gerado em `src/generated/prisma` e as migrations versionadas em `prisma/migrations/`.
-
-No Prisma 7, `prisma.config.ts` resolve obrigatoriamente `env("DATABASE_URL")` ao carregar a CLI — inclusive em comandos que não abrem conexão com o banco, como `prisma generate`. No Windows (PowerShell), caso não exista um arquivo `.env` configurado localmente, defina `$env:DATABASE_URL` na sessão antes de executar os comandos da CLI:
+3. **Gere o Prisma Client e aplique as migrations:**
 
 ```powershell
-npm.cmd ci
-$env:DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/crm"
 npm.cmd run db:generate
 npm.cmd run db:migrate
 ```
 
-`db:migrate` aplica as migrations no ambiente de desenvolvimento e requer um servidor PostgreSQL acessível pela `DATABASE_URL`. Para aplicar migrations já geradas em ambientes de implantação, use `npm.cmd run db:deploy`.
+4. **Crie o primeiro administrador (apenas com a tabela `usuarios` vazia):**
 
-Abra `http://127.0.0.1:3000`. Para executar junto com o protótipo, use `npm.cmd run dev -- --port 3001`.
+Defina `BOOTSTRAP_ADMIN_NAME`, `BOOTSTRAP_ADMIN_EMAIL` e `BOOTSTRAP_ADMIN_PASSWORD` (mínimo 12 caracteres) no ambiente, execute `npm.cmd run db:bootstrap-admin` e remova as variáveis em seguida (não salve credenciais no repositório).
 
-### Instituição titular (PB-051)
-
-O modelo `Instituicao` (`instituicoes`) armazena o cadastro institucional com chave primária UUID (`gen_random_uuid()`), metadados utilizados na emissão de recibos e comunicações (`nome`, `documento` CNPJ de 14 dígitos opcional e único, `cidade`, `uf`, `email_remetente`, `nome_remetente` e `logo_arquivo_id`) e configuração de fuso horário (`fuso_horario`, padrão `America/Sao_Paulo`).
-
-- **Unicidade institucional**: o índice único sobre expressão constante `instituicoes_uma_unica_linha ON instituicoes ((TRUE))` garante fisicamente no banco a existência de no máximo uma instituição titular.
-- **Validação de fuso IANA e atualização**: o trigger `instituicoes_validar_e_atualizar` (`BEFORE INSERT OR UPDATE`) valida `fuso_horario` contra o catálogo `pg_timezone_names` do PostgreSQL (rejeitando fusos inválidos com `ERRCODE = '22023'`) e atualiza `atualizado_em` automaticamente.
-- O identificador opcional da logo (`logo_arquivo_id`) será ligado por FK a `arquivos.id` quando a PB-061 criar essa tabela.
-
-### Auditoria append-only (PB-070)
-
-O modelo `EventoAuditoria` (`eventos_auditoria`) registra a trilha de auditoria do CRM com suporte a rastreamento distribuído por operação (`correlacao_id` UUID obrigatório) e indexação para consulta na timeline do contato (`(contato_id, criado_em DESC)`) e por correlação (`(correlacao_id)`).
-
-- **Imutabilidade física**: os triggers `eventos_auditoria_sem_update_delete` (`BEFORE UPDATE OR DELETE FOR EACH ROW`) e `eventos_auditoria_sem_truncate` (`BEFORE TRUNCATE FOR EACH STATEMENT`) executam `eventos_auditoria_bloquear_mutacao()`, bloqueando qualquer tentativa de `UPDATE`, `DELETE` ou `TRUNCATE` com `ERRCODE = '55000'`.
-- **Sanitização de credenciais e segredos**: as `CHECK` constraints `eventos_auditoria_antes_sanitizado` e `eventos_auditoria_depois_sanitizado` inspecionam recursivamente os payloads JSONB (`antes` e `depois`) por meio da função `eventos_auditoria_contem_dado_sensivel`, rejeitando chaves associadas a `senha`, `password`, `credential`, `credencial`, `token`, `secret`, `segredo`, `salt`, `hash`, `authorization` ou `cookie`.
-- **Integridade do ator**: valida que `ator_tipo` seja `'usuario'` (exigindo `ator_id` preenchido) ou `'sistema'` (exigindo `ator_id` nulo).
-
-### Usuários, credenciais e sessões (PB-052)
-
-Os modelos `Usuario` (`usuarios`), `Sessao` (`sessoes`) e `TentativaLogin` (`tentativas_login`) implementam a camada física de controle de acesso, autenticação e rastreamento de bloqueios:
-
-- **Usuários e senhas em Argon2id (formato PHC)**: `usuarios` exige e-mail único normalizado por índice funcional (`lower(trim(email))`), perfil restrito a `'administrador'` ou `'operador_captacao'`, controle de concorrência otimista (`versao > 0`) e atualização automática de `atualizado_em` via trigger. A coluna `senha_hash` possui `CHECK` constraint que aceita exclusivamente strings no formato PHC do algoritmo `argon2id` (`^\$argon2id\$v=19\$m=[0-9]+,t=[0-9]+,p=[0-9]+\$[A-Za-z0-9+/]{11,}\$[A-Za-z0-9+/]{16,}$`), impedindo a gravação acidental de senhas em texto puro ou hashes fora do padrão.
-- **Sessões revogáveis**: `sessoes` referencia `usuarios(id)` com `ON DELETE RESTRICT`, controla validade temporal (`expira_em > criado_em`, `ultimo_acesso_em >= criado_em`, `revogada_em >= criado_em`) e armazena em `token_hash` exclusivamente o hash SHA-256 em hexadecimal minúsculo de 64 caracteres (`^[0-9a-f]{64}$`), nunca o token bruto enviado ao navegador.
-- **Tentativas de login**: `tentativas_login` registra `identificador_hash` também restrito a SHA-256 hexadecimal de 64 caracteres (calculado sobre `lower(trim(email))`), `ip` (`INET`), `sucesso` e janela de bloqueio (`bloqueado_ate > criado_em`, proibida quando `sucesso = TRUE`).
-
-### Login e sessão no servidor (PB-001)
-
-- `POST /api/auth/login` valida credenciais Argon2id, registra tentativas e eventos de auditoria; a quinta falha consecutiva para o mesmo e-mail/IP inicia bloqueio de 1 minuto.
-- O login bem-sucedido cria uma sessão revogável, persiste somente o SHA-256 do token e envia o token em cookie `HttpOnly`, `SameSite=Lax` e `Secure` em produção.
-- `GET /api/auth/session` valida a sessão e `PUT /api/auth/session` registra atividade; após 30 minutos sem atividade, a sessão é revogada. `POST /api/auth/logout` revoga a sessão.
-- O perfil retornado pelo servidor direciona administradores à visão geral e operadores ao funil de captação. Configure `DATABASE_URL` e aplique as migrations para habilitar o fluxo.
-
-### Tokens de recuperação de senha (PB-053) e solicitação segura (PB-002)
-
-O modelo `TokenRecuperacao` (`tokens_recuperacao`) gerencia tokens de uso único para redefinição de senha vinculados a `usuarios(id)` (`ON DELETE RESTRICT`):
-
-- **Hash SHA-256 e TTL estrito de 15 minutos**: `token_hash` é único e validado por `CHECK` (`^[0-9a-f]{64}$`). A expiração (`expira_em`) tem padrão `CURRENT_TIMESTAMP + INTERVAL '15 minutes'` e `CHECK` constraint estrita garantindo `expira_em > criado_em AND expira_em <= criado_em + INTERVAL '15 minutes'`.
-- **Unicidade de token ativo por usuário**: o índice único parcial `tokens_recuperacao_um_ativo_por_usuario ON tokens_recuperacao (usuario_id) WHERE consumido_em IS NULL AND invalidado_em IS NULL` permite apenas um token pendente por usuário (exigindo a invalidação de tokens anteriores na emissão de um novo).
-- **Estados finais imutáveis**: `CHECK` constraints garantem consumo dentro do prazo (`consumido_em <= expira_em`) e exclusão mútua entre consumo e invalidação. O trigger `tokens_recuperacao_proteger` impede qualquer alteração após `consumido_em` ou `invalidado_em` serem preenchidos e bloqueia mutações nos atributos de identificação e validade do token.
-- **Rota `POST /api/auth/recuperar-senha` (PB-002)**: valida o formato do e-mail antes de consumir cota de rate limit por IP e e-mail normalizado (`HTTP 429` em excesso de tentativas), invalida atomicamente tokens pendentes anteriores de contas ativas e persiste apenas o hash SHA-256. Retorna sempre `HTTP 200` com resposta neutra idêntica para prevenir enumeração de contas; em `NODE_ENV=development`, simula o envio no console com o prefixo `[DEV E-MAIL]`.
-
-### Middleware de requisições idempotentes (PB-071)
-
-O modelo `RequisicaoIdempotente` (`requisicoes_idempotentes`) e o wrapper `withIdempotency` (`src/lib/idempotency-service.ts`) garantem deduplicação transacional de comandos mutáveis da API:
-
-- **Chave UUID e integridade de payload**: exige o cabeçalho `Idempotency-Key` no formato UUID válido, persiste `hash_requisicao` (SHA-256 hexadecimal do payload) com unicidade por `(usuario_id, operacao, chave)` e retenção de 24 horas (`expira_em`).
-- **Controle de conflito e replay seguro**: reutilizar a mesma chave com payload diferente ou enquanto a operação original estiver em estado `'processando'` retorna `HTTP 409` (com `Retry-After: 1` quando em processamento); repetições idênticas de requisições concluídas devolvem a resposta consolidada sem reexecutar efeitos colaterais.
-
-### Domínios estáticos dos funis e carga idempotente (PB-055)
-
-Os modelos `Origem` (`origens`), `EtapaCaptacao` (`etapas_captacao`), `EtapaPerda` (`etapas_perda`) e `MotivoPerda` (`motivos_perda`) representam as tabelas de referência dos funis com códigos estáveis (`^[a-z][a-z0-9_]*$`):
-
-- **Imutabilidade de domínio**: o trigger `proteger_tabela_dominio` (`BEFORE UPDATE OR DELETE`) é aplicado às quatro tabelas, proibindo a exclusão de registros (`DELETE`) e a alteração da coluna `codigo` (`ERRCODE = '55000'`) para preservar referências históricas.
-- **Carga oficial idempotente (`ON CONFLICT (codigo) DO NOTHING`)**:
-  - **6 origens (`origens`)**: `instagram` e `site` (ambas com `classificacao_fixa = 'inbound'`), `indicacao`, `email`, `evento` e `whatsapp` (com seleção manual).
-  - **4 etapas de captação (`etapas_captacao`, ordem 1 a 4)**: `aprendizado_descoberta` (1), `reconhecimento_problema` (2), `consideracao_solucao` (3) e `decisao_doacao` (4).
-  - **5 etapas de perda (`etapas_perda`, ordem 1 a 5)**: `perda_registrada` (1), `em_analise` (2), `retomada_agendada` (3, com `exige_agendamento = TRUE`), `em_reaproximacao` (4) e `encerrado_sem_retomada` (5).
-  - **5 motivos de perda (`motivos_perda`)**: `sem_interesse`, `sem_disponibilidade_financeira`, `sem_retorno`, `momento_inadequado` e `outros` (com `exige_observacao = TRUE`).
-
-### Cadastro central de contatos (PB-057)
-
-O modelo `Contato` cria a tabela `contatos` com FKs para `origens`, `etapas_captacao` e `usuarios` (`responsavel_id` e `criado_por`), preservando as referências com `ON DELETE RESTRICT ON UPDATE RESTRICT`. A migration depende das tabelas de acesso e dos domínios dos funis já versionados.
-
-- **Normalização, unicidade e contato obrigatório**: o trigger `contatos_preparar_gravacao` normaliza `email` com `lower(trim(email))` e converte `email`, `telefone` e `documento` vazios em `NULL` antes da validação das constraints. A `CHECK` constraint `contatos_meio_comunicacao_obrigatorio` exige `email IS NOT NULL OR telefone IS NOT NULL`. `email` e `documento` possuem constraints `UNIQUE` que abrangem inclusive contatos excluídos logicamente (`excluido_em` preenchido).
-- **Tipagem PF/PJ e validação de dígitos verificadores**: `tipo_pessoa` aceita `'PF'` ou `'PJ'`. `telefone` deve conter 10 ou 11 dígitos numéricos com DDD (`^[0-9]{10,11}$`). A função `contatos_documento_valido(documento, tipo_pessoa)` valida CPF/CNPJ exclusivamente numérico quanto ao tamanho (11 dígitos para PF, 14 para PJ), rejeição de sequências repetidas e cálculo dos dígitos verificadores.
-- **Regras de classificação e concorrência por versão**: o trigger `contatos_preparar_gravacao` garante que origens `site` e `instagram` aceitem somente classificação `'inbound'` (`ERRCODE = '23514'`) e mantém `atualizado_em` em atualizações. `data_cadastro` é obrigatória e permite preservar datas de migração; `versao` começa em `1` (`versao > 0`) e deve ser usada pelo consumidor em atualizações condicionais com incremento atômico para controle otimista de concorrência. A tabela oferece `excluido_em` para exclusão lógica.
-
-### Histórico e opt-out (PB-058)
-
-Os modelos `Interacao`, `RespostaContato` e `PreferenciaComunicacao` representam as tabelas `interacoes`, `respostas_contato` e `preferencias_comunicacao`. A migration depende de contatos, usuários e auditoria e exige a extensão PostgreSQL `btree_gist` (instalada com `CREATE EXTENSION IF NOT EXISTS`; o usuário das migrations precisa dessa permissão).
-
-- Interações aceitam telefone, WhatsApp, reunião ou e-mail, data não futura e resumo obrigatório de até 3000 caracteres. Triggers bloqueiam UPDATE, DELETE e TRUNCATE de interações e respostas, inclusive pelo Prisma. As FKs preservam contato e autoria com RESTRICT.
-- Preferências cobrem o canal `email`, com situações `permitido` e `descadastrado`. Os períodos são semiabertos `[vigente_desde, vigente_ate)`, com fim nulo para a versão atual. Um índice único parcial limita uma versão sem fim por contato/canal; uma exclusion constraint GiST impede qualquer sobreposição, inclusive entre transações concorrentes. Uma versão só pode ser alterada para encerrar a vigência; exclusão e reescrita do histórico são bloqueadas.
-- Contatos existentes recebem uma preferência inicial `permitido` desde `criado_em` durante a migration; novos contatos recebem a mesma preferência por trigger. Isso reproduz `optOut=false` do protótipo. A política institucional de consentimento ainda precisa de ratificação; essa carga não representa consentimento ratificado.
-- Para registrar descadastro, inserir uma `RespostaContato` com `classificacao = 'descadastro'`. O trigger serializa os pedidos do contato, encerra a preferência anterior, cria a versão descadastrada vinculada à resposta e registra `comunicacao.descadastro` em `eventos_auditoria`, tudo na transação da inserção. Falha em qualquer etapa desfaz todos esses efeitos. Não duplicar esses efeitos na aplicação. Uma nova resposta de descadastro é um novo registro histórico; repetir a mesma requisição ainda exige idempotência no consumidor.
-- `envio_destinatario_id` é UUID opcional sem FK até a tabela `envio_destinatarios` existir. Não há tela ou fluxo de reopt-in nesta entrega.
-
-Os consumidores de envios e réguas devem consultar a preferência vigente no instante do envio e exigir `situacao = 'permitido'`, usando `vigente_desde <= instante AND (vigente_ate IS NULL OR instante < vigente_ate)`. A estrutura não envia mensagens nem cancela agendamentos por si só. O frontend ainda usa o estado do protótipo (`optOut`); a ligação das telas e dos serviços de envio a essas tabelas permanece nas tarefas operacionais correspondentes.
-
-As FKs pendentes de `eventos_auditoria` para usuários e contatos permanecem uma pendência da auditoria; não foram adicionadas nesta issue para evitar alterar seus contratos e fixtures fora do escopo.
-
-
-### Ficha 360° e formulário rápido de interações (PB-009 / PB-010)
-
-A Ficha 360° do contato e a linha do tempo (`src/lib/domain.cjs` e `src/lib/crm-controller.js`) implementam as travas operacionais de proteção do histórico e de registro de interações:
-
-- **Trava de exclusão por histórico financeiro (PB-009)**: a exclusão de contatos exige perfil `Administrador` (`deleteContact`) e verificação prévia via `canDeleteContact`. Se o contato possuir qualquer pagamento ou contribuição registrada no histórico financeiro, a exclusão é bloqueada no domínio e na interface (orientando a alteração do status do plano para `Cancelado` para encerrar recorrências).
-- **Formulário rápido de interações na timeline (PB-010)**: `registerInteraction` registra interações diretamente na ficha do contato exigindo usuário autenticado, seleção obrigatória de canal (`telefone`, `whatsapp`, `reuniao` ou `email`), data/hora válida com bloqueio estrito de datas futuras (`interactionDate <= now`) e resumo obrigatório da conversa (não vazio, limite de 3.000 caracteres). Os registros são inseridos como eventos imutáveis na timeline do contato e na trilha de auditoria (`Contato por <Canal>`).
-
-### Listagem de contatos (PB-007 / Issue #14)
-
-A tela de contatos consulta `GET /api/contacts` com sessão autenticada. A listagem é paginada no servidor (`page` e `pageSize`) e aceita os filtros `tab` (`all`, `leads`, `donors`), `q`, `origin`, `owner`, `period`, `funnel`, `status`, `stage` e `ids`. A troca de filtros reinicia a página, e a navegação entre páginas preserva os parâmetros ativos.
-
-- **Seleção em lote**: os identificadores ficam em um `Set` independente da página, permitindo selecionar, desmarcar e limpar contatos mesmo após navegar entre páginas.
-- **Exportação CSV**: `GET /api/contacts?export=csv` gera o arquivo com todos os resultados do filtro. Quando há seleção, o frontend envia `ids` e exporta somente os contatos marcados; sem seleção, exporta o resultado filtrado. O arquivo usa UTF-8 com BOM, separador `;`, cabeçalhos e escape de aspas/caracteres especiais.
-- **Fallback de demonstração**: quando o PostgreSQL ainda não possui contatos cadastrados, a API usa a massa de demonstração para manter a tela navegável. Como o schema atual não modela planos de doação nem pagamentos, os doadores continuam vindo dessa massa de demonstração; a integração de planos ao banco permanece uma limitação registrada para uma issue futura.
-
-Produção:
+5. **Inicie o servidor local:**
 
 ```powershell
+npm.cmd run dev
+```
+
+Abra `http://127.0.0.1:3000` (ou use `npm.cmd run dev -- --port 3001` para rodar em paralelo com o protótipo).
+
+---
+
+## Produção e Deploy
+
+A aplicação está publicada na Vercel em **[https://crm-serejodev.vercel.app](https://crm-serejodev.vercel.app)**.
+
+```powershell
+npm.cmd run db:deploy
 npm.cmd run build
 npm.cmd start
 ```
 
-Contas devem estar cadastradas em `usuarios` com senha Argon2id antes do primeiro acesso. A autenticação e as sessões são validadas no servidor; os demais dados operacionais da interface continuam no armazenamento local `luz-crm-v1`. Fluxos de e-mail permanecem simulados.
+Para detalhes da configuração na **Vercel + Neon** ([vercel.json](./vercel.json), `DATABASE_URL` pooled e `DIRECT_URL` direct), consulte [docs/documentacao-tecnica.md](./docs/documentacao-tecnica.md#deploy-em-produção-vercel--neon).
 
-## Estrutura
+---
 
-```text
-prisma/schema.prisma     modelo relacional do Prisma ORM 7
-prisma/migrations/       migrations SQL versionadas (constraints, triggers e seeds)
-src/generated/prisma/    cliente TypeScript gerado pelo Prisma
-src/app/                 entrada App Router, documento e CSS global original
-src/components/          componentes funcionais CRMApp e ViewNode
-src/hooks/useCRM.ts      estado React, inicialização e ciclo de vida dos efeitos
-src/lib/crm-controller.js fluxos, modelos de apresentação e eventos migrados
-src/lib/view-state.js    estado de apresentação e interface com APIs nativas
-src/lib/domain.cjs       regras de domínio originais, Ficha 360° e interações
-public/favicon.png       logo e favicon originais
-tests/                   domínio, estado, integração PostgreSQL, fluxos no Chrome e comparação visual
-docs/                    documentação técnica, guia de code review e cadernos de homologação QA/UX
-source-manifest.json     hashes SHA-256 dos arquivos de origem
-```
+## Scripts Disponíveis
 
-`ViewNode` converte o modelo de apresentação em elementos React, atributos JSX, objetos de estilo e eventos React. O controlador consulta e atualiza apenas essa árvore de estado; não altera o DOM montado. O React faz a renderização e reconciliação. Os templates preservam a estrutura, textos e seletores originais, incluindo fragmentos compartilhados por fichas, formulários, impressão e telas.
+| Script | Descrição |
+| :--- | :--- |
+| `npm run dev` | Inicia o servidor Next.js em desenvolvimento (`127.0.0.1:3000`). |
+| `npm run build` / `start` | Compila e inicia a aplicação em produção. |
+| `npm run db:generate` | Gera o Prisma Client em `src/generated/prisma/`. |
+| `npm run db:migrate` | Aplica migrations em desenvolvimento (`prisma migrate dev`). |
+| `npm run db:deploy` | Aplica migrations versionadas em produção (`prisma migrate deploy`). |
+| `npm run db:bootstrap-admin` | Cria o primeiro administrador quando `usuarios` está vazia. |
+| `npm run db:studio` | Abre o Prisma Studio para inspeção das tabelas. |
+| `npm test` | Sobe PostgreSQL 16 via Docker e executa a suíte de testes. |
+| `npm run test:browser` | Executa testes de fluxo no Chrome (`CHROME_PATH`). |
+| `npm run test:visual` | Compara visualmente com o protótipo original (`PROTOTYPE_ROOT`). |
+
+---
 
 ## Verificação
 
-Para executar a checagem estática de tipos do TypeScript (`npx tsc --noEmit`), gere antes o Prisma Client (`src/generated/prisma`). Como `prisma.config.ts` exige `DATABASE_URL` definida no ambiente mesmo durante a geração estática no Windows:
-
 ```powershell
-$env:DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/crm"
 npm.cmd run db:generate
-npx.cmd tsc --noEmit
-```
-
-`npm test` usa Docker Compose para iniciar um PostgreSQL 16 temporário em `127.0.0.1:55432`, gera o Prisma Client, aplica todas as migrations versionadas com `prisma migrate deploy`, executa a suite (incluindo os testes de integração) e remove container e volume temporário ao terminar. É necessário ter Docker Desktop ativo. O banco `crm_test` é descartável e não usa nem altera a `DATABASE_URL` do ambiente de desenvolvimento. Novos testes de integração devem usar `testWithDatabase` de `tests/helpers/postgres-test.cjs`; cada teste roda em uma transação que é desfeita ao final.
-
-```powershell
 npx.cmd tsc --noEmit
 npm.cmd test
 npm.cmd run build
-npm.cmd run test:browser
-npm.cmd run test:visual
 ```
 
-Os testes de navegador usam o Chrome instalado em `C:\Program Files\Google\Chrome\Application\chrome.exe`. É possível definir `$env:CHROME_PATH` para outro executável Chromium. Eles iniciam e encerram servidores e navegadores de teste próprios; não usam seu perfil pessoal. `test:browser` é independente do protótipo.
+Detalhes sobre Docker (`crm_test`), `testWithDatabase` e testes de navegador/visuais estão em [docs/documentacao-tecnica.md](./docs/documentacao-tecnica.md#5-verificação-e-testes).
 
-`test:visual` compara com o protótipo na pasta superior, ou na pasta definida por `$env:PROTOTYPE_ROOT`; apenas essa comparação precisa dos originais. Os resultados e capturas são gerados em `test-results/`. As portas utilizadas são 3108–3110.
+---
 
-`scripts/import-source.cjs` registra a transformação inicial e sua procedência. Não faz parte do build, da instalação nem da execução; só deve ser usado para uma nova importação deliberada da fonte original.
+## Estrutura Detalhada do Projeto
 
-Base da estrutura Next: [documentação oficial de instalação e App Router](https://nextjs.org/docs/app/getting-started/installation).
+```text
+crm/
+├── prisma/
+│   ├── schema.prisma                         # Modelo relacional do Prisma ORM 7 (13 tabelas)
+│   └── migrations/                           # Migrations SQL versionadas (constraints, triggers, índices e seeds)
+├── public/
+│   └── favicon.png                           # Logo e favicon institucionais
+├── scripts/
+│   ├── bootstrap-admin.mjs                   # Provisionamento seguro do primeiro administrador (Argon2id + auditoria)
+│   ├── test-with-postgres.cjs                # Orquestra PostgreSQL 16 via Docker Compose para `npm test`
+│   └── import-source.cjs                     # Registro de procedência da importação inicial do protótipo
+├── src/
+│   ├── app/
+│   │   ├── layout.tsx                        # Layout raiz e metadados do App Router
+│   │   ├── page.tsx                          # Ponto de entrada da aplicação React (CRMApp)
+│   │   ├── globals.css                       # Folha de estilos global, temas claro/escuro e impressão
+│   │   └── api/
+│   │       ├── auth/
+│   │       │   ├── login/route.ts            # POST login com Argon2id, bloqueio por força bruta e cookie HttpOnly
+│   │       │   ├── logout/route.ts           # POST revogação de sessão com auditoria
+│   │       │   ├── session/route.ts          # GET validação de sessão e PUT renovação de atividade (30 min)
+│   │       │   ├── recuperar-senha/route.ts  # POST solicitação neutra de recuperação com rate limit e SHA-256
+│   │       │   └── redefinir-senha/route.ts  # GET validação de token e POST redefinição transacional de senha
+│   │       ├── users/
+│   │       │   └── route.ts                  # GET listagem de operadores ativos para filtros e atribuição
+│   │       └── contacts/
+│   │           ├── route.ts                  # GET listagem paginada/CSV e POST cadastro idempotente de contato
+│   │           └── [id]/
+│   │               ├── route.ts              # GET Ficha 360°, PATCH edição otimista e DELETE exclusão lógica
+│   │               ├── interacoes/route.ts   # GET/POST registro append-only imutável de interações
+│   │               └── respostas/route.ts    # GET/POST respostas e disparo atômico de opt-out (descadastro)
+│   ├── components/
+│   │   ├── CRMApp.tsx                        # Componente raiz que conecta o hook de estado à árvore ViewNode
+│   │   └── ViewNode.tsx                      # Renderizador React do modelo de apresentação (sem mutação direta do DOM)
+│   ├── hooks/
+│   │   └── useCRM.ts                         # Estado React, inicialização e ciclo de vida dos efeitos
+│   ├── lib/
+│   │   ├── prisma.ts                         # Instância singleton do Prisma Client com adapter `pg`
+│   │   ├── auth-service.ts                   # Regras de autenticação, sessões, Argon2id e recuperação de senha
+│   │   ├── contact-service.ts                # Regras de Contatos, Ficha 360°, exclusão lógica, interações e opt-out
+│   │   ├── audit-service.ts                  # Registro padronizado e sanitizado em `eventos_auditoria`
+│   │   ├── idempotency-service.ts            # Wrapper `withIdempotency` (chave UUID, hash SHA-256 e replay seguro)
+│   │   ├── rate-limit.ts                     # Contenção de taxa por IP/e-mail na recuperação de senha
+│   │   ├── crm-controller.js                 # Controlador de telas, navegação, eventos e integração com APIs
+│   │   ├── view-state.js                     # Árvore de estado de apresentação e ponte com APIs do navegador
+│   │   └── domain.cjs                        # Regras de domínio compartilhadas, validações e utilitários
+│   ├── types/
+│   │   └── crm.ts                            # Tipagens TypeScript compartilhadas do CRM
+│   └── generated/prisma/                     # Cliente TypeScript gerado pelo Prisma (não versionado)
+├── tests/
+│   ├── *.integration.test.{cjs,ts}           # Testes reais no PostgreSQL (migrations, triggers, auth, idempotência)
+│   ├── *.test.{cjs,ts,js}                    # Testes de domínio, rotas, serviços, formulários, estado e UI
+│   ├── browser-parity.mjs                    # Fluxos ponta a ponta executados em Chrome isolado
+│   ├── visual-parity.mjs                     # Comparação visual automatizada contra o protótipo original
+│   ├── helpers/                              # Utilitários compartilhados (`postgres-test.cjs` com `testWithDatabase`)
+│   └── fixtures/                             # Massas e dados auxiliares para os testes
+├── docs/
+│   ├── documentacao-tecnica.md               # Referência técnica completa (Prisma 7, PBIs, APIs, deploy e testes)
+│   ├── integracao-sprint-1-postgresql.md     # Matriz de status da Sprint 1 e contratos ativos de API
+│   ├── guia-auditoria-code-review.md         # Governança de branches/PRs e critérios de revisão técnica
+│   ├── homologacao-qa.md                     # Caderno mestre de testes funcionais (QA)
+│   ├── homologacao-ux.md                     # Caderno mestre de usabilidade, UI e responsividade (UX)
+│   └── issues-sprint-2-qa-ux.md              # Recorte e templates de issues de QA/UX da Sprint 2
+├── .env.example                              # Modelo de variáveis de ambiente (`DATABASE_URL`, `DIRECT_URL`, bootstrap)
+├── compose.test.yaml                         # Definição do PostgreSQL 16 descartável usado por `npm test`
+├── next.config.mjs                           # Configuração do Next.js
+├── package.json                              # Dependências, engines e scripts npm
+├── prisma.config.ts                          # Configuração da CLI do Prisma 7 com prioridade para `DIRECT_URL`
+├── source-manifest.json                      # Hashes SHA-256 de procedência dos arquivos do protótipo
+├── tsconfig.json                             # Configuração do compilador TypeScript
+└── vercel.json                               # Configuração de build para deploy na Vercel
+```
+
+---
+
+## Documentação
+
+| Documento | Finalidade |
+| :--- | :--- |
+| [Documentação Técnica](./docs/documentacao-tecnica.md) | Banco/Prisma 7, deploy Vercel+Neon, regras físicas por PBI (`PB-051` a `PB-071`), autenticação/APIs (`PB-001` a `PB-011`), `ViewNode` e testes. |
+| [Integração Sprint 1 → PostgreSQL](./docs/integracao-sprint-1-postgresql.md) | Matriz de status das entregas da Sprint 1, contratos ativos de API e pendências conhecidas. |
+| [Guia de Auditoria e Code Review](./docs/guia-auditoria-code-review.md) | Governança de branches/PRs, pipeline local e critérios obrigatórios de revisão. |
+| [Caderno de Homologação QA](./docs/homologacao-qa.md) | Casos de teste funcionais e critérios de aprovação por ciclo. |
+| [Caderno de Homologação UX](./docs/homologacao-ux.md) | Validação de usabilidade, responsividade, acessibilidade e artefatos visuais. |
+| [Issues de QA e UX — Sprint 2](./docs/issues-sprint-2-qa-ux.md) | Recorte e templates de issues de homologação para a Milestone Sprint 2. |

@@ -1,9 +1,9 @@
 import argon2 from "argon2";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { isIP } from "node:net";
 import type { Prisma, PrismaClient } from "@/generated/prisma/client.ts";
 import { getPrismaClient } from "@/lib/prisma.ts";
 import { recordAuditEvent } from "@/lib/audit-service.ts";
+import { getTrustedClientIp } from "@/lib/request-security.ts";
 
 const LOCK_LIMIT = 5;
 const LOCK_DURATION_MS = 60_000;
@@ -33,15 +33,7 @@ function sha256(value: string): string {
 }
 
 function requestIp(headers: Headers): string | null {
-  const realIp = headers.get("x-real-ip")?.trim();
-  if (realIp && isIP(realIp)) return realIp;
-
-  const forwardedIps = headers
-    .get("x-forwarded-for")
-    ?.split(",")
-    .map((value) => value.trim());
-  const proxyIp = forwardedIps?.at(-1);
-  return proxyIp && isIP(proxyIp) ? proxyIp : null;
+  return getTrustedClientIp(headers);
 }
 
 function mapUser(user: {
@@ -263,8 +255,32 @@ export async function revokeSession(
   prisma: PrismaClient = getPrismaClient(),
 ): Promise<void> {
   if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) return;
-  await prisma.sessao.updateMany({
-    where: { tokenHash: sha256(token), revogadaEm: null },
-    data: { revogadaEm: new Date() },
+  const tokenHash = sha256(token);
+  await prisma.$transaction(async (transaction) => {
+    const active = await transaction.sessao.findFirst({
+      where: { tokenHash, revogadaEm: null },
+      select: { id: true, usuarioId: true, criadoEm: true },
+    });
+    if (!active) return;
+
+    const now = new Date();
+    await transaction.sessao.update({
+      where: { id: active.id },
+      data: {
+        revogadaEm: new Date(Math.max(now.getTime(), active.criadoEm.getTime())),
+      },
+    });
+    await recordAuditEvent(
+      {
+        actorType: "usuario",
+        actorId: active.usuarioId,
+        action: "Logout realizado",
+        entityType: "Autenticação",
+        entityId: active.usuarioId,
+        correlationId: randomUUID(),
+        after: { resultado: "sucesso" },
+      },
+      transaction,
+    );
   });
 }

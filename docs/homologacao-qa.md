@@ -3,7 +3,7 @@
 > **Versão:** 1.2 (Alinhado ao Sprint Planning Oficial — Sprints 1 a 6)  
 > **Público-alvo:** Equipe de QA (`QA-01`), UX (`UX-01`), Engenharia e Liderança Técnica (`LT-01`)  
 > **Caráter:** Caderno oficial de validação funcional e de regras de negócio exigidas pela **WBS (53 telas / 57 tabelas)**  
-> **Documentos relacionados:** [README técnico](../README.md) · [Caderno de Homologação UX](./homologacao-ux.md) · [Guia de Auditoria Técnica e Code Review](./guia-auditoria-code-review.md)
+> **Documentos relacionados:** [README](../README.md) · [Documentação Técnica](./documentacao-tecnica.md) · [Caderno de Homologação UX](./homologacao-ux.md) · [Guia de Auditoria Técnica e Code Review](./guia-auditoria-code-review.md)
 
 ---
 
@@ -28,7 +28,7 @@
 3. **Regra de Registro por Caso de Teste:**
    - **`PASSOU`:** comportamento validado integralmente conforme o resultado esperado.
    - **`FALHOU`:** divergência funcional ou de regra de negócio. Preencha **Observação / Issue** e abra uma Issue vinculada antes de aprovar a entrega.
-   - **`BLOQUEADO`:** impossibilidade de execução por dependência técnica ou funcionalidade ainda não entregue na branch atual. Preencha **Observação / Issue** com o motivo e o rastreio da pendência.
+   - **`BLOQUEADO`:** impossibilidade de execução por dependência técnica ou funcionalidade ainda não entregue. Preencha **Observação / Issue** com o motivo e o rastreio da pendência.
 4. **Critério de Fechamento do Ciclo:**
    - Um ciclo só pode ser marcado como `APROVADO` quando não houver nenhum caso em `FALHOU` de severidade crítica ou bloqueante em aberto e todos os casos `BLOQUEADO` estiverem justificados e vinculados às respectivas Issues/PBIs.
 
@@ -50,23 +50,22 @@
 
 ## 3. Pré-requisitos de Ambiente e Massa de Dados
 
-Antes de iniciar a homologação funcional, certifique-se de que o ambiente local ou de homologação esteja configurado conforme o [README técnico](../README.md):
+Antes de iniciar a homologação funcional, certifique-se de que o ambiente local ou de homologação esteja configurado conforme o [README](../README.md) e a [Documentação Técnica](./documentacao-tecnica.md):
 
 1. **Banco de dados e aplicação ativos:**
-   - PostgreSQL 13+ acessível via `DATABASE_URL` no arquivo `.env`.
-   - Migrations aplicadas (`npm run db:migrate` ou `npm run db:deploy`) e Prisma Client gerado (`npm run db:generate`).
-   - Aplicação em execução (`npm run dev` ou `npm run build && npm start`).
+   - Ambiente publicado na Vercel: [https://crm-serejodev.vercel.app](https://crm-serejodev.vercel.app).
+   - Para execução local: PostgreSQL 13+ acessível via `DATABASE_URL` no arquivo `.env`, migrations aplicadas (`npm run db:migrate` ou `npm run db:deploy`), Prisma Client gerado (`npm run db:generate`) e aplicação ativa (`npm run dev` ou `npm run build && npm start`).
 2. **Contas de teste necessárias (tabela `usuarios`):**
    - **Administrador ativo** (criado via `npm run db:bootstrap-admin` quando a tabela `usuarios` estiver vazia).
    - **Operador de Captação ativo** (`perfil = 'operador_captacao'`, `ativo = true`).
    - **Usuário inativo** (`ativo = false`) para validação de bloqueio no `CT-01.03`.
 3. **Massa de contatos:**
-   - Para testar dados persistidos em `GET /api/contacts` (`CT-03.01`), cadastre registros na tabela `contatos` do PostgreSQL (quando vazia, a API utiliza a massa de demonstração em memória).
+   - Para testar dados persistidos em `GET /api/contacts` (`CT-03.01`), cadastre registros na tabela `contatos` do PostgreSQL (com `DATABASE_URL` configurada, as abas **Todos** e **Potenciais** exibem *empty state* real quando vazias; apenas a aba **Doadores** mantém fallback de demonstração até `PB-060`/`PB-061`).
    - Para o `CT-03.03`, tenha ao menos 1 contato **sem histórico financeiro** e 1 contato **com vínculo/histórico financeiro**.
 4. **Inspeção de evidências técnicas:**
    - Em `NODE_ENV=development`, e-mails de recuperação são simulados no terminal do servidor com o prefixo `[DEV E-MAIL]`.
    - Para auditar tabelas do banco (`usuarios`, `sessoes`, `tentativas_login`, `tokens_recuperacao`, `eventos_auditoria`), utilize `npm run db:studio` ou cliente SQL (`psql`).
-   - Para validar triggers e constraints reais do PostgreSQL que ainda não possuem tela ligada, execute a suíte automatizada (`npm test`) descrita no [README](../README.md#verificação).
+   - Para validar triggers e constraints reais do PostgreSQL que ainda não possuem tela ligada, execute a suíte automatizada (`npm test`) descrita na [Documentação Técnica](./documentacao-tecnica.md#5-verificação-e-testes).
 
 ---
 
@@ -84,10 +83,10 @@ Antes de iniciar a homologação funcional, certifique-se de que o ambiente loca
   4. Aguarde **1 minuto** e tente entrar novamente com a senha correta.
 * **Resultado Esperado:** Na 5ª/6ª tentativa o sistema bloqueia o acesso informando o bloqueio temporário (mesmo digitando a senha correta). Após 1 minuto, o login volta a funcionar normalmente.
 * **Resultado do Teste:**
-  - [ ] **PASSOU**
+  - [x] **PASSOU**
   - [ ] **FALHOU**
   - [ ] **BLOQUEADO**
-  - **Observação / Issue:** `—`
+  - **Observação / Issue:** #61 — Execução funcional em 28/11/2026, Google Chrome. Bloqueio após cinco falhas, senha correta recusada durante a janela e entrada após a espera. Primeira medição inconclusiva preservada no relatório. [Relatório e evidências](./qa-61/relatorio.md).
 
 ---
 
@@ -98,10 +97,10 @@ Antes de iniciar a homologação funcional, certifique-se de que o ambiente loca
   3. Após os 30 minutos, clique em qualquer menu (ex.: *Contatos*) ou tente salvar um registro.
 * **Resultado Esperado:** O servidor recusa a requisição por sessão expirada e redireciona o usuário de volta para a tela de Login.
 * **Resultado do Teste:**
-  - [ ] **PASSOU**
+  - [x] **PASSOU**
   - [ ] **FALHOU**
   - [ ] **BLOQUEADO**
-  - **Observação / Issue:** `—`
+  - **Observação / Issue:** #61 — Execução funcional em 28/11/2026, Google Chrome. Logout validado em duas execuções. Inatividade repetida com conexão estável: conta logada às 13h39min59s e tela de login às 14h12min06s. Primeira execução com queda de rede preservada. Instante exato da expiração não observado. [Relatório e evidências](./qa-61/relatorio.md).
 
 ---
 
@@ -112,10 +111,10 @@ Antes de iniciar a homologação funcional, certifique-se de que o ambiente loca
   3. Tente fazer login com um usuário marcado como **Inativo** no banco.
 * **Resultado Esperado:** Operador acessa apenas áreas permitidas (direcionado ao funil de captação, sem menus administrativos/relatórios exclusivos de Admin); Administrador é direcionado à visão geral; conta inativa tem acesso recusado pelo servidor.
 * **Resultado do Teste:**
-  - [ ] **PASSOU**
+  - [x] **PASSOU**
   - [ ] **FALHOU**
   - [ ] **BLOQUEADO**
-  - **Observação / Issue:** `—`
+  - **Observação / Issue:** #61 — Execução funcional em 28/11/2026, Google Chrome. Conta inativa recusada; Operador no Funil de Captação sem menus administrativos; Administrador na Visão geral com Relatórios, Usuários e acessos e Histórico de auditoria. [Relatório e evidências](./qa-61/relatorio.md).
 
 ---
 
@@ -127,12 +126,12 @@ Antes de iniciar a homologação funcional, certifique-se de que o ambiente loca
   4. Repita o envio para um **e-mail de conta inativa**.
   5. Dispare múltiplas requisições seguidas para testar o limite de taxa (*rate limit*) da rota `POST /api/auth/recuperar-senha`.
 * **Resultado Esperado:** A mensagem exibida na tela e o status HTTP (`200`) são **idênticos e neutros** para e-mail inexistente, ativo ou inativo (não revela se a conta existe). O token de recuperação é gerado apenas para a conta ativa. Requisições excessivas são barradas com `HTTP 429`.
-* **Nota técnica (versão atual `develop`):** O envio de e-mail ainda é **simulado em desenvolvimento**. Valide a geração do token no log `[DEV E-MAIL]` do console do servidor e o hash SHA-256 gravado na tabela `tokens_recuperacao` (a validação de entrega SMTP real ficará condicionada à integração do provedor de e-mail).
+* **Nota técnica:** O envio de e-mail é simulado em desenvolvimento (`[DEV E-MAIL]` no console do servidor). Valide a geração do token no log e o hash SHA-256 gravado na tabela `tokens_recuperacao` (a entrega SMTP real depende da integração do provedor de e-mail).
 * **Resultado do Teste:**
-  - [ ] **PASSOU**
+  - [x] **PASSOU**
   - [ ] **FALHOU**
   - [ ] **BLOQUEADO**
-  - **Observação / Issue:** `—`
+  - **Observação / Issue:** #62 — Execução funcional em caixa-preta na UI/HTTP em 01/12/2026, Google Chrome (ambiente Vercel), com camada interna de banco/tokens coberta pelos testes automatizados de backend. Validadas mensagens visuais idênticas ("Se o e-mail estiver cadastrado, você receberá as instruções de recuperação.") e respostas `HTTP 200` neutras para e-mail inexistente, conta ativa e conta inativa, prevenindo enumeração de contas. Validada também a contenção por rate limit com retorno `HTTP 429` ("Muitas tentativas. Aguarde.") após disparos consecutivos. Nenhum defeito identificado; nenhuma issue de bug aberta. Evidências anexadas em: https://github.com/prgrmnd/crm/issues/62#issuecomment-7539050144.
 
 ---
 
@@ -144,7 +143,7 @@ Antes de iniciar a homologação funcional, certifique-se de que o ambiente loca
   4. Tente abrir o **mesmo link** de recuperação novamente.
   5. Volte ao **Navegador A** (que estava logado antes) e tente navegar no sistema.
 * **Resultado Esperado:** A senha é alterada; a reutilização do link é recusada; a sessão antiga no Navegador A é invalidada imediatamente. *(Teste complementar: validar link expirado após 15 minutos).*
-* **Nota técnica (versão atual `develop`):** A tabela `tokens_recuperacao` (com TTL de 15 minutos, unicidade de token ativo e imutabilidade) já está implementada e coberta por `tests/tokens-recuperacao.integration.test.cjs`, porém **a tela e a rota de redefinição de senha (`PB-003`) ainda não foram entregues na `develop`**. Marcar como `BLOQUEADO` até o merge da entrega correspondente.
+* **Nota técnica:** A rota `GET/POST /api/auth/redefinir-senha` e a tela `#redefinir=<token>` (`PB-003`) validam o token antes de liberar o formulário, limpam o token da URL e retornam erro opaco para conta inativa. Em ambiente local, utilize o link impresso em `[DEV E-MAIL]` no console do servidor.
 * **Resultado do Teste:**
   - [ ] **PASSOU**
   - [ ] **FALHOU**
@@ -161,12 +160,12 @@ Antes de iniciar a homologação funcional, certifique-se de que o ambiente loca
   2. Selecione 2 contatos na **Página 1**, avance para a **Página 2**, selecione mais 1 contato e volte para a **Página 1**.
   3. Clique em **Exportar CSV** e abra o arquivo gerado (teste com seleção ativa e sem seleção).
 * **Resultado Esperado:** A seleção feita na Página 1 permanece preservada ao navegar entre páginas; o arquivo CSV usa UTF-8 com BOM e separador `;`, exportando somente os selecionados quando há seleção ou o resultado filtrado completo quando não há seleção.
-* **Nota técnica (versão atual `develop`):** Quando a tabela `contatos` no PostgreSQL está vazia — ou na aba **Doadores** (planos e pagamentos ainda não modelados no banco) — a API utiliza **fallback da massa de demonstração**. Para validar leitura/exportação de dados reais persistidos, popule registros em `contatos` antes do teste.
+* **Nota técnica:** A listagem e exportação CSV de **Todos** e **Potenciais** consultam diretamente o PostgreSQL (exibindo *empty state* quando a tabela `contatos` está vazia). A aba **Doadores** mantém fallback de demonstração até a entrega de planos/pagamentos (`PB-060`/`PB-061`).
 * **Resultado do Teste:**
   - [ ] **PASSOU**
   - [ ] **FALHOU**
-  - [ ] **BLOQUEADO**
-  - **Observação / Issue:** `—`
+  - [x] **BLOQUEADO**
+  - **Observação / Issue:** #63 — Execução parcial em 01/12/2026, Google Chrome (ambiente Vercel). Validadas abas (*Todos*, *Potenciais*, *Doadores*), filtros combinados, seleção e exportação CSV em UTF-8 com BOM e separador `;` sem defeitos na parte executada, porém caso marcado como BLOQUEADO por dependência de massa mínima de dados (`QA-01.4`, mínimo de 11 contatos para habilitar paginação com `pageSize=10`) para validar paginação com filtros ativos e preservação de seleção entre páginas. Evidências parciais anexadas em: https://github.com/prgrmnd/crm/issues/63#issuecomment-7539206795.
 
 ---
 
@@ -176,7 +175,7 @@ Antes de iniciar a homologação funcional, certifique-se de que o ambiente loca
   2. Preencha e-mail ou telefone, avance para a Etapa 2 e selecione Origem **Site** ou **Instagram**.
   3. Conclua o cadastro. Em seguida, tente cadastrar um **novo contato usando o mesmo e-mail ou mesmo CPF/CNPJ**.
 * **Resultado Esperado:** O sistema exige ao menos e-mail ou telefone; para *Site* e *Instagram*, a classificação é travada como **Inbound**; a tentativa de cadastrar e-mail ou documento duplicado é bloqueada.
-* **Nota técnica (versão atual `develop`):** A rota `src/app/api/contacts/route.ts` implementa apenas `GET`; o fluxo de cadastro na interface ainda persiste no armazenamento local (`luz-crm-v1`). As constraints/triggers correspondentes no PostgreSQL (`contatos`) já existem e são validadas pela suíte `tests/contatos.integration.test.cjs` (`npm test`), aguardando integração da tela de cadastro ao backend.
+* **Nota técnica:** Cadastro e edição em duas etapas persistem na tabela `contatos` via `POST /api/contacts` e `PATCH /api/contacts/[id]`, com controle otimista (`versao`), regra Inbound, bloqueio de duplicidade (`HTTP 409`) e auditoria em `eventos_auditoria`.
 * **Resultado do Teste:**
   - [ ] **PASSOU**
   - [ ] **FALHOU**
@@ -191,6 +190,7 @@ Antes de iniciar a homologação funcional, certifique-se de que o ambiente loca
   2. Logado como **Administrador**, exclua um contato **sem histórico financeiro**.
   3. Logado como **Administrador**, tente excluir um contato que possua **vínculo/histórico financeiro** (na interface e via requisição direta a `DELETE /api/contacts/[id]`).
 * **Resultado Esperado:** Operador não possui permissão de exclusão; Administrador consegue excluir contato sem histórico financeiro (com registro em `eventos_auditoria`), mas a interface e o servidor (`HTTP 409`) recusam a exclusão quando há histórico financeiro.
+* **Nota técnica:** A Ficha 360° (`GET /api/contacts/[id]`) e a exclusão lógica (`DELETE /api/contacts/[id]`) operam no PostgreSQL com trava `403` para Operador, idempotência e auditoria. A checagem de vínculo financeiro (`hasFinancialHistoryInDatabase`) está preparada para as tabelas de planos/pagamentos (`PB-060`/`PB-061`).
 * **Resultado do Teste:**
   - [ ] **PASSOU**
   - [ ] **FALHOU**
@@ -205,7 +205,7 @@ Antes de iniciar a homologação funcional, certifique-se de que o ambiente loca
   2. Tente informar uma **data/hora futura** (ex.: amanhã) ou deixar o **resumo em branco** (ou acima de 3.000 caracteres).
   3. Salve uma interação válida e procure opções para **editar ou apagar** essa anotação na tela.
 * **Resultado Esperado:** O sistema bloqueia data futura, resumo vazio e texto acima do limite; após salva, a interação aparece na linha do tempo com autor e data/hora, **sem opção de edição ou exclusão**.
-* **Nota técnica (versão atual `develop`):** A gravação na tela opera sobre o estado local da aplicação; a imutabilidade física no PostgreSQL (tabela `interacoes`) é validada na suíte `tests/historico-opt-out.integration.test.cjs`.
+* **Nota técnica:** O formulário rápido persiste em `interacoes` via `POST /api/contacts/[id]/interacoes` (com idempotência e auditoria), protegido por triggers de imutabilidade física no PostgreSQL.
 * **Resultado do Teste:**
   - [ ] **PASSOU**
   - [ ] **FALHOU**
@@ -219,7 +219,7 @@ Antes de iniciar a homologação funcional, certifique-se de que o ambiente loca
   1. Na Ficha 360° de um contato, registre manualmente uma resposta classificando-a como **Pedido de Descadastro (Opt-out)**.
   2. Verifique a linha do tempo e o status de elegibilidade de comunicação do contato.
 * **Resultado Esperado:** O descadastro fica registrado na linha do tempo com autor/data e marca o contato como inelegível/bloqueado para futuros envios de e-mail.
-* **Nota técnica (versão atual `develop`):** Conforme registrado no [README](../README.md#histórico-e-opt-out-pb-058), o frontend ainda utiliza o estado do protótipo (`optOut` / `luz-crm-v1`), enquanto as tabelas e triggers temporais no PostgreSQL (`respostas_contato`, `preferencias_comunicacao` e auditoria `comunicacao.descadastro`) já estão implementadas e cobertas por `tests/historico-opt-out.integration.test.cjs`.
+* **Nota técnica:** Respostas e opt-out na Ficha 360° persistem em `respostas_contato` via `POST /api/contacts/[id]/respostas`, acionando a trigger transacional `respostas_registrar_descadastro` que atualiza `preferencias_comunicacao` (`descadastrado`) e registra `comunicacao.descadastro` em `eventos_auditoria`.
 * **Resultado do Teste:**
   - [ ] **PASSOU**
   - [ ] **FALHOU**
@@ -249,52 +249,52 @@ Antes de iniciar a homologação funcional, certifique-se de que o ambiente loca
 
 #### `CT-04.01` — Funil de Captação Kanban, Lista e Concorrência (`PB-012`)
 Validar movimentação nas 4 etapas oficiais, navegação mobile/teclado e conflito de edição simultânea por dois operadores.
-- [ ] **PASSOU**
+- [x] **PASSOU**
 - [ ] **FALHOU**
 - [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- **Observação / Issue:** #86 — Execução manual em 15–16/12/2026, Chrome. Quadro/Lista, filtros positivos/vazios, limpeza, janela estreita, Tab/Enter e percurso nas quatro etapas conferidos. Concorrência QA/UX preservou a alteração QA após tentativa com estado antigo; texto do aviso ficou encoberto e não foi capturado por extenso. Janela estreita no desktop, sem aparelho móvel físico. Ocorrência de histórico imediato em #155. [Relatório e evidências](./qa-86/relatorio.md#ct-0401--quadro-lista-movimentação-e-concorrência).
 
 #### `CT-04.02` — Movimentação Atômica e Evento Único via Outbox (`PB-013`)
 Confirmar gravação de histórico e ausência de duplicidade de evento ao confirmar duas vezes.
 - [ ] **PASSOU**
-- [ ] **FALHOU**
+- [x] **FALHOU**
 - [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- **Observação / Issue:** #86 — Anotação exigida e confirmação repetida testada funcionalmente. Ficha exibiu histórico vazio imediatamente após salvar, recuperado com atualização/reabertura (#155). Uma movimentação visível após a repetição, sem comprovação de evento Outbox único/atomicidade: auditoria Admin vazia. [Relatório e limites](./qa-86/relatorio.md#ct-0402--anotação-repetição-histórico-e-evento-único).
 
 #### `CT-04.03` — Funil de Perdas, Saída da Cadência e Cancelamento de Envios (`PB-014`, `PB-015`)
 Validar preservação da última etapa de captação, obrigatoriedade de texto em *Outros* e cancelamento de mensagens agendadas.
 - [ ] **PASSOU**
 - [ ] **FALHOU**
-- [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- [x] **BLOQUEADO**
+- **Observação / Issue:** #86 — Saída e motivo Outros com texto obrigatório, cinco etapas de perdas, última etapa e histórico preservados. Bloqueado para cancelamento de mensagens: não havia agendamentos identificados/preparados. [Relatório e dependência](./qa-86/relatorio.md#ct-0403--perdas-última-etapa-e-cancelamento).
 
 #### `CT-04.04` — Retomada Agendada e Retorno à Cadência (`PB-016`, `PB-017`)
 Exigir data futura em *Retomada agendada* (sem envio automático) e confirmar retorno sem reativar e-mails cancelados.
 - [ ] **PASSOU**
 - [ ] **FALHOU**
-- [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- [x] **BLOQUEADO**
+- **Observação / Issue:** #86 — Data vazia/passada recusadas, agendamento futuro em 17/12 preservado e retorno à etapa anterior confirmado. Ausência de envio automático e não reativação de mensagens canceladas não comprovadas por falta de massa/consulta. [Relatório e dependência](./qa-86/relatorio.md#ct-0404--agendamento-e-retorno-à-captação).
 
 #### `CT-05.01` — Consulta de Doadores e Tag Dinâmica Sócio Inscrito (`PB-018`)
 Verificar que contato convertido sem pagamento aparece como *Sócio Inscrito* (inclusive se Suspenso) e antigo doador não aparece.
 - [ ] **PASSOU**
 - [ ] **FALHOU**
-- [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- [x] **BLOQUEADO**
+- **Observação / Issue:** #86 — Sócio Inscrito observado em adesão sem recebimento, Ativa e Suspensa; filtro Suspenso funcional. Condição de doador com pagamento anterior e remoção da tag no primeiro recebimento não testadas por falta de massa. [Relatório e dependência](./qa-86/relatorio.md#ct-0501--sócio-inscrito-e-consulta-de-doadores).
 
 #### `CT-05.02` — Conversão/Adesão sem Receita Fictícia e Comprovante PDF (`PB-019`, `PB-020`)
 Validar vencimento `1-28`, ausência de lançamento no caixa e aviso expresso no PDF de que *adesão não comprova pagamento*.
 - [ ] **PASSOU**
-- [ ] **FALHOU**
+- [x] **FALHOU**
 - [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- **Observação / Issue:** #86 — Pontual R$25 e Recorrente R$50/dia28 registrados; zero e vencimento ausente recusados; opções visuais 1–28 e recebido R$0 após adesões. PDF baixado com dados/data válidos e aviso de não comprovar pagamento. Prévia exibe Invalid Date (#156). Limite1 apenas inspecionado; sem auditoria interna do caixa/storage. [Relatório e evidências](./qa-86/relatorio.md#ct-0502--adesão-vencimento-receita-e-pdf).
 
 #### `CT-05.03` — Ciclo de Status e Intervalos de Suspensão sem Sobreposição (`PB-021`)
 Tentar cadastrar duas suspensões com datas sobrepostas (deve bloquear via constraint GiST) e validar preservação de débitos anteriores.
 - [ ] **PASSOU**
 - [ ] **FALHOU**
-- [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- [x] **BLOQUEADO**
+- **Observação / Issue:** #86 — Suspensão 16–30/12 persistida, tentativa 20–31/12 recusada por sobreposição e fim anterior ao início recusado. Suspenso manteve Sócio Inscrito. Sem massa com débitos anteriores/competências agendadas para provar preservação/inativação financeira; GiST não inspecionado diretamente. [Relatório e dependência](./qa-86/relatorio.md#ct-0503--suspensões-e-integridade-temporalfinanceira).
 
 #### `QA-02.2` — Planilha Modelo Oficial e Massa de Estresse de 10.000 Linhas (`PB-025` / `WBS 6.5` / MUST)
 Criar o arquivo modelo oficial CSV/XLSX para download na tela de importação e preparar planilhas de estresse (até 10.000 linhas misturando registros válidos, inválidos e duplicados) para homologação da Sprint 3.
@@ -317,7 +317,7 @@ Remover contato da lista e confirmar que o cadastro permanece intacto no CRM.
 - **Observação / Issue:** `—`
 
 #### `CT-06.02` — Inclusão Segmentada em Lote (`PB-024`)
-Validar *Selecionar todos* incluindo páginas não carregadas e bloqueio de duplicidade de vínculo.
+Validar *Selecionar todos* em todas as páginas (mesmo não carregadas) e bloqueio de duplicidade de vínculo.
 - [ ] **PASSOU**
 - [ ] **FALHOU**
 - [ ] **BLOQUEADO**
@@ -436,3 +436,4 @@ Executar junto com `LT-01`, `UX-01` e `DEVs` a regressão ponta a ponta dos 12 m
 - [ ] **FALHOU**
 - [ ] **BLOQUEADO**
 - **Observação / Issue:** `—`
+

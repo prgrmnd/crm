@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { SESSION_COOKIE } from "@/lib/auth-service.ts";
 import { listImportBatchLines } from "@/lib/import-service.ts";
 import { ImportError } from "@/lib/import/index.ts";
 import {
@@ -13,11 +14,25 @@ interface RouteContext {
 }
 
 export async function GET(request: NextRequest, context: RouteContext) {
-  if (!process.env.DATABASE_URL) return databaseNotConfigured();
-  const actor = await requireSession(request);
-  if (actor instanceof NextResponse) return actor;
-
   const correlationId = resolveCorrelationId(request);
+  if (!request.cookies.get(SESSION_COOKIE)?.value) {
+    return NextResponse.json(
+      { error: "Sua sessão expirou. Entre novamente.", correlationId },
+      { status: 401, headers: { "x-correlation-id": correlationId } },
+    );
+  }
+  if (!process.env.DATABASE_URL) {
+    const res = databaseNotConfigured();
+    res.headers.set("x-correlation-id", correlationId);
+    return res;
+  }
+
+  const actor = await requireSession(request);
+  if (actor instanceof NextResponse) {
+    actor.headers.set("x-correlation-id", correlationId);
+    return actor;
+  }
+
   try {
     const { id } = await context.params;
     const { searchParams } = new URL(request.url);

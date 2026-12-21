@@ -265,6 +265,8 @@ export function createCRMController(model) {
     listStatusFilter = "ativa",
     currentListsReqId = 0,
     currentListDetailReqId = 0,
+    currentImportReportReqId = 0,
+    activeImportReportState = { importId: "", listId: "", status: "", page: 1 },
     messageHistoryItems = null,
     messageHistoryTotals = {
       total: 0,
@@ -936,6 +938,7 @@ export function createCRMController(model) {
     listsError = null;
     currentListsReqId++;
     currentListDetailReqId++;
+    currentImportReportReqId++;
     messageHistoryItems = null;
     messageHistoryTotals = {
       total: 0,
@@ -998,6 +1001,7 @@ export function createCRMController(model) {
   function navigate(next) {
     if (next === "automations") next = "emails";
     if (["dashboard", "reports", "users", "audit"].includes(next)) admin();
+    currentImportReportReqId++;
     if (page !== next) selectedContacts.clear();
     page = next;
     filters = {
@@ -2943,6 +2947,7 @@ export function createCRMController(model) {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
     currentListDetailReqId++;
+    currentImportReportReqId++;
     currentMessageDetailReqId++;
     const m = $("#modal");
     if (m.open) m.close();
@@ -4161,8 +4166,6 @@ export function createCRMController(model) {
   }
   // PB-023 / PB-025: detalhe persistido da lista e relatório de importação assíncrona.
   let listDetailFilters = { q: "", funnel: "" };
-  let currentImportReportReqId = 0;
-  let activeImportReportState = { importId: "", listId: "", status: "", page: 1 };
   async function serverListDetail(id, keepFilters = false) {
     if (!keepFilters) listDetailFilters = { q: "", funnel: "" };
     const reqId = ++currentListDetailReqId;
@@ -6114,12 +6117,14 @@ export function createCRMController(model) {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
     currentListDetailReqId++;
+    currentImportReportReqId++;
     currentMessageDetailReqId++;
   });
   $("#modal").on("close", () => {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
     currentListDetailReqId++;
+    currentImportReportReqId++;
     currentMessageDetailReqId++;
     if (!$("#modal").open && user && ["contacts", "donors"].includes(page))
       render();

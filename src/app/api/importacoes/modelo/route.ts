@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { SESSION_COOKIE } from "@/lib/auth-service.ts";
-import { requireSession } from "@/lib/list-route-helpers.ts";
+import {
+  databaseNotConfigured,
+  requireSession,
+  resolveCorrelationId,
+} from "@/lib/list-route-helpers.ts";
 import {
   buildImportTemplateCsv,
   buildImportTemplateXlsx,
@@ -12,14 +16,24 @@ import {
  * operadores autenticados.
  */
 export async function GET(request: NextRequest) {
+  const correlationId = resolveCorrelationId(request);
   if (!request.cookies.get(SESSION_COOKIE)?.value) {
     return NextResponse.json(
-      { error: "Sua sessão expirou. Entre novamente." },
-      { status: 401 },
+      { error: "Sua sessão expirou. Entre novamente.", correlationId },
+      { status: 401, headers: { "x-correlation-id": correlationId } },
     );
   }
+  if (!process.env.DATABASE_URL) {
+    const res = databaseNotConfigured();
+    res.headers.set("x-correlation-id", correlationId);
+    return res;
+  }
+
   const actor = await requireSession(request);
-  if (actor instanceof NextResponse) return actor;
+  if (actor instanceof NextResponse) {
+    actor.headers.set("x-correlation-id", correlationId);
+    return actor;
+  }
 
   const { searchParams } = new URL(request.url);
   const formato = (searchParams.get("formato") ?? "csv").trim().toLowerCase();
@@ -35,14 +49,19 @@ export async function GET(request: NextRequest) {
           'attachment; filename="modelo-importacao-contatos.xlsx"',
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
+        "x-correlation-id": correlationId,
       },
     });
   }
 
   if (formato !== "csv") {
     return NextResponse.json(
-      { error: "Formato inválido. Use csv ou xlsx.", code: "INVALID_FORMAT" },
-      { status: 400 },
+      {
+        error: "Formato inválido. Use csv ou xlsx.",
+        code: "INVALID_FORMAT",
+        correlationId,
+      },
+      { status: 400, headers: { "x-correlation-id": correlationId } },
     );
   }
 
@@ -55,6 +74,7 @@ export async function GET(request: NextRequest) {
         'attachment; filename="modelo-importacao-contatos.csv"',
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
+      "x-correlation-id": correlationId,
     },
   });
 }

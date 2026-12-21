@@ -1,4 +1,6 @@
 import { after, NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@/generated/prisma/client.ts";
+import { SESSION_COOKIE } from "@/lib/auth-service.ts";
 import { withIdempotency } from "@/lib/idempotency-service.ts";
 import {
   createImportBatch,
@@ -34,6 +36,22 @@ function importErrorResponse(
       },
     );
   }
+  if (
+    error instanceof Prisma.PrismaClientKnownRequestError &&
+    error.code === "P2002"
+  ) {
+    return NextResponse.json(
+      {
+        error: "Esta chave de idempotência já foi utilizada em outra importação.",
+        code: "IDEMPOTENCY_KEY_REUSED",
+        correlationId,
+      },
+      {
+        status: 409,
+        headers: { "x-correlation-id": correlationId },
+      },
+    );
+  }
   console.error(fallback, error);
   return NextResponse.json(
     { error: fallback, correlationId },
@@ -64,18 +82,45 @@ function scheduleAsyncProcessing(importId: string, correlationId: string): void 
   }
 }
 
-export async function GET(request: NextRequest, context: RouteContext) {
-  if (!process.env.DATABASE_URL) return databaseNotConfigured();
+async function requireAuthenticatedDatabase(
+  request: NextRequest,
+  correlationId: string,
+) {
+  if (!request.cookies.get(SESSION_COOKIE)?.value) {
+    return NextResponse.json(
+      { error: "Sua sessão expirou. Entre novamente.", correlationId },
+      { status: 401, headers: { "x-correlation-id": correlationId } },
+    );
+  }
+  if (!process.env.DATABASE_URL) {
+    const res = databaseNotConfigured();
+    res.headers.set("x-correlation-id", correlationId);
+    return res;
+  }
   const actor = await requireSession(request);
+  if (actor instanceof NextResponse) {
+    actor.headers.set("x-correlation-id", correlationId);
+    return actor;
+  }
+  return actor;
+}
+
+export async function GET(request: NextRequest, context: RouteContext) {
+  const correlationId = resolveCorrelationId(request);
+  const actor = await requireAuthenticatedDatabase(request, correlationId);
   if (actor instanceof NextResponse) return actor;
 
-  const correlationId = resolveCorrelationId(request);
   try {
     const { id } = await context.params;
     const imports = await listImportBatchesByList(getPrismaClient(), id);
     return NextResponse.json(
       { imports },
-      { headers: { "x-correlation-id": correlationId } },
+      {
+        headers: {
+          "x-correlation-id": correlationId,
+          "cache-control": "no-store",
+        },
+      },
     );
   } catch (error) {
     return importErrorResponse(
@@ -87,11 +132,10 @@ export async function GET(request: NextRequest, context: RouteContext) {
 }
 
 export async function POST(request: NextRequest, context: RouteContext) {
-  if (!process.env.DATABASE_URL) return databaseNotConfigured();
-  const actor = await requireSession(request);
+  const correlationId = resolveCorrelationId(request);
+  const actor = await requireAuthenticatedDatabase(request, correlationId);
   if (actor instanceof NextResponse) return actor;
 
-  const correlationId = resolveCorrelationId(request);
   const { id: listId } = await context.params;
 
   const contentLength = Number.parseInt(

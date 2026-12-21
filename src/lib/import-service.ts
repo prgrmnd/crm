@@ -356,6 +356,28 @@ export async function createImportBatch(
     );
   }
 
+  const idempotencyKey = input.idempotencyKey?.trim() || null;
+
+  // Pré-checagem explícita antes de gravar no storage ou inserir no banco,
+  // evitando P2002 / 25P02 dentro de transação externa (ex.: withIdempotency)
+  // quando a mesma chave é reutilizada em outra lista ou após 24h.
+  if (idempotencyKey) {
+    const existingBatch = await db.importacaoContato.findFirst({
+      where: {
+        criadoPorId: actor.id,
+        chaveIdempotencia: idempotencyKey,
+      },
+      select: { id: true },
+    });
+    if (existingBatch) {
+      throw new ImportError(
+        409,
+        "IDEMPOTENCY_KEY_REUSED",
+        "Esta chave de idempotência já foi utilizada em outra importação.",
+      );
+    }
+  }
+
   let storedFile;
   try {
     storedFile = await storeManagedFile(
@@ -384,7 +406,7 @@ export async function createImportBatch(
       criadoPorId: actor.id,
       status: "pendente",
       totalLinhas: parsed.totalDataRows,
-      chaveIdempotencia: input.idempotencyKey?.trim() || null,
+      chaveIdempotencia: idempotencyKey,
     },
     include: {
       lista: { select: { nome: true } },

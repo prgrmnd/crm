@@ -21,6 +21,13 @@ import {
   type OriginLookup,
 } from "../src/lib/import-service.ts";
 import { GET as getModeloRoute } from "../src/app/api/importacoes/modelo/route.ts";
+import { GET as getBatchRoute } from "../src/app/api/importacoes/[id]/route.ts";
+import { GET as getLinesRoute } from "../src/app/api/importacoes/[id]/linhas/route.ts";
+import {
+  GET as getListImportsRoute,
+  POST as postListImportsRoute,
+} from "../src/app/api/lists/[id]/imports/route.ts";
+import { SESSION_COOKIE } from "../src/lib/auth-service.ts";
 
 const ORIGINS: OriginLookup[] = [
   { id: "orig-site", codigo: "site", nome: "Site", classificacaoFixa: "inbound" },
@@ -246,9 +253,95 @@ describe("Issue #77 [PB-025]: Parsers CSV e XLSX endurecidos", () => {
     assert.equal(invalidCpf.valid, false);
   });
 
-  test("GET /api/importacoes/modelo exige sessão autenticada (401 sem cookie)", async () => {
-    const req = new NextRequest("http://127.0.0.1:3000/api/importacoes/modelo");
-    const res = await getModeloRoute(req);
-    assert.equal(res.status, 401);
+  test("rotas de importação aplicam ordem 401 -> 503 DATABASE_NOT_CONFIGURED e x-correlation-id", async () => {
+    const previousDbUrl = process.env.DATABASE_URL;
+    delete process.env.DATABASE_URL;
+    try {
+      const dummyId = "00000000-0000-4000-8000-000000000001";
+      const ctx = { params: Promise.resolve({ id: dummyId }) };
+
+      // 1. Sem cookie: todas devolvem 401 + x-correlation-id (antes de checar DATABASE_URL)
+      const unauthCalls = [
+        await getModeloRoute(
+          new NextRequest("http://127.0.0.1:3000/api/importacoes/modelo"),
+        ),
+        await getBatchRoute(
+          new NextRequest(`http://127.0.0.1:3000/api/importacoes/${dummyId}`),
+          ctx,
+        ),
+        await getLinesRoute(
+          new NextRequest(
+            `http://127.0.0.1:3000/api/importacoes/${dummyId}/linhas`,
+          ),
+          ctx,
+        ),
+        await getListImportsRoute(
+          new NextRequest(
+            `http://127.0.0.1:3000/api/lists/${dummyId}/imports`,
+          ),
+          ctx,
+        ),
+        await postListImportsRoute(
+          new NextRequest(
+            `http://127.0.0.1:3000/api/lists/${dummyId}/imports`,
+            { method: "POST" },
+          ),
+          ctx,
+        ),
+      ];
+
+      for (const res of unauthCalls) {
+        assert.equal(res.status, 401);
+        assert.ok(res.headers.get("x-correlation-id"));
+      }
+
+      // 2. Com cookie e sem DATABASE_URL: todas devolvem 503 DATABASE_NOT_CONFIGURED + x-correlation-id
+      const cookieHeader = { cookie: `${SESSION_COOKIE}=fake-session-token` };
+      const noDbCalls = [
+        await getModeloRoute(
+          new NextRequest("http://127.0.0.1:3000/api/importacoes/modelo", {
+            headers: cookieHeader,
+          }),
+        ),
+        await getBatchRoute(
+          new NextRequest(`http://127.0.0.1:3000/api/importacoes/${dummyId}`, {
+            headers: cookieHeader,
+          }),
+          ctx,
+        ),
+        await getLinesRoute(
+          new NextRequest(
+            `http://127.0.0.1:3000/api/importacoes/${dummyId}/linhas`,
+            { headers: cookieHeader },
+          ),
+          ctx,
+        ),
+        await getListImportsRoute(
+          new NextRequest(
+            `http://127.0.0.1:3000/api/lists/${dummyId}/imports`,
+            { headers: cookieHeader },
+          ),
+          ctx,
+        ),
+        await postListImportsRoute(
+          new NextRequest(
+            `http://127.0.0.1:3000/api/lists/${dummyId}/imports`,
+            { method: "POST", headers: cookieHeader },
+          ),
+          ctx,
+        ),
+      ];
+
+      for (const res of noDbCalls) {
+        assert.equal(res.status, 503);
+        assert.ok(res.headers.get("x-correlation-id"));
+        const body = await res.json();
+        assert.equal(body.code, "DATABASE_NOT_CONFIGURED");
+      }
+    } finally {
+      if (previousDbUrl !== undefined) {
+        process.env.DATABASE_URL = previousDbUrl;
+      }
+    }
   });
 });

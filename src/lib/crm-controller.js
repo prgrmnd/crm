@@ -4595,9 +4595,6 @@ export function createCRMController(model) {
       if (raw.period && String(raw.period).trim()) filters.period = String(raw.period).trim();
       return filters;
     };
-        $(".error", f).textContent = "";
-        renderResults();
-      } catch (e) {
 
     const selectedCount = () => {
       if (selectAllMatching) return Math.max(0, allMatchingTotal - excluded.size);
@@ -4718,6 +4715,8 @@ export function createCRMController(model) {
             allMatchingTotal = serverTotalCount;
           }
         }
+        $(".error", f).textContent = "";
+        renderResults();
       } catch (e) {
         if (reqId !== modalReqId) return;
         current = [];

@@ -82,15 +82,24 @@ describe(
       try {
         if (createdListIds.length > 0) {
           await prisma.listaContatoVinculo
-            .deleteMany({ where: { listaId: { in: createdListIds } } })
+            .updateMany({
+              where: { listaId: { in: createdListIds }, removidoEm: null },
+              data: { removidoEm: new Date(), removidoPorId: actorId },
+            })
             .catch(() => {});
           await prisma.listaContato
-            .deleteMany({ where: { id: { in: createdListIds } } })
+            .updateMany({
+              where: { id: { in: createdListIds }, situacao: "ativa" },
+              data: { situacao: "arquivada", arquivadaEm: new Date(), arquivadaPorId: actorId },
+            })
             .catch(() => {});
         }
         if (createdContactIds.length > 0) {
           await prisma.listaContatoVinculo
-            .deleteMany({ where: { contatoId: { in: createdContactIds } } })
+            .updateMany({
+              where: { contatoId: { in: createdContactIds }, removidoEm: null },
+              data: { removidoEm: new Date(), removidoPorId: actorId },
+            })
             .catch(() => {});
           await prisma.contato
             .updateMany({

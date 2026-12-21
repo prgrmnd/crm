@@ -2967,6 +2967,18 @@ export function createCRMController(model) {
       campaignAbort = null;
     }
   }
+  function startCampaignAbortController() {
+    if (campaignAbort) {
+      try {
+        campaignAbort.abort();
+      } catch {}
+      campaignAbort = null;
+    }
+    const controller =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
+    campaignAbort = controller;
+    return controller;
+  }
   function closeModal() {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
@@ -5007,8 +5019,7 @@ export function createCRMController(model) {
     }
 
     const reqId = ++currentCampaignReqId;
-    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    campaignAbort = controller;
+    const controller = startCampaignAbortController();
     let activeLists = [];
     try {
       activeLists = await loadCampaignLists(controller?.signal);
@@ -5046,8 +5057,7 @@ export function createCRMController(model) {
         if (!targetList) throw Error("Selecione uma lista ativa.");
 
         const reqId = ++currentCampaignReqId;
-        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-        campaignAbort = controller;
+        const controller = startCampaignAbortController();
         try {
           const saveResult = await campaignApi(
             "/api/campaigns/lifecycle",
@@ -5087,8 +5097,7 @@ export function createCRMController(model) {
     const pages = [];
     let page = 1;
     let totalPages = 1;
-    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    campaignAbort = controller;
+    const controller = startCampaignAbortController();
     try {
       do {
         const request = buildCampaignPreviewRequest({
@@ -5112,8 +5121,21 @@ export function createCRMController(model) {
       const preview = mergeCampaignPreviewPages(pages);
       if (!preview) throw Error("Não foi possível carregar o público da campanha.");
       if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      let reviewResult = null;
+      if (preview.eligibleCount > 0) {
+        activeUser();
+        reviewResult = await campaignApi(
+          "/api/campaigns/lifecycle",
+          buildLifecycleTransitionRequest("review", context),
+          { "Idempotency-Key": generateIdempotencyKey() },
+          { signal: controller?.signal },
+        );
+        if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      }
       campaignReview(preview, {
         ...context,
+        campaignId: reviewResult?.campaignId || context.campaignId,
+        versionId: reviewResult?.versionId || context.versionId,
         list: targetList,
         subject,
         body,
@@ -5161,25 +5183,18 @@ export function createCRMController(model) {
 
     const freezeButton = $("[data-action=campaign-freeze]");
     if (!freezeButton) return;
+    const activateIdempotencyKey = generateIdempotencyKey();
     freezeButton.onclick = async (e) => {
       e.stopPropagation();
       if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
       freezeButton.disabled = true;
-      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-      campaignAbort = controller;
+      const controller = startCampaignAbortController();
       try {
         activeUser();
-        const review = await campaignApi(
-          "/api/campaigns/lifecycle",
-          buildLifecycleTransitionRequest("review", context),
-          { "Idempotency-Key": generateIdempotencyKey() },
-          { signal: controller?.signal },
-        );
-        if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
         const activate = await campaignApi(
           "/api/campaigns/lifecycle",
           buildLifecycleTransitionRequest("activate", context),
-          { "Idempotency-Key": generateIdempotencyKey() },
+          { "Idempotency-Key": activateIdempotencyKey },
           { signal: controller?.signal },
         );
         if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
@@ -5239,8 +5254,7 @@ export function createCRMController(model) {
     }
 
     const reqId = options.reqId ?? ++currentCampaignReqId;
-    const controller = options.signal ? null : (typeof AbortController !== "undefined" ? new AbortController() : null);
-    if (controller) campaignAbort = controller;
+    const controller = options.signal ? null : startCampaignAbortController();
     try {
       const response = await fetch(`/api/campaigns/${encodeURIComponent(local.serverCampaignId)}`, {
         cache: "no-store",
@@ -5269,8 +5283,7 @@ export function createCRMController(model) {
           e.stopPropagation();
           if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
           // Nova versão da mesma campanha: reutiliza campaignId no save do lifecycle.
-          const listController = typeof AbortController !== "undefined" ? new AbortController() : null;
-          campaignAbort = listController;
+          const listController = startCampaignAbortController();
           let lists = [];
           try {
             lists = await loadCampaignLists(listController?.signal);

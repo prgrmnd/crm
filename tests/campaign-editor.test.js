@@ -176,7 +176,7 @@ describe("Issue #80: fluxo do controller e invalidação em voo", () => {
     return model;
   }
 
-  test("executa lifecycle save -> preview -> review -> activate -> detail -> nova versão", async () => {
+  test("executa lifecycle save -> preview -> review ao revisar e activate exclusivo ao aprovar", async () => {
     const calls = [];
     globalThis.fetch = async (url, init = {}) => {
       if (url.includes("/api/auth/session")) {
@@ -192,7 +192,7 @@ describe("Issue #80: fluxo do controller e invalidação em voo", () => {
         return { ok: true, status: 200, json: async () => ({ users: [] }) };
       }
       if (url.startsWith("/api/lists?status=ativa")) {
-        calls.push({ url, method: init.method || "GET" });
+        calls.push({ url, step: "lists", method: init.method || "GET" });
         return {
           ok: true,
           status: 200,
@@ -203,7 +203,7 @@ describe("Issue #80: fluxo do controller e invalidação em voo", () => {
       }
       if (url === "/api/campaigns/lifecycle") {
         const body = JSON.parse(init.body);
-        calls.push({ url, body, idempotencyKey: init.headers?.["Idempotency-Key"] });
+        calls.push({ url, step: body.action, body, idempotencyKey: init.headers?.["Idempotency-Key"] });
         return {
           ok: true,
           status: 200,
@@ -216,7 +216,7 @@ describe("Issue #80: fluxo do controller e invalidação em voo", () => {
       }
       if (url.includes("/campaigns/preview")) {
         const body = JSON.parse(init.body);
-        calls.push({ url, body });
+        calls.push({ url, step: "preview", body });
         return {
           ok: true,
           status: 200,
@@ -233,7 +233,7 @@ describe("Issue #80: fluxo do controller e invalidação em voo", () => {
         };
       }
       if (url.startsWith("/api/campaigns/22222222-2222-4222-8222-222222222222")) {
-        calls.push({ url, method: init.method || "GET" });
+        calls.push({ url, step: "detail", method: init.method || "GET" });
         return {
           ok: true,
           status: 200,
@@ -269,14 +269,28 @@ describe("Issue #80: fluxo do controller e invalidação em voo", () => {
     assert.equal(modal.open, true);
     model.view.find("#f-subject").value = "Campanha Teste";
     model.view.find("#f-body").value = "Corpo Teste";
+    const callsBeforeSubmit = calls.length;
     const form = model.view.find("#modal form");
     model.dispatch(form, "submit");
     await wait();
 
+    // Antes do clique final, save -> preview -> review já devem ter sido executados.
+    assert.deepEqual(
+      calls.slice(callsBeforeSubmit).map((c) => c.step),
+      ["save", "preview", "review"],
+    );
+
     const freezeBtn = model.view.find('[data-action="campaign-freeze"]');
     assert.ok(freezeBtn, "modal de revisão deve exibir botão de aprovar e congelar");
+    const callsBeforeFreeze = calls.length;
     model.dispatch(freezeBtn, "click");
     await wait();
+
+    // O clique em "Aprovar e congelar público" dispara exclusivamente activate + detail.
+    assert.deepEqual(
+      calls.slice(callsBeforeFreeze).map((c) => c.step),
+      ["activate", "detail"],
+    );
 
     const newVersionBtn = model.view.find('[data-action="campaign-new-version"]');
     assert.ok(newVersionBtn, "detalhe da campanha deve abrir após aprovação");
@@ -291,7 +305,7 @@ describe("Issue #80: fluxo do controller e invalidação em voo", () => {
     const lifecycleCalls = calls.filter((c) => c.url === "/api/campaigns/lifecycle");
     assert.deepEqual(
       lifecycleCalls.map((c) => c.body.action),
-      ["save", "review", "activate", "save"],
+      ["save", "review", "activate", "save", "review"],
     );
     assert.ok(lifecycleCalls.every((c) => typeof c.idempotencyKey === "string" && c.idempotencyKey.length > 0));
     assert.equal(lifecycleCalls[0].body.compatibility, undefined);
@@ -300,7 +314,180 @@ describe("Issue #80: fluxo do controller e invalidação em voo", () => {
     assert.equal(lifecycleCalls[3].body.versionId, "33333333-3333-4333-8333-333333333333");
   });
 
-  test("invalida requisição em voo ao navegar durante carregamento de listas da campanha", async () => {
+  test("retentativa após erro transitório em activate não repete review", async () => {
+    const actions = [];
+    let activateAttempts = 0;
+    globalThis.fetch = async (url, init = {}) => {
+      if (url.includes("/api/auth/session")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            user: { id: "admin", name: "Marina", email: "m@ex.com", profile: "administrador" },
+          }),
+        };
+      }
+      if (url.includes("/api/users")) {
+        return { ok: true, status: 200, json: async () => ({ users: [] }) };
+      }
+      if (url.startsWith("/api/lists?status=ativa")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            lists: [{ id: "11111111-1111-4111-8111-111111111111", name: "Lista Ativa", contactCount: 1 }],
+          }),
+        };
+      }
+      if (url === "/api/campaigns/lifecycle") {
+        const body = JSON.parse(init.body);
+        actions.push(body.action);
+        if (body.action === "activate" && ++activateAttempts === 1) {
+          return {
+            ok: false,
+            status: 500,
+            json: async () => ({ error: "Falha transitória ao ativar." }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            campaignId: body.campaignId || "22222222-2222-4222-8222-222222222222",
+            versionId: body.action === "save" ? "33333333-3333-4333-8333-333333333333" : body.versionId,
+            status: body.action === "save" ? "rascunho" : body.action === "review" ? "em_revisao" : "ativa",
+          }),
+        };
+      }
+      if (url.includes("/campaigns/preview")) {
+        const body = JSON.parse(init.body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            previewToken: "prev-1",
+            listId: "11111111-1111-4111-8111-111111111111",
+            subject: body.subject,
+            total: 1,
+            eligibleCount: 1,
+            blockedCount: 0,
+            totalPages: 1,
+            recipients: [{ contactId: "c1", name: "Ana", email: "ana@ex.com", status: "elegivel" }],
+          }),
+        };
+      }
+      if (url.startsWith("/api/campaigns/22222222-2222-4222-8222-222222222222")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            campaign: {
+              id: "22222222-2222-4222-8222-222222222222",
+              versionId: "33333333-3333-4333-8333-333333333333",
+              listId: "11111111-1111-4111-8111-111111111111",
+              listName: "Lista Ativa",
+              subject: "Campanha",
+              body: "Corpo",
+              status: "ativa",
+              eligibleCount: 1,
+              blockedCount: 0,
+              recipients: [{ name: "Ana", email: "ana@ex.com", status: "elegivel" }],
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+
+    const model = await bootController();
+    model.dispatch(model.view.find('[data-action="nav"][data-id="lists"]'), "click");
+    await wait();
+    model.dispatch(model.view.find('[data-action="campaign"]'), "click");
+    await wait();
+
+    model.view.find("#f-subject").value = "Campanha";
+    model.view.find("#f-body").value = "Corpo";
+    model.dispatch(model.view.find("#modal form"), "submit");
+    await wait();
+
+    const freezeBtn = model.view.find('[data-action="campaign-freeze"]');
+    model.dispatch(freezeBtn, "click");
+    await wait();
+    assert.equal(freezeBtn.disabled, false, "botão deve reabilitar após falha transitória");
+
+    model.dispatch(freezeBtn, "click");
+    await wait();
+
+    assert.deepEqual(actions, ["save", "review", "activate", "activate"]);
+    assert.ok(model.view.find('[data-action="campaign-new-version"]'));
+  });
+
+  test("duplo clique em Nova campanha aborta chamada anterior antes de iniciar a nova", async () => {
+    const signals = [];
+    const resolvers = [];
+    globalThis.fetch = (url, init = {}) => {
+      if (url.includes("/api/auth/session")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            user: { id: "admin", name: "Marina", email: "m@ex.com", profile: "administrador" },
+          }),
+        });
+      }
+      if (url.includes("/api/users")) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ users: [] }) });
+      }
+      if (url.startsWith("/api/lists?status=ativa")) {
+        if (!init.signal) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              lists: [{ id: "11111111-1111-4111-8111-111111111111", name: "Lista Inicial", contactCount: 1 }],
+            }),
+          });
+        }
+        signals.push(init.signal);
+        return new Promise((resolve) => {
+          resolvers.push((name) =>
+            resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({
+                lists: [{ id: "11111111-1111-4111-8111-111111111111", name, contactCount: 1 }],
+              }),
+            }),
+          );
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+    };
+
+    const model = await bootController();
+    model.dispatch(model.view.find('[data-action="nav"][data-id="lists"]'), "click");
+    await wait();
+
+    const btn = model.view.find('[data-action="campaign"]');
+    model.dispatch(btn, "click");
+    await wait(5);
+    model.dispatch(btn, "click");
+    await wait(5);
+
+    assert.equal(signals.length, 2);
+    assert.equal(signals[0].aborted, true, "primeira requisição deve ser abortada no duplo clique");
+    assert.equal(signals[1].aborted, false, "segunda requisição deve permanecer ativa");
+
+    resolvers[0]("Lista Antiga");
+    resolvers[1]("Lista Atual");
+    await wait();
+
+    assert.equal(model.view.find("#modal").open, true);
+    assert.match(model.view.find("#modal").markup, /Lista Atual/);
+    assert.doesNotMatch(model.view.find("#modal").markup, /Lista Antiga/);
+  });
+
+  function setupPendingListsFetch() {
     let resolveLists;
     let aborted = false;
     globalThis.fetch = (url, init = {}) => {
@@ -333,7 +520,94 @@ describe("Issue #80: fluxo do controller e invalidação em voo", () => {
       }
       return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
     };
+    return {
+      isAborted: () => aborted,
+      resolve: () => resolveLists?.(),
+    };
+  }
 
+  function setupPendingReviewFetch() {
+    let resolveReview;
+    let aborted = false;
+    globalThis.fetch = (url, init = {}) => {
+      if (url.includes("/api/auth/session")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            user: { id: "admin", name: "Marina", email: "m@ex.com", profile: "administrador" },
+          }),
+        });
+      }
+      if (url.includes("/api/users")) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ users: [] }) });
+      }
+      if (url.startsWith("/api/lists?status=ativa")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            lists: [{ id: "11111111-1111-4111-8111-111111111111", name: "Lista", contactCount: 1 }],
+          }),
+        });
+      }
+      if (url.includes("/campaigns/preview")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            previewToken: "prev-1",
+            listId: "11111111-1111-4111-8111-111111111111",
+            subject: "Assunto",
+            total: 1,
+            eligibleCount: 1,
+            blockedCount: 0,
+            totalPages: 1,
+            recipients: [{ contactId: "c1", name: "Ana", email: "ana@ex.com", status: "elegivel" }],
+          }),
+        });
+      }
+      if (url === "/api/campaigns/lifecycle") {
+        const body = JSON.parse(init.body);
+        if (body.action === "save") {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              campaignId: "22222222-2222-4222-8222-222222222222",
+              versionId: "33333333-3333-4333-8333-333333333333",
+              status: "rascunho",
+            }),
+          });
+        }
+        if (body.action === "review") {
+          init.signal?.addEventListener("abort", () => {
+            aborted = true;
+          });
+          return new Promise((resolve) => {
+            resolveReview = () =>
+              resolve({
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  campaignId: "22222222-2222-4222-8222-222222222222",
+                  versionId: "33333333-3333-4333-8333-333333333333",
+                  status: "em_revisao",
+                }),
+              });
+          });
+        }
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+    };
+    return {
+      isAborted: () => aborted,
+      resolve: () => resolveReview?.(),
+    };
+  }
+
+  test("invalida requisição em voo ao navegar durante carregamento de listas da campanha", async () => {
+    const pending = setupPendingListsFetch();
     const model = await bootController();
     model.dispatch(model.view.find('[data-action="nav"][data-id="lists"]'), "click");
     await wait();
@@ -342,10 +616,103 @@ describe("Issue #80: fluxo do controller e invalidação em voo", () => {
     await wait(10);
 
     model.dispatch(model.view.find('[data-action="nav"][data-id="contacts"]'), "click");
-    resolveLists?.();
+    pending.resolve();
     await wait();
 
-    assert.equal(aborted, true);
+    assert.equal(pending.isAborted(), true);
     assert.equal(model.view.find("#modal").open, false);
   });
+
+  test("invalida requisição em voo ao chamar closeModal() durante revisão", async () => {
+    const pending = setupPendingReviewFetch();
+    const model = await bootController();
+    model.dispatch(model.view.find('[data-action="nav"][data-id="lists"]'), "click");
+    await wait();
+
+    model.dispatch(model.view.find('[data-action="campaign"]'), "click");
+    await wait();
+    model.view.find("#f-subject").value = "Assunto";
+    model.view.find("#f-body").value = "Corpo";
+    model.dispatch(model.view.find("#modal form"), "submit");
+    await wait(15);
+
+    model.dispatch(model.view.find('#modal [data-action="close"]'), "click");
+    pending.resolve();
+    await wait();
+
+    assert.equal(pending.isAborted(), true);
+    assert.equal(model.view.find("#modal").open, false);
+    assert.equal(model.view.find('[data-action="campaign-freeze"]'), null);
+  });
+
+  test("invalida requisição em voo ao chamar logout() durante carregamento da campanha", async () => {
+    const pending = setupPendingListsFetch();
+    const model = await bootController();
+    model.dispatch(model.view.find('[data-action="nav"][data-id="lists"]'), "click");
+    await wait();
+
+    model.dispatch(model.view.find('[data-action="campaign"]'), "click");
+    await wait(10);
+
+    model.dispatch(model.view.find('[data-action="logout"]'), "click");
+    pending.resolve();
+    await wait();
+
+    assert.equal(pending.isAborted(), true);
+    assert.equal(model.view.find("#modal").open, false);
+  });
+
+  for (const modalEvent of ["cancel", "close"]) {
+    test(`invalida requisição em voo ao disparar evento ${modalEvent} no #modal durante revisão`, async () => {
+      const pending = setupPendingReviewFetch();
+      const model = await bootController();
+      model.dispatch(model.view.find('[data-action="nav"][data-id="lists"]'), "click");
+      await wait();
+
+      model.dispatch(model.view.find('[data-action="campaign"]'), "click");
+      await wait();
+      model.view.find("#f-subject").value = "Assunto";
+      model.view.find("#f-body").value = "Corpo";
+      model.dispatch(model.view.find("#modal form"), "submit");
+      await wait(15);
+
+      const modal = model.view.find("#modal");
+      modal.state.open = false;
+      model.dispatch(modal, modalEvent);
+      pending.resolve();
+      await wait();
+
+      assert.equal(pending.isAborted(), true);
+      assert.equal(model.view.find("#modal").open, false);
+      assert.equal(model.view.find('[data-action="campaign-freeze"]'), null);
+    });
+  }
+
+  for (const { label, navId, tabSelector } of [
+    { label: "email-tab", navId: "emails", tabSelector: '[data-action="email-tab"][data-id="history"]' },
+    { label: "contact-tab", navId: "contacts", tabSelector: '[data-action="contact-tab"][data-id="donors"]' },
+    { label: "finance-tab", navId: "finance", tabSelector: '[data-action="finance-tab"][data-id="pending"]' },
+  ]) {
+    test(`invalida requisição em voo ao trocar aba (${label})`, async () => {
+      const pending = setupPendingListsFetch();
+      const model = await bootController();
+      model.dispatch(model.view.find(`[data-action="nav"][data-id="${navId}"]`), "click");
+      await wait();
+
+      const tabButton = model.view.find(tabSelector);
+      assert.ok(tabButton, `botão ${label} deve existir na seção ${navId}`);
+
+      const campaignTrigger = model.view.createElement("button");
+      campaignTrigger.dataset.action = "campaign";
+      model.dispatch(campaignTrigger, "click");
+      await wait(10);
+
+      model.dispatch(tabButton, "click");
+      pending.resolve();
+      await wait();
+
+      assert.equal(pending.isAborted(), true);
+      assert.equal(model.view.find("#modal").open, false);
+    });
+  }
 });

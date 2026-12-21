@@ -106,6 +106,14 @@ describe("Issue #13: tela de redefinição de senha", () => {
     assert.deepEqual(payload, { token: TOKEN, password: SENHA });
     assert.equal((globalThis as any).window.location.hash, "");
     assert.ok(model.view.find('#auth-form [name="email"]'));
+    assert.match(
+      model.view.find(".login-form .notice.green")?.textContent || "",
+      /Senha redefinida com sucesso/i,
+    );
+    assert.match(
+      model.view.find("#toasts")?.textContent || "",
+      /Senha redefinida/i,
+    );
   });
 
   test("descarta links inválidos e volta ao acesso", async () => {
@@ -133,6 +141,10 @@ describe("Issue #13: tela de redefinição de senha", () => {
 
     assert.equal((globalThis as any).window.location.hash, "");
     assert.match(model.view.find("#toasts")?.textContent || "", /inválido/i);
+    assert.match(
+      model.view.find(".login-form .notice.red")?.textContent || "",
+      /inválido/i,
+    );
     assert.ok(model.view.find('#auth-form [name="email"]'));
     assert.ok(!model.view.find('#auth-form [name="confirm"]'));
   });
@@ -262,6 +274,10 @@ describe("Issue #13: tela de redefinição de senha", () => {
     assert.equal((globalThis as any).window.location.hash, "");
     assert.ok(model.view.find('#auth-form [name="email"]'));
     assert.match(model.view.find("#toasts")?.textContent || "", /novo link/i);
+    assert.match(
+      model.view.find(".login-form .notice.red")?.textContent || "",
+      /novo link/i,
+    );
   });
 
   test("mantém o link quando o POST falha apenas na complexidade da senha", async () => {

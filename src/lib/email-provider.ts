@@ -952,6 +952,19 @@ export function resolveAppBaseUrl(
   return "http://127.0.0.1:3000";
 }
 
+function resolveInstitutionalLogoUrl(resetUrl: string): string | null {
+  try {
+    const parsed = new URL(resetUrl);
+    if (parsed.protocol !== "https:") return null;
+    if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") {
+      return null;
+    }
+    return `${parsed.origin}/favicon.png`;
+  } catch {
+    return null;
+  }
+}
+
 export function buildPasswordRecoveryEmail(input: {
   recipientEmail: string;
   recipientName?: string | null;
@@ -964,27 +977,115 @@ export function buildPasswordRecoveryEmail(input: {
     : "Olá,";
   const safeGreeting = escapeHtml(greetingName);
   const safeResetUrl = escapeHtml(input.resetUrl);
+  const safeTtlMinutes = escapeHtml(String(input.ttlMinutes));
+  const logoUrl = resolveInstitutionalLogoUrl(input.resetUrl);
+  const safeLogoUrl = logoUrl ? escapeHtml(logoUrl) : null;
+
+  const preheader = `Use este link de uso único em até ${input.ttlMinutes} minutos para redefinir sua senha no CRM Luz da Esperança.`;
+  const safePreheader = escapeHtml(preheader);
 
   const text = [
+    "CRM LUZ DA ESPERANÇA — REDEFINIÇÃO DE SENHA",
+    "------------------------------------------------------------",
+    "",
     greetingName,
     "",
     "Recebemos uma solicitação para redefinir a senha da sua conta no CRM Luz da Esperança.",
-    `Use o link abaixo em até ${input.ttlMinutes} minutos:`,
+    `Use o link de uso único abaixo em até ${input.ttlMinutes} minutos:`,
     "",
     input.resetUrl,
     "",
-    "Se você não solicitou esta alteração, ignore este e-mail com segurança.",
+    "Se você não solicitou esta alteração, ignore este e-mail com segurança — sua senha atual permanecerá inalterada.",
     "",
     "Centro Espírita e Obras Sociais Luz da Esperança",
+    "Mensagem automática de segurança · Por favor, não responda a este e-mail.",
   ].join("\n");
 
+  const logoCell = safeLogoUrl
+    ? `<td width="52" valign="middle" style="padding-right:14px;">` +
+      `<img src="${safeLogoUrl}" alt="Luz da Esperança" width="42" height="42" style="display:block;width:42px;height:42px;border:0;outline:none;text-decoration:none;border-radius:10px;" />` +
+      `</td>`
+    : "";
+
   const html = [
-    `<p>${safeGreeting}</p>`,
-    "<p>Recebemos uma solicitação para redefinir a senha da sua conta no <strong>CRM Luz da Esperança</strong>.</p>",
-    `<p>Use o link abaixo em até <strong>${input.ttlMinutes} minutos</strong>:</p>`,
-    `<p><a href="${safeResetUrl}">Redefinir minha senha</a></p>`,
-    "<p>Se você não solicitou esta alteração, ignore este e-mail com segurança.</p>",
-    "<p><small>Centro Espírita e Obras Sociais Luz da Esperança</small></p>",
+    "<!doctype html>",
+    '<html lang="pt-BR">',
+    "<head>",
+    '<meta charset="utf-8" />',
+    '<meta name="viewport" content="width=device-width,initial-scale=1.0" />',
+    '<meta name="x-apple-disable-message-reformatting" />',
+    "<title>Redefinição de senha — CRM Luz da Esperança</title>",
+    "</head>",
+    '<body style="margin:0;padding:0;background-color:#faf7f2;color:#394034;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">',
+    `<div style="display:none;max-height:0;overflow:hidden;opacity:0;font-size:1px;line-height:1px;color:#faf7f2;mso-hide:all;">${safePreheader}</div>`,
+    '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background-color:#faf7f2;">',
+    "<tr>",
+    '<td align="center" style="padding:32px 16px;">',
+    '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:560px;width:100%;background-color:#fffdf9;border:1px solid #e7e9df;border-radius:16px;overflow:hidden;border-collapse:separate;">',
+    // Faixa superior institucional (--green)
+    "<tr>",
+    '<td style="height:4px;line-height:4px;font-size:4px;background-color:#5b8c3e;">&nbsp;</td>',
+    "</tr>",
+    // Cabeçalho com identidade visual do CRM (.welcome / .brand)
+    "<tr>",
+    '<td style="background-color:#eaf0e2;border-bottom:1px solid #e0e8d7;padding:24px 32px;">',
+    '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">',
+    "<tr>",
+    logoCell,
+    '<td valign="middle">',
+    `<div style="font-family:Georgia,'Times New Roman',serif;font-size:22px;line-height:1.15;color:#36572b;font-weight:400;">Luz da Esperança</div>`,
+    `<div style="font-family:'Nunito Sans','Nunito','Segoe UI',Helvetica,Arial,sans-serif;font-size:10px;line-height:1.4;letter-spacing:2px;text-transform:uppercase;color:#8c6d46;font-weight:700;margin-top:5px;">CRM Institucional</div>`,
+    "</td>",
+    "</tr>",
+    "</table>",
+    "</td>",
+    "</tr>",
+    // Corpo principal
+    "<tr>",
+    `<td style="padding:32px 32px 28px;font-family:'Nunito Sans','Nunito','Segoe UI',Helvetica,Arial,sans-serif;color:#394034;">`,
+    '<div style="font-size:10px;line-height:1.4;letter-spacing:1.8px;text-transform:uppercase;color:#8c6d46;font-weight:700;margin-bottom:10px;">Segurança e acesso</div>',
+    `<h1 style="margin:0 0 18px;font-family:Georgia,'Times New Roman',serif;font-size:25px;line-height:1.25;font-weight:400;color:#36572b;">Redefinição de senha</h1>`,
+    `<p style="margin:0 0 12px;font-size:15px;line-height:1.6;font-weight:600;color:#394034;">${safeGreeting}</p>`,
+    '<p style="margin:0 0 24px;font-size:14px;line-height:1.65;color:#4a5343;">Recebemos uma solicitação para redefinir a senha da sua conta no <strong style="color:#36572b;">CRM Luz da Esperança</strong>. Clique no botão abaixo para cadastrar uma nova senha:</p>',
+    // Botão CTA principal (.btn)
+    '<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 24px;">',
+    "<tr>",
+    '<td align="center" bgcolor="#5b8c3e" style="background-color:#5b8c3e;border-radius:8px;">',
+    `<a href="${safeResetUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:13px 28px;font-family:'Nunito Sans','Nunito','Segoe UI',Helvetica,Arial,sans-serif;font-size:14px;font-weight:700;line-height:1.2;color:#ffffff;text-decoration:none;border-radius:8px;">Redefinir minha senha</a>`,
+    "</td>",
+    "</tr>",
+    "</table>",
+    // Aviso de validade e segurança (.notice)
+    '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background-color:#fcf8ef;border:1px solid #ece2c7;border-radius:10px;margin:0 0 24px;">',
+    "<tr>",
+    '<td style="padding:14px 16px;">',
+    '<div style="font-size:11px;line-height:1.4;letter-spacing:0.6px;text-transform:uppercase;color:#8c6d46;font-weight:700;margin-bottom:6px;">Validade e segurança</div>',
+    `<p style="margin:0;font-size:13px;line-height:1.6;color:#6b573b;">Este link é de <strong>uso único</strong> e expira em <strong>${safeTtlMinutes} minutos</strong>. Se você não solicitou esta alteração, ignore este e-mail com segurança — sua senha atual continuará protegida.</p>`,
+    "</td>",
+    "</tr>",
+    "</table>",
+    // Fallback com link copiável
+    '<div style="border-top:1px solid #e7e9df;padding-top:20px;">',
+    '<p style="margin:0 0 10px;font-size:12px;line-height:1.55;color:#777d71;">Caso o botão não abra automaticamente, copie e cole o endereço abaixo no navegador:</p>',
+    '<div style="background-color:#faf7f2;border:1px solid #e7e9df;border-radius:8px;padding:10px 12px;word-break:break-all;font-size:12px;line-height:1.5;">',
+    `<a href="${safeResetUrl}" target="_blank" rel="noopener noreferrer" style="color:#36572b;text-decoration:underline;">${safeResetUrl}</a>`,
+    "</div>",
+    "</div>",
+    "</td>",
+    "</tr>",
+    // Rodapé institucional
+    "<tr>",
+    `<td style="background-color:#f7f8f2;border-top:1px solid #e7e9df;padding:18px 32px;font-family:'Nunito Sans','Nunito','Segoe UI',Helvetica,Arial,sans-serif;">`,
+    '<div style="font-size:12px;line-height:1.5;font-weight:700;color:#36572b;">Centro Espírita e Obras Sociais Luz da Esperança</div>',
+    '<div style="font-size:11px;line-height:1.5;color:#777d71;margin-top:3px;">Mensagem automática de segurança do CRM Institucional · Por favor, não responda a este e-mail.</div>',
+    "</td>",
+    "</tr>",
+    "</table>",
+    "</td>",
+    "</tr>",
+    "</table>",
+    "</body>",
+    "</html>",
   ].join("");
 
   return {

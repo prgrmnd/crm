@@ -5,6 +5,7 @@ import net from "node:net";
 import { NextRequest } from "next/server";
 import {
   ApiEmailProvider,
+  buildPasswordRecoveryEmail,
   createEmailProviderFromEnv,
   DevEmailProvider,
   dispatchPasswordRecoveryEmail,
@@ -360,6 +361,46 @@ describe("Issue #126 [INFRA-01]: Adaptador de e-mail configurável (dev, api, sm
 });
 
 describe("Issue #126 [INFRA-01]: Ativação em PB-002 sem vazamento de token", () => {
+  test("buildPasswordRecoveryEmail gera HTML institucional no estilo do CRM com escape seguro e logo HTTPS", () => {
+    const httpsMessage = buildPasswordRecoveryEmail({
+      recipientEmail: "operador@luz.example",
+      recipientName: 'Ana <script>alert("x")</script>',
+      resetUrl: "https://crm-serejodev.vercel.app/#redefinir=abc123",
+      ttlMinutes: 15,
+      correlationId: "corr-layout-1",
+    });
+
+    assert.ok(httpsMessage.html);
+    assert.match(httpsMessage.html, /<!doctype html>/i);
+    assert.match(httpsMessage.html, /#5b8c3e/);
+    assert.match(httpsMessage.html, /#eaf0e2/);
+    assert.match(httpsMessage.html, /#faf7f2/);
+    assert.match(httpsMessage.html, /Luz da Esperança/);
+    assert.match(httpsMessage.html, /Redefinir minha senha/);
+    assert.match(
+      httpsMessage.html,
+      /https:\/\/crm-serejodev\.vercel\.app\/favicon\.png/,
+    );
+    assert.match(
+      httpsMessage.html,
+      /https:\/\/crm-serejodev\.vercel\.app\/#redefinir=abc123/,
+    );
+    assert.doesNotMatch(httpsMessage.html, /<script>/i);
+    assert.match(httpsMessage.html, /&lt;script&gt;/);
+
+    const localMessage = buildPasswordRecoveryEmail({
+      recipientEmail: "operador@luz.example",
+      recipientName: null,
+      resetUrl: "http://127.0.0.1:3000/#redefinir=local123",
+      ttlMinutes: 15,
+      correlationId: "corr-layout-2",
+    });
+
+    assert.ok(localMessage.html);
+    assert.doesNotMatch(localMessage.html, /<img /i);
+    assert.match(localMessage.html, /Olá,/);
+  });
+
   test("dispatchPasswordRecoveryEmail envia link #redefinir=<token> e trata falha transitória sem vazar token em logs", async () => {
     const sentMessages: EmailMessage[] = [];
     const errorLogs: string[] = [];

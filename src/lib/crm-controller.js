@@ -313,6 +313,7 @@ export function createCRMController(model) {
     lastActivity = Date.now(),
     lastSessionTouch = 0;
   let redefinicao = { token: null, status: "idle" };
+  let loginNotice = null;
 
   const UUID_PATTERN =
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -2629,6 +2630,7 @@ export function createCRMController(model) {
   async function validarTokenRedefinicao(token) {
     if (redefinicao.token === token && redefinicao.status === "pendente")
       return;
+    loginNotice = null;
     redefinicao = { token, status: "pendente" };
     render();
     try {
@@ -2639,9 +2641,15 @@ export function createCRMController(model) {
       const result = await response.json().catch(() => ({}));
       if (!response.ok || result.valid !== true) {
         if (tokenRedefinicao() !== token) return;
+        const aviso = mensagemLinkInvalido(result);
+        loginNotice = {
+          tone: "red",
+          title: "Link de redefinição indisponível",
+          text: aviso,
+        };
         limparTokenRedefinicao();
         render();
-        toast(mensagemLinkInvalido(result), "error");
+        toast(aviso, "error");
         return;
       }
       if (tokenRedefinicao() !== token) return;
@@ -2649,12 +2657,16 @@ export function createCRMController(model) {
       render();
     } catch {
       if (tokenRedefinicao() !== token) return;
+      const aviso =
+        "Não foi possível validar o link de redefinição. Solicite um novo link na tela de acesso.";
+      loginNotice = {
+        tone: "red",
+        title: "Link de redefinição indisponível",
+        text: aviso,
+      };
       limparTokenRedefinicao();
       render();
-      toast(
-        "Não foi possível validar o link de redefinição. Solicite um novo link na tela de acesso.",
-        "error",
-      );
+      toast(aviso, "error");
     }
   }
   function renderLogin() {
@@ -2664,8 +2676,12 @@ export function createCRMController(model) {
       redefinicao.token === token &&
       redefinicao.status === "valida";
     const pendente = Boolean(token) && !validado;
+    const noticeMarkup =
+      !token && loginNotice
+        ? `<div class="notice ${loginNotice.tone === "red" ? "red" : "green"}" role="${loginNotice.tone === "red" ? "alert" : "status"}" aria-live="polite">${loginNotice.title ? `<strong>${esc(loginNotice.title)}</strong><br>` : ""}${esc(loginNotice.text)}</div>`
+        : "";
     $("#app").markup =
-      `<div class="login"><section class="login-story">${brand()}<div><div class="eyebrow" style="margin-top:50px">Relacionamentos que transformam</div><h1>A esperança floresce quando cuidamos dos nossos laços.</h1><p>Um espaço para acolher, cultivar relacionamentos e acompanhar cada gesto de generosidade.</p><div class="art">${art()}</div></div><footer>Centro Espírita e Obras Sociais · Parnaíba, PI</footer></section><section class="login-content"><div class="login-theme">${themeButton()}</div><div class="login-form"><div class="eyebrow">Bem-vindo ao nosso espaço</div><h2>${pendente ? "Validando seu link" : token ? "Uma nova senha" : "Que bom ter você aqui."}</h2><p>${pendente ? "Aguarde enquanto confirmamos o link de redefinição." : token ? "Escolha uma senha para voltar a cuidar dos nossos laços." : "Entre para acompanhar os relacionamentos e contribuições da nossa comunidade."}</p><form id="auth-form"><div class="error" role="alert"></div>${
+      `<div class="login"><section class="login-story">${brand()}<div><div class="eyebrow" style="margin-top:50px">Relacionamentos que transformam</div><h1>A esperança floresce quando cuidamos dos nossos laços.</h1><p>Um espaço para acolher, cultivar relacionamentos e acompanhar cada gesto de generosidade.</p><div class="art">${art()}</div></div><footer>Centro Espírita e Obras Sociais · Parnaíba, PI</footer></section><section class="login-content"><div class="login-theme">${themeButton()}</div><div class="login-form"><div class="eyebrow">Bem-vindo ao nosso espaço</div><h2>${pendente ? "Validando seu link" : token ? "Uma nova senha" : "Que bom ter você aqui."}</h2><p>${pendente ? "Aguarde enquanto confirmamos o link de redefinição." : token ? "Escolha uma senha para voltar a cuidar dos nossos laços." : "Entre para acompanhar os relacionamentos e contribuições da nossa comunidade."}</p>${noticeMarkup}<form id="auth-form"><div class="error" role="alert"></div>${
         !token
           ? field(
               "Seu e-mail",
@@ -2739,20 +2755,32 @@ export function createCRMController(model) {
               [400, 404, 410].includes(response.status) &&
               !/^A senha\b/i.test(mensagem);
             if (erroDeToken) {
+              const aviso = mensagemLinkInvalido(result);
+              loginNotice = {
+                tone: "red",
+                title: "Link de redefinição indisponível",
+                text: aviso,
+              };
               limparTokenRedefinicao();
               render();
-              toast(mensagemLinkInvalido(result), "error");
+              toast(aviso, "error");
               return;
             }
             throw Error(mensagem);
           }
           await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+          loginNotice = {
+            tone: "green",
+            title: "Senha redefinida com sucesso!",
+            text: "Você já pode entrar usando seu e-mail e a nova senha.",
+          };
           limparTokenRedefinicao();
           user = null;
           render();
           toast("Senha redefinida. Você já pode entrar.");
           return;
         }
+        loginNotice = null;
         const response = await fetch("/api/auth/login", {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -4847,9 +4875,15 @@ export function createCRMController(model) {
           const result = await response.json().catch(() => ({}));
           throw Error(result.error || "Informe um e-mail válido.");
         }
+        loginNotice = {
+          tone: "green",
+          title: "Instruções enviadas",
+          text: "Se o e-mail estiver cadastrado, você receberá as instruções de recuperação na caixa de entrada.",
+        };
+        render();
         modal(
           "Confira sua caixa de entrada",
-          "<p>Se o e-mail estiver cadastrado, você receberá as instruções de recuperação.</p>",
+          '<p class="notice green" style="margin-bottom:0">Se o e-mail estiver cadastrado, você receberá as instruções de recuperação na caixa de entrada.</p>',
           button("Voltar ao acesso", "close"),
         );
       },
@@ -5507,6 +5541,7 @@ export function createCRMController(model) {
           }, 0);
           break;
         case "cancel-reset":
+          loginNotice = null;
           limparTokenRedefinicao();
           render();
           break;

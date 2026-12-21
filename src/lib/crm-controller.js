@@ -1,5 +1,16 @@
 import D from "./domain.cjs";
 import { lossCivilDate, nextLossCivilDate } from "./loss-dates.mjs";
+import {
+  CAMPAIGN_PREVIEW_MAX_PAGES,
+  CAMPAIGN_PREVIEW_PAGE_SIZE,
+  buildCampaignPreviewRequest,
+  buildLifecycleSaveRequest,
+  buildLifecycleTransitionRequest,
+  defaultCampaignSchedule,
+  groupCampaignRecipients,
+  isCampaignRequestCurrent,
+  mergeCampaignPreviewPages,
+} from "./campaign-editor.js";
 
 export function createCRMController(model) {
   const { view, runtime } = model;
@@ -266,6 +277,8 @@ export function createCRMController(model) {
     currentListsReqId = 0,
     currentListDetailReqId = 0,
     currentImportReportReqId = 0,
+    currentCampaignReqId = 0,
+    campaignAbort = null,
     activeImportReportState = { importId: "", listId: "", status: "", page: 1 },
     messageHistoryItems = null,
     messageHistoryTotals = {
@@ -939,6 +952,7 @@ export function createCRMController(model) {
     currentListsReqId++;
     currentListDetailReqId++;
     currentImportReportReqId++;
+    invalidateCampaignRequests();
     messageHistoryItems = null;
     messageHistoryTotals = {
       total: 0,
@@ -1027,6 +1041,7 @@ export function createCRMController(model) {
     currentSuspensionReqId++;
     currentMessageHistoryReqId++;
     currentMessageDetailReqId++;
+    invalidateCampaignRequests();
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelError = null;
@@ -2943,12 +2958,21 @@ export function createCRMController(model) {
     });
   }
   let returnFocus;
+  function invalidateCampaignRequests() {
+    currentCampaignReqId++;
+    if (campaignAbort) {
+      try {
+        campaignAbort.abort();
+      } catch {}
+      campaignAbort = null;
+    }
+  }
   function closeModal() {
-    invalidateCampaignRequests();
     currentAdherenceReqId++;
     currentSuspensionReqId++;
     currentListDetailReqId++;
     currentImportReportReqId++;
+    invalidateCampaignRequests();
     currentMessageDetailReqId++;
     const m = $("#modal");
     if (m.open) m.close();
@@ -4959,8 +4983,11 @@ export function createCRMController(model) {
     return result;
   }
 
-  async function loadCampaignLists() {
-    const res = await fetch("/api/lists?status=ativa", { cache: "no-store" });
+  async function loadCampaignLists(signal) {
+    const res = await fetch("/api/lists?status=ativa", {
+      cache: "no-store",
+      signal,
+    });
     if (res.status === 401) {
       logout("Sua sessão expirou. Entre novamente.");
       throw Error("Sua sessão expirou. Entre novamente.");
@@ -4979,13 +5006,20 @@ export function createCRMController(model) {
       return;
     }
 
+    const reqId = ++currentCampaignReqId;
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    campaignAbort = controller;
     let activeLists = [];
     try {
-      activeLists = await loadCampaignLists();
+      activeLists = await loadCampaignLists(controller?.signal);
     } catch (err) {
+      if (err?.name === "AbortError" || !isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
       toast(err.message, "error");
       return;
+    } finally {
+      if (campaignAbort === controller) campaignAbort = null;
     }
+    if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
     if (!activeLists.length) {
       toast("Crie uma lista de contatos ativa antes da campanha.", "error");
       return;
@@ -5169,10 +5203,9 @@ export function createCRMController(model) {
         else state.campaigns.unshift(entry);
         save();
 
-        closeModal();
         render();
-        await campaignDetail(campaignId, { reqId, signal: controller?.signal });
         toast(`${preview.eligibleCount} destinatário(s) congelado(s) nesta campanha.`);
+        await campaignDetail(campaignId);
       } catch (err) {
         if (err?.name === "AbortError") return;
         if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
@@ -5236,8 +5269,18 @@ export function createCRMController(model) {
           e.stopPropagation();
           if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
           // Nova versão da mesma campanha: reutiliza campaignId no save do lifecycle.
+          const listController = typeof AbortController !== "undefined" ? new AbortController() : null;
+          campaignAbort = listController;
           let lists = [];
-          try { lists = await loadCampaignLists(); } catch (err) { toast(err.message, "error"); return; }
+          try {
+            lists = await loadCampaignLists(listController?.signal);
+          } catch (err) {
+            if (err?.name === "AbortError" || !isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+            toast(err.message, "error");
+            return;
+          } finally {
+            if (campaignAbort === listController) campaignAbort = null;
+          }
           if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
           const sourceListId = lists.some((l) => l.id === campaign.listId) ? campaign.listId : (lists[0]?.id || "");
           if (!sourceListId) { toast("Selecione uma lista ativa para criar uma nova versão.", "error"); return; }
@@ -5796,6 +5839,7 @@ export function createCRMController(model) {
           emailComposeForm();
           break;
         case "email-tab":
+          invalidateCampaignRequests();
           emailTab = id;
           filters.q = "";
           filters.status = "";
@@ -5878,6 +5922,7 @@ export function createCRMController(model) {
           updateEmailRecipients();
           break;
         case "contact-tab":
+          invalidateCampaignRequests();
           tab = id;
           contactPage = 1;
           serverContacts = null;
@@ -5886,6 +5931,7 @@ export function createCRMController(model) {
           render();
           break;
         case "finance-tab":
+          invalidateCampaignRequests();
           financeTab = id;
           filters.mode = "";
           filters.status = "";
@@ -6384,6 +6430,7 @@ export function createCRMController(model) {
     currentSuspensionReqId++;
     currentListDetailReqId++;
     currentImportReportReqId++;
+    invalidateCampaignRequests();
     currentMessageDetailReqId++;
   });
   $("#modal").on("close", () => {
@@ -6391,6 +6438,7 @@ export function createCRMController(model) {
     currentSuspensionReqId++;
     currentListDetailReqId++;
     currentImportReportReqId++;
+    invalidateCampaignRequests();
     currentMessageDetailReqId++;
     if (!$("#modal").open && user && ["contacts", "donors"].includes(page))
       render();

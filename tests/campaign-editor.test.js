@@ -1,5 +1,8 @@
-import { describe, test } from "node:test";
+import { afterEach, beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { createViewState } from "../src/lib/view-state.js";
+import { createCRMController } from "../src/lib/crm-controller.js";
+import D from "./fixtures/seed.cjs";
 import {
   CAMPAIGN_PREVIEW_MAX_PAGES,
   CAMPAIGN_PREVIEW_PAGE_SIZE,
@@ -131,5 +134,218 @@ describe("Issue #80: contrato do editor de campanhas (lifecycle)", () => {
   test("invalidação de requisição em voo por requestId", () => {
     assert.equal(isCampaignRequestCurrent(3, 3), true);
     assert.equal(isCampaignRequestCurrent(2, 3), false);
+  });
+});
+
+describe("Issue #80: fluxo do controller e invalidação em voo", () => {
+  let originalLocalStorage;
+  let originalFetch;
+  const models = [];
+  const wait = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+
+  beforeEach(() => {
+    originalLocalStorage = globalThis.localStorage;
+    originalFetch = globalThis.fetch;
+    const state = D.createEmptyState();
+    const storage = { "luz-crm-state": JSON.stringify(state) };
+    globalThis.localStorage = {
+      getItem: (k) => storage[k] ?? null,
+      setItem: (k, v) => {
+        storage[k] = String(v);
+      },
+      removeItem: (k) => {
+        delete storage[k];
+      },
+      clear: () => {
+        for (const k of Object.keys(storage)) delete storage[k];
+      },
+    };
+  });
+
+  afterEach(() => {
+    while (models.length) models.pop().dispose();
+    globalThis.localStorage = originalLocalStorage;
+    globalThis.fetch = originalFetch;
+  });
+
+  async function bootController() {
+    const model = createViewState(() => {});
+    models.push(model);
+    createCRMController(model);
+    await wait();
+    return model;
+  }
+
+  test("executa lifecycle save -> preview -> review -> activate -> detail -> nova versão", async () => {
+    const calls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      if (url.includes("/api/auth/session")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            user: { id: "admin", name: "Marina", email: "m@ex.com", profile: "administrador" },
+          }),
+        };
+      }
+      if (url.includes("/api/users")) {
+        return { ok: true, status: 200, json: async () => ({ users: [] }) };
+      }
+      if (url.startsWith("/api/lists?status=ativa")) {
+        calls.push({ url, method: init.method || "GET" });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            lists: [{ id: "11111111-1111-4111-8111-111111111111", name: "Doadores Ativos", contactCount: 2 }],
+          }),
+        };
+      }
+      if (url === "/api/campaigns/lifecycle") {
+        const body = JSON.parse(init.body);
+        calls.push({ url, body, idempotencyKey: init.headers?.["Idempotency-Key"] });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            campaignId: body.campaignId || "22222222-2222-4222-8222-222222222222",
+            versionId: body.action === "save" ? "33333333-3333-4333-8333-333333333333" : body.versionId,
+            status: body.action === "save" ? "rascunho" : body.action === "review" ? "em_revisao" : "ativa",
+          }),
+        };
+      }
+      if (url.includes("/campaigns/preview")) {
+        const body = JSON.parse(init.body);
+        calls.push({ url, body });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            previewToken: "prev-1",
+            listId: "11111111-1111-4111-8111-111111111111",
+            subject: body.subject,
+            total: 1,
+            eligibleCount: 1,
+            blockedCount: 0,
+            totalPages: 1,
+            recipients: [{ contactId: "c1", name: "Ana", email: "ana@ex.com", status: "elegivel" }],
+          }),
+        };
+      }
+      if (url.startsWith("/api/campaigns/22222222-2222-4222-8222-222222222222")) {
+        calls.push({ url, method: init.method || "GET" });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            campaign: {
+              id: "22222222-2222-4222-8222-222222222222",
+              versionId: "33333333-3333-4333-8333-333333333333",
+              listId: "11111111-1111-4111-8111-111111111111",
+              listName: "Doadores Ativos",
+              subject: "Campanha Teste",
+              body: "Corpo Teste",
+              status: "ativa",
+              eligibleCount: 1,
+              blockedCount: 0,
+              recipients: [{ name: "Ana", email: "ana@ex.com", status: "elegivel" }],
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+
+    const model = await bootController();
+    model.dispatch(model.view.find('[data-action="nav"][data-id="lists"]'), "click");
+    await wait();
+
+    const newBtn = model.view.find('[data-action="campaign"]');
+    assert.ok(newBtn, "botão de nova campanha deve existir");
+    model.dispatch(newBtn, "click");
+    await wait();
+
+    const modal = model.view.find("#modal");
+    assert.equal(modal.open, true);
+    model.view.find("#f-subject").value = "Campanha Teste";
+    model.view.find("#f-body").value = "Corpo Teste";
+    const form = model.view.find("#modal form");
+    model.dispatch(form, "submit");
+    await wait();
+
+    const freezeBtn = model.view.find('[data-action="campaign-freeze"]');
+    assert.ok(freezeBtn, "modal de revisão deve exibir botão de aprovar e congelar");
+    model.dispatch(freezeBtn, "click");
+    await wait();
+
+    const newVersionBtn = model.view.find('[data-action="campaign-new-version"]');
+    assert.ok(newVersionBtn, "detalhe da campanha deve abrir após aprovação");
+    model.dispatch(newVersionBtn, "click");
+    await wait();
+
+    model.view.find("#f-subject").value = "Campanha v2";
+    model.view.find("#f-body").value = "Corpo v2";
+    model.dispatch(model.view.find("#modal form"), "submit");
+    await wait();
+
+    const lifecycleCalls = calls.filter((c) => c.url === "/api/campaigns/lifecycle");
+    assert.deepEqual(
+      lifecycleCalls.map((c) => c.body.action),
+      ["save", "review", "activate", "save"],
+    );
+    assert.ok(lifecycleCalls.every((c) => typeof c.idempotencyKey === "string" && c.idempotencyKey.length > 0));
+    assert.equal(lifecycleCalls[0].body.compatibility, undefined);
+    assert.equal(lifecycleCalls[0].body.contactIds, undefined);
+    assert.equal(lifecycleCalls[3].body.campaignId, "22222222-2222-4222-8222-222222222222");
+    assert.equal(lifecycleCalls[3].body.versionId, "33333333-3333-4333-8333-333333333333");
+  });
+
+  test("invalida requisição em voo ao navegar durante carregamento de listas da campanha", async () => {
+    let resolveLists;
+    let aborted = false;
+    globalThis.fetch = (url, init = {}) => {
+      if (url.includes("/api/auth/session")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            user: { id: "admin", name: "Marina", email: "m@ex.com", profile: "administrador" },
+          }),
+        });
+      }
+      if (url.includes("/api/users")) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ users: [] }) });
+      }
+      if (url.startsWith("/api/lists?status=ativa")) {
+        init.signal?.addEventListener("abort", () => {
+          aborted = true;
+        });
+        return new Promise((resolve) => {
+          resolveLists = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({
+                lists: [{ id: "11111111-1111-4111-8111-111111111111", name: "Lista", contactCount: 1 }],
+              }),
+            });
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+    };
+
+    const model = await bootController();
+    model.dispatch(model.view.find('[data-action="nav"][data-id="lists"]'), "click");
+    await wait();
+
+    model.dispatch(model.view.find('[data-action="campaign"]'), "click");
+    await wait(10);
+
+    model.dispatch(model.view.find('[data-action="nav"][data-id="contacts"]'), "click");
+    resolveLists?.();
+    await wait();
+
+    assert.equal(aborted, true);
+    assert.equal(model.view.find("#modal").open, false);
   });
 });

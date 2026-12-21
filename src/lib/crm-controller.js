@@ -3765,6 +3765,100 @@ export function createCRMController(model) {
       };
     }
   }
+  function contactMailForm(id) {
+    const c =
+      (activeProfileContact?.id === id ? activeProfileContact : null) ||
+      serverContactCache.get(id) ||
+      findContactById(id);
+    if (!c) throw Error("Contato não encontrado.");
+
+    const optOutRec = c.optOutDetails || getActiveOptOutRec(state, id);
+    const hasOptOut = !!(c.optOut || optOutRec);
+    if (hasOptOut) {
+      throw Error(
+        "Envio recusado: contato descadastrado (opt-out ativo) para e-mail.",
+      );
+    }
+    if (!c.email || !String(c.email).trim()) {
+      throw Error("Este contato não possui e-mail cadastrado.");
+    }
+
+    const onServer = typeof fetch === "function" && isUuid(c.id);
+    let lastPayload = "";
+    let idempotencyKey = "";
+
+    formModal(
+      "Enviar mensagem individual",
+      `<div class="notice green" style="margin-bottom:16px">Para <b>${esc(c.name)}</b> &lt;${esc(c.email)}&gt;</div>${field("Assunto da mensagem *", "subject", "", "text", 'required maxlength="180" placeholder="Ex.: Agradecimento e próximos passos"')}<div class="field"><label for="f-body">Mensagem *</label><textarea id="f-body" name="body" required maxlength="10000" rows="6" placeholder="Escreva sua mensagem personalizada para este contato…"></textarea><small id="f-body-count" class="muted">0 / 10000</small></div><small>O envio respeita a trava de opt-out, é registrado no Hub Central de Envios e aparece na linha do tempo.</small>`,
+      async (d) => {
+        const subject = String(d.subject ?? "").trim();
+        const body = String(d.body ?? "").trim();
+        if (!subject) throw Error("Informe o assunto da mensagem.");
+        if (/[\r\n\0]/.test(subject)) {
+          throw Error("O assunto contém caracteres inválidos.");
+        }
+        if (subject.length > 180) {
+          throw Error("O assunto não pode ultrapassar 180 caracteres.");
+        }
+        if (!body) throw Error("Informe o conteúdo da mensagem.");
+        if (body.length > 10000) {
+          throw Error("A mensagem não pode ultrapassar 10000 caracteres.");
+        }
+
+        if (onServer) {
+          const payloadObj = { assunto: subject, mensagem: body };
+          const serialized = JSON.stringify(payloadObj);
+          if (!idempotencyKey || serialized !== lastPayload) {
+            idempotencyKey = generateIdempotencyKey();
+            lastPayload = serialized;
+          }
+
+          const response = await fetch(`/api/contacts/${id}/email`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "Idempotency-Key": idempotencyKey,
+            },
+            body: serialized,
+          });
+          if (response.status === 401) {
+            logout("Sua sessão expirou. Entre novamente.");
+            return;
+          }
+          const result = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            if (response.status === 409 && result.code === "CONTACT_OPT_OUT") {
+              await profile(id);
+            }
+            throw Error(result.error || "Não foi possível enviar o e-mail.");
+          }
+
+          closeModal();
+          await profile(id);
+          toast("E-mail individual enviado e registrado na linha do tempo.");
+          return;
+        }
+
+        activeUser();
+        D.send(state, user, [id], subject, body);
+        save();
+        closeModal();
+        render();
+        await profile(id);
+        toast("E-mail individual registrado na linha do tempo.");
+      },
+      "Enviar e-mail",
+    );
+
+    const bodyEl = $f("#f-body");
+    const counterEl = $f("#f-body-count");
+    if (bodyEl && counterEl) {
+      counterEl.textContent = `${bodyEl.value.length} / 10000`;
+      bodyEl.oninput = () => {
+        counterEl.textContent = `${bodyEl.value.length} / 10000`;
+      };
+    }
+  }
   function responseForm(id) {
     formModal(
       "Escutar também faz parte",
@@ -5704,7 +5798,7 @@ export function createCRMController(model) {
           campaignForm(id);
           break;
         case "contact-mail":
-          campaignForm("", id);
+          contactMailForm(id);
           break;
         case "campaign-detail": {
           const c = state.campaigns.find((c) => c.id === id);

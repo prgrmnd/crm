@@ -290,6 +290,13 @@ export function createCRMController(model) {
     },
     messageHistoryDemoMode = false,
     messageHistoryLoading = false,
+    serverSchedules = null,
+    schedulesDemoMode = false,
+    schedulesLoading = false,
+    schedulesError = null,
+    scheduleFilters = { status: "", type: "" },
+    currentSchedulesReqId = 0,
+    pendingScheduleActions = new Set(),
     messageHistoryError = null,
     currentMessageHistoryReqId = 0,
     currentMessageDetailReqId = 0,
@@ -629,6 +636,107 @@ export function createCRMController(model) {
   function serverListById(id) {
     return serverLists?.find((l) => l.id === id) || null;
   }
+  // PB-027: painel de envios únicos e recorrentes persistidos, com pausa,
+  // retomada e cancelamento auditados no servidor.
+  async function fetchServerSchedules() {
+    if (!user || typeof fetch !== "function") return;
+    const reqId = ++currentSchedulesReqId;
+    schedulesLoading = true;
+    schedulesError = null;
+    try {
+      const params = new URLSearchParams();
+      if (filters.q) params.set("q", filters.q);
+      if (scheduleFilters.status) params.set("status", scheduleFilters.status);
+      if (scheduleFilters.type) params.set("type", scheduleFilters.type);
+      const res = await fetch(`/api/campaigns/schedules?${params.toString()}`, {
+        cache: "no-store",
+      });
+      if (reqId !== currentSchedulesReqId) return;
+      if (res.status === 401) {
+        schedulesLoading = false;
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (reqId !== currentSchedulesReqId) return;
+      schedulesLoading = false;
+      if (res.ok && Array.isArray(data.items)) {
+        serverSchedules = data.items;
+        schedulesDemoMode = false;
+      } else if (
+        res.status === 503 &&
+        data.code === "DATABASE_NOT_CONFIGURED"
+      ) {
+        // Sem banco configurado o painel mantém os envios locais de demonstração.
+        schedulesDemoMode = true;
+        serverSchedules = null;
+      } else {
+        schedulesError = data.error || "Não foi possível carregar os envios.";
+      }
+    } catch (err) {
+      if (reqId !== currentSchedulesReqId) return;
+      schedulesLoading = false;
+      schedulesError = err.message || "Não foi possível carregar os envios.";
+    }
+    if (page === "emails" && emailTab === "messages") render();
+  }
+  function serverScheduleById(id) {
+    return serverSchedules?.find((item) => item.id === id) || null;
+  }
+  async function runScheduleAction(id, action, reason) {
+    const item = serverScheduleById(id);
+    if (!item?.schedule || pendingScheduleActions.has(id)) return false;
+    pendingScheduleActions.add(id);
+    try {
+      const res = await fetch(`/api/campaigns/schedules/${id}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "Idempotency-Key": generateIdempotencyKey(),
+        },
+        body: JSON.stringify({
+          action,
+          agendaId: item.schedule.agendaId,
+          ...(reason ? { reason } : {}),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        logout("Sua sessão expirou. Entre novamente.");
+        return false;
+      }
+      if (!res.ok) {
+        toast(data.error || "Não foi possível atualizar o envio.", "error");
+        await fetchServerSchedules();
+        return false;
+      }
+      const s = data.schedule;
+      toast(
+        action === "pause"
+          ? "Envios futuros pausados."
+          : action === "resume"
+            ? `Envio retomado. Próxima execução: ${s?.nextRunAt ? time(s.nextRunAt) : "—"}.`
+            : "Envio cancelado. O histórico foi preservado.",
+      );
+      await fetchServerSchedules();
+      return true;
+    } catch (err) {
+      toast(err.message || "Não foi possível atualizar o envio.", "error");
+      return false;
+    } finally {
+      pendingScheduleActions.delete(id);
+    }
+  }
+  function scheduleCancel(id) {
+    const item = serverScheduleById(id);
+    if (!item) throw Error("Envio não encontrado. Atualize o painel.");
+    modal(
+      "Cancelar os próximos envios?",
+      `<p><strong>${esc(item.subject)}</strong></p><p>As execuções futuras deixam de ser programadas e o histórico é preservado. Para programar novamente, será necessário criar e revisar uma nova versão.</p><div class="field"><label for="f-schedule-cancel-reason">Motivo (opcional)</label><textarea id="f-schedule-cancel-reason" name="scheduleCancelReason" maxlength="500" rows="3"></textarea></div>`,
+      button("Voltar", "close") +
+        button("Confirmar cancelamento", "schedule-cancel-confirm", id),
+    );
+  }
   // PB-032: histórico consolidado de mensagens persistido no PostgreSQL
   // (campanhas, réguas, recibos e envios manuais; sem recuperação de senha PB-002).
   async function fetchServerMessageHistory() {
@@ -963,6 +1071,13 @@ export function createCRMController(model) {
     messageHistoryLoading = false;
     messageHistoryError = null;
     currentMessageHistoryReqId++;
+    serverSchedules = null;
+    schedulesDemoMode = false;
+    schedulesLoading = false;
+    schedulesError = null;
+    scheduleFilters = { status: "", type: "" };
+    currentSchedulesReqId++;
+    pendingScheduleActions.clear();
     currentMessageDetailReqId++;
     funnelLoading = false;
     funnelError = null;
@@ -1023,6 +1138,7 @@ export function createCRMController(model) {
     currentSuspensionReqId++;
     currentMessageHistoryReqId++;
     currentMessageDetailReqId++;
+    currentSchedulesReqId++;
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelError = null;
@@ -1037,6 +1153,9 @@ export function createCRMController(model) {
     } else if (page === "emails" && emailTab === "history") {
       messageHistoryPagination.page = 1;
       fetchServerMessageHistory();
+    } else if (page === "emails" && emailTab === "messages") {
+      scheduleFilters = { status: "", type: "" };
+      fetchServerSchedules();
     }
     render();
     if (typeof window !== "undefined") window.scrollTo(0, 0);
@@ -1436,10 +1555,85 @@ export function createCRMController(model) {
         "Escreva para a sua rede, programe recorrências e acompanhe as automações.",
         button("Novo e-mail", "email-new", "", "", "plus"),
       ) +
-      `<div class="tabs email-tabs" aria-label="Áreas de e-mail">${tabs.map(([id, label]) => `<button class="tab ${emailTab === id ? "active" : ""}" data-action="email-tab" data-id="${id}" aria-pressed="${emailTab === id}">${label}</button>`).join("")}</div>${emailTab !== "history" || messageHistoryDemoMode ? '<p class="notice email-simulation">Os envios são simulados. Agendamentos executam enquanto o sistema está aberto ou ao reabrir. Períodos perdidos de recorrência não geram disparos acumulados.</p>' : ""}${emailTab === "automations" ? emailAutomationsSection() : emailTab === "history" ? emailHistoryHTML() : emailMessagesHTML()}`
+      `<div class="tabs email-tabs" aria-label="Áreas de e-mail">${tabs.map(([id, label]) => `<button class="tab ${emailTab === id ? "active" : ""}" data-action="email-tab" data-id="${id}" aria-pressed="${emailTab === id}">${label}</button>`).join("")}</div>${(emailTab === "messages" && !schedulesOnServer()) || emailTab === "automations" || (emailTab === "history" && messageHistoryDemoMode) ? '<p class="notice email-simulation">Os envios são simulados. Agendamentos executam enquanto o sistema está aberto ou ao reabrir. Períodos perdidos de recorrência não geram disparos acumulados.</p>' : ""}${emailTab === "automations" ? emailAutomationsSection() : emailTab === "history" ? emailHistoryHTML() : emailMessagesHTML()}`
+    );
+  }
+  const scheduleStatusLabels = {
+    ativa: "Ativo",
+    pausada: "Pausado",
+    inativa: "Aguardando revisão",
+    concluida: "Concluído",
+    cancelada: "Cancelado",
+  };
+  const scheduleOrdinals = {
+    1: "Primeira",
+    2: "Segunda",
+    3: "Terceira",
+    4: "Quarta",
+    5: "Quinta",
+    ultima: "Última",
+  };
+  function serverScheduleTiming(item) {
+    const s = item.schedule;
+    if (!s) return item.type === "recorrente" ? "Recorrente" : "Envio único";
+    if (s.kind === "unico")
+      return `Envio único${s.scheduledAt ? " · " + time(s.scheduledAt) : ""}`;
+    const day = emailWeekdays[s.weekday] ?? "";
+    const when =
+      s.frequency === "mensal"
+        ? `Mensal · ${scheduleOrdinals[s.ordinal] ?? ""} ${day.toLocaleLowerCase("pt-BR")}`
+        : `Semanal · ${day}`;
+    return `Recorrente · ${when} às ${s.localTime}${s.endAt ? " · Até " + date(s.endAt) : ""}`;
+  }
+  function serverScheduleNext(item) {
+    const s = item.schedule;
+    if (!s) return "—";
+    if (s.nextRunAt) return time(s.nextRunAt);
+    if (s.status === "pausada" && s.pausedAt)
+      return `<span class="muted">Pausado em ${time(s.pausedAt)}</span>`;
+    if (s.status === "cancelada" && s.cancelledAt)
+      return `<span class="muted">Cancelado em ${time(s.cancelledAt)}</span>`;
+    return "—";
+  }
+  function serverSchedulesHTML() {
+    const items = serverSchedules || [];
+    const label = { pause: "Pausar", resume: "Retomar", cancel: "Cancelar" };
+    const style = {
+      pause: "secondary small",
+      resume: "small",
+      cancel: "quiet small",
+    };
+    const rows = items
+      .map((item) => {
+        const st = item.schedule?.status;
+        const statusText = st
+          ? scheduleStatusLabels[st] || st
+          : item.campaignStatus;
+        const tone = st === "ativa" ? "" : st === "inativa" ? "gold" : "gray";
+        const actions = item.actions
+          .map((a) => button(label[a], "schedule-" + a, item.id, style[a]))
+          .join("");
+        return `<tr><td><strong>${esc(item.subject)}</strong><small class="automation-meta">${esc(serverScheduleTiming(item))}${item.listName ? " · Lista " + esc(item.listName) : ""}</small></td><td>${item.recipients} ${item.recipients === 1 ? "destinatário" : "destinatários"}</td><td>${serverScheduleNext(item)}</td><td>${badge(statusText, tone)}</td><td><div class="email-row-actions">${actions || '<span class="muted">—</span>'}</div></td></tr>`;
+      })
+      .join("");
+    return `<div class="filters"><div class="search">${icon("search")}<input id="search" type="search" aria-label="Buscar envios" placeholder="Buscar pelo assunto…" value="${esc(filters.q)}"></div>${select("scheduleStatus", Object.entries(scheduleStatusLabels), scheduleFilters.status, "Todas as situações")}${select(
+      "scheduleType",
+      [
+        ["unica", "Envio único"],
+        ["recorrente", "Recorrente"],
+      ],
+      scheduleFilters.type,
+      "Únicos e recorrentes",
+    )}</div>${schedulesError ? `<div class="notice red" role="alert">${esc(schedulesError)} ${button("Tentar novamente", "retry-schedules", "", "secondary small")}</div>` : ""}<section class="panel">${schedulesLoading && serverSchedules === null ? '<p class="muted" role="status">Carregando envios…</p>' : items.length ? `<div class="table-wrap"><table><thead><tr><th>Mensagem</th><th>Destinatários</th><th>Próxima execução</th><th>Situação</th><th>Ações</th></tr></thead><tbody>${rows}</tbody></table></div>` : schedulesError ? "" : empty("Nenhum envio encontrado para estes filtros.")}</section>`;
+  }
+  function schedulesOnServer() {
+    return (
+      !schedulesDemoMode &&
+      (serverSchedules !== null || schedulesLoading || Boolean(schedulesError))
     );
   }
   function emailMessagesHTML() {
+    if (schedulesOnServer()) return serverSchedulesHTML();
     const items = state.mailings.filter(
       (m) =>
         (!filters.q ||
@@ -2852,6 +3046,8 @@ export function createCRMController(model) {
           messageHistoryPagination.page = 1;
           fetchServerMessageHistory();
         }
+        if (page === "emails" && emailTab === "messages" && schedulesOnServer())
+          fetchServerSchedules();
         const pos = e.target.selectionStart;
         $("#main").markup = content() + pageFooter();
         bindPage();
@@ -2866,6 +3062,12 @@ export function createCRMController(model) {
           if (el.name === "listStatus") {
             listStatusFilter = el.value;
             fetchServerLists();
+            return;
+          }
+          if (el.name === "scheduleStatus" || el.name === "scheduleType") {
+            scheduleFilters[el.name === "scheduleStatus" ? "status" : "type"] =
+              el.value;
+            fetchServerSchedules();
             return;
           }
           if (
@@ -5329,15 +5531,40 @@ export function createCRMController(model) {
           filters.status = "";
           currentMessageHistoryReqId++;
           currentMessageDetailReqId++;
+          currentSchedulesReqId++;
           if (emailTab === "history") {
             messageHistoryPagination.page = 1;
             fetchServerMessageHistory();
+          }
+          if (emailTab === "messages") {
+            scheduleFilters = { status: "", type: "" };
+            fetchServerSchedules();
           }
           render();
           break;
         case "retry-message-history":
           fetchServerMessageHistory();
           break;
+        case "retry-schedules":
+          fetchServerSchedules();
+          break;
+        case "schedule-pause":
+          runScheduleAction(id, "pause");
+          break;
+        case "schedule-resume":
+          runScheduleAction(id, "resume");
+          break;
+        case "schedule-cancel":
+          scheduleCancel(id);
+          break;
+        case "schedule-cancel-confirm": {
+          const reason = String(
+            $f('[name="scheduleCancelReason"]')?.value || "",
+          ).trim();
+          closeModal();
+          runScheduleAction(id, "cancel", reason);
+          break;
+        }
         case "message-history-detail":
           openServerMessageDetail(id);
           break;
@@ -5802,6 +6029,8 @@ export function createCRMController(model) {
           if (page === "lists") fetchServerLists();
           if (page === "emails" && emailTab === "history")
             fetchServerMessageHistory();
+          if (page === "emails" && emailTab === "messages")
+            fetchServerSchedules();
         } else if (response.status !== 401) {
           const result = await response.json().catch(() => ({}));
           throw Error(result.error || "Não foi possível validar a sessão.");

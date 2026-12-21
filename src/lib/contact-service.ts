@@ -70,6 +70,7 @@ export interface ContactQueryParams {
   origin?: string;
   owner?: string;
   period?: string;
+  lossReason?: string;
   funnel?: string;
   status?: string;
   stage?: string | number;
@@ -140,6 +141,12 @@ function normalizeEmail(raw: unknown): string | null {
 function normalizeDigits(raw: unknown): string | null {
   if (raw === undefined || raw === null) return null;
   const digits = String(raw).replace(/\D/g, "");
+  return digits ? digits : null;
+}
+
+function normalizePhone(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  const digits = D.normalizePhoneDigits(raw);
   return digits ? digits : null;
 }
 
@@ -363,6 +370,16 @@ function mapPreferenceToOptOutDetails(pref: any): ContactOptOutDetails | null {
   };
 }
 
+const activeLossEpisode = {
+  where: { encerradoEm: null },
+  include: {
+    motivo: true,
+    etapaPerda: true,
+    etapaCaptacaoSaida: true,
+    usuarioRegistro: { select: { nome: true } },
+  },
+} satisfies Prisma.Contato$episodiosPerdaArgs;
+
 function mapDatabaseRowToContact(
   r: any,
   history: HistoryEvent[] = [],
@@ -375,6 +392,7 @@ function mapDatabaseRowToContact(
   const summary =
     paymentSummary ?? summarizeRecebimentosRows(r.recebimentos);
   const socioInscrito = Boolean(plan && summary.count === 0);
+  const episode = r.episodiosPerda?.[0];
   return {
     id: r.id,
     name: r.nome,
@@ -397,6 +415,19 @@ function mapDatabaseRowToContact(
     optOut: Boolean(activeDescadastro),
     optOutDetails: mapPreferenceToOptOutDetails(activeDescadastro),
     plan,
+    ...(episode && {
+      cadenceExit: {
+        episodeId: episode.id,
+        reason: episode.motivo.nome,
+        note: episode.observacao ?? "",
+        date: episode.dataSaida.toISOString().slice(0, 10),
+        actorName: episode.usuarioRegistro.nome,
+        stage: (episode.etapaCaptacaoSaida?.ordem ?? 0) - 1,
+        captureStageName: episode.etapaCaptacaoSaida?.nome || "Não informada",
+        lossStage: episode.etapaPerda.ordem - 1,
+        followUpDate: episode.dataRetomada?.toISOString().slice(0, 10),
+      },
+    }),
     socioInscrito,
     receivedCount: summary.count,
     totalReceived: summary.total,
@@ -530,6 +561,8 @@ export function filterContactsList(
 
     if (tab === "captacao") {
       if (c.plan || c.cadenceExit) return false;
+    } else if (tab === "perdas") {
+      if (!c.cadenceExit || (params.lossReason && c.cadenceExit.reason !== params.lossReason)) return false;
     } else if (tab === "leads" || tab === "Potenciais" || tab === "Potenciais doadores") {
       if (c.plan) return false;
     } else if (tab === "donors" || tab === "Doadores") {
@@ -683,6 +716,12 @@ export async function queryContactsFromDatabase(
   const andClauses: any[] = [];
 
   const isCaptacao = params.tab === "captacao";
+  const isLosses = params.tab === "perdas";
+  const lossFilter: Prisma.EpisodioPerdaWhereInput = { encerradoEm: null };
+  if (isLosses) {
+    where.episodiosPerda = { some: lossFilter };
+    if (params.lossReason) lossFilter.motivo = { nome: params.lossReason };
+  }
   const isLeadsTab =
     params.tab === "leads" ||
     params.tab === "Potenciais" ||
@@ -832,10 +871,12 @@ export async function queryContactsFromDatabase(
   if (params.period) {
     const [year, month] = params.period.split("-").map(Number);
     if (Number.isFinite(year) && Number.isFinite(month) && month >= 1 && month <= 12) {
-      where.dataCadastro = {
+      const dateRange = {
         gte: new Date(Date.UTC(year, month - 1, 1)),
         lt: new Date(Date.UTC(year, month, 1)),
       };
+      if (isLosses) lossFilter.dataSaida = dateRange;
+      else where.dataCadastro = dateRange;
     }
   }
 
@@ -852,6 +893,7 @@ export async function queryContactsFromDatabase(
     include: {
       origem: true,
       etapaCaptacao: true,
+      episodiosPerda: activeLossEpisode,
       responsavel: { select: { id: true, nome: true, email: true } },
       planosAdesao: {
         orderBy: { criadoEm: "desc" },
@@ -875,7 +917,7 @@ export async function queryContactsFromDatabase(
     },
     skip: (safePage - 1) * pageSize,
     take: pageSize,
-    orderBy: [{ dataCadastro: "desc" }, { criadoEm: "desc" }],
+    orderBy: [{ dataCadastro: "desc" }, { criadoEm: "desc" }, { id: "asc" }],
   });
 
   const paymentSummaryByContactId = new Map<string, DatabasePaymentSummary>();
@@ -949,11 +991,17 @@ export async function createContactInDatabase(
   input: ContactMutationInput,
   correlationId: string,
 ): Promise<Contact> {
-  const name = typeof input.name === "string" ? input.name.trim() : "";
+  const name = typeof input.name === "string" ? D.normalizeName(input.name) : "";
   if (!name || name.length > 180) {
     throw new ContactServiceError(
       400,
       "Informe o nome ou razão social (até 180 caracteres).",
+    );
+  }
+  if (!D.nameValid(name)) {
+    throw new ContactServiceError(
+      400,
+      "Informe um nome ou razão social válido (mínimo 2 caracteres com letras).",
     );
   }
 
@@ -963,7 +1011,7 @@ export async function createContactInDatabase(
   }
 
   const email = normalizeEmail(input.email);
-  const phone = normalizeDigits(input.phone);
+  const phone = normalizePhone(input.phone);
   const document = normalizeDigits(input.document);
 
   if (!email && !phone) {
@@ -975,7 +1023,7 @@ export async function createContactInDatabase(
   if (email && (email.length > 254 || !D.emailValid(email))) {
     throw new ContactServiceError(400, "Informe um e-mail válido.");
   }
-  if (phone && !/^\d{10,11}$/.test(phone)) {
+  if (phone && !D.phoneValid(phone)) {
     throw new ContactServiceError(
       400,
       "Informe um telefone válido com DDD (10 ou 11 dígitos).",
@@ -984,7 +1032,9 @@ export async function createContactInDatabase(
   if (document && !D.documentValid(document, type)) {
     throw new ContactServiceError(
       400,
-      "CPF ou CNPJ inválido. Confira os dígitos.",
+      type === "PF"
+        ? "CPF inválido. Confira os 11 dígitos."
+        : "CNPJ inválido. Confira os 14 dígitos.",
     );
   }
 
@@ -1129,11 +1179,17 @@ export async function updateContactInDatabase(
   }
 
   const name =
-    input.name !== undefined ? String(input.name).trim() : existing.nome;
+    input.name !== undefined ? D.normalizeName(input.name) : existing.nome;
   if (!name || name.length > 180) {
     throw new ContactServiceError(
       400,
       "Informe o nome ou razão social (até 180 caracteres).",
+    );
+  }
+  if (!D.nameValid(name)) {
+    throw new ContactServiceError(
+      400,
+      "Informe um nome ou razão social válido (mínimo 2 caracteres com letras).",
     );
   }
 
@@ -1152,7 +1208,7 @@ export async function updateContactInDatabase(
   const email =
     input.email !== undefined ? normalizeEmail(input.email) : existing.email;
   const phone =
-    input.phone !== undefined ? normalizeDigits(input.phone) : existing.telefone;
+    input.phone !== undefined ? normalizePhone(input.phone) : existing.telefone;
   const document =
     input.document !== undefined
       ? normalizeDigits(input.document)
@@ -1167,7 +1223,7 @@ export async function updateContactInDatabase(
   if (email && (email.length > 254 || !D.emailValid(email))) {
     throw new ContactServiceError(400, "Informe um e-mail válido.");
   }
-  if (phone && !/^\d{10,11}$/.test(phone)) {
+  if (phone && !D.phoneValid(phone)) {
     throw new ContactServiceError(
       400,
       "Informe um telefone válido com DDD (10 ou 11 dígitos).",
@@ -1176,7 +1232,9 @@ export async function updateContactInDatabase(
   if (document && !D.documentValid(document, type)) {
     throw new ContactServiceError(
       400,
-      "CPF ou CNPJ inválido. Confira os dígitos.",
+      type === "PF"
+        ? "CPF inválido. Confira os 11 dígitos."
+        : "CNPJ inválido. Confira os 14 dígitos.",
     );
   }
 
@@ -1341,6 +1399,7 @@ export async function getContact360FromDatabase(
     include: {
       origem: true,
       etapaCaptacao: true,
+      episodiosPerda: activeLossEpisode,
       responsavel: { select: { id: true, nome: true, email: true } },
       planosAdesao: {
         orderBy: { criadoEm: "desc" },
@@ -1971,7 +2030,10 @@ export function deleteContact(
 export interface CaptureStageMoveInput {
   stage?: unknown;
   version?: unknown;
+  note?: unknown;
 }
+
+const MAX_STAGE_NOTE_LENGTH = 1500;
 
 /**
  * Move o contato entre as 4 etapas oficiais do funil de captação (PB-012) com
@@ -2004,6 +2066,25 @@ export async function moveContactStageInDatabase(
     expectedVersion <= 0
   ) {
     throw new ContactServiceError(400, "Versão do registro inválida.");
+  }
+  // PB-013: toda movimentação exige anotação (contatos_etapas.anotacoes).
+  if (input.note !== undefined && input.note !== null && typeof input.note !== "string") {
+    throw new ContactServiceError(400, "Anotação inválida.", "INVALID_NOTE");
+  }
+  const note = typeof input.note === "string" ? input.note.trim() : "";
+  if (!note) {
+    throw new ContactServiceError(
+      400,
+      "Descreva o que motivou a mudança de etapa.",
+      "NOTE_REQUIRED",
+    );
+  }
+  if (note.length > MAX_STAGE_NOTE_LENGTH) {
+    throw new ContactServiceError(
+      400,
+      "A anotação deve ter no máximo 1500 caracteres.",
+      "NOTE_TOO_LONG",
+    );
   }
   const etapa = await resolveStageByZeroBasedIndex(tx, input.stage);
 
@@ -2070,6 +2151,18 @@ export async function moveContactStageInDatabase(
     },
   });
 
+  // Histórico, auditoria e evento de domínio na MESMA transação da mudança: o
+  // trigger da PB-068 enfileira a mensagem em caixa_saida no mesmo COMMIT.
+  const movimentacao = await tx.contatoEtapa.create({
+    data: {
+      contatoId: id,
+      etapaAnteriorId: existing.etapaCaptacaoId,
+      etapaId: etapa.id,
+      usuarioId: actor.id,
+      anotacoes: note,
+    },
+  });
+
   await recordAuditEvent(
     {
       actorType: "usuario",
@@ -2078,12 +2171,35 @@ export async function moveContactStageInDatabase(
       action: "contato.etapa_alterada",
       entityType: "Contato",
       entityId: id,
+      reason: note,
       correlationId,
       before: { etapa: existing.etapaCaptacao.codigo, versao: existing.versao },
       after: { etapa: etapa.codigo, versao: updated.versao },
     },
     tx,
   );
+
+  // A chave usa a versão resultante: cada versão do contato só pode gerar um
+  // evento de movimentação, mesmo com cliques concorrentes.
+  await tx.eventoDominio.create({
+    data: {
+      tipo: "captacao.etapa_alterada",
+      agregadoTipo: "Contato",
+      agregadoId: id,
+      contatoId: id,
+      atorTipo: "usuario",
+      atorId: actor.id,
+      payload: {
+        contatoId: id,
+        movimentacaoId: movimentacao.id,
+        etapaAnterior: existing.etapaCaptacao.codigo,
+        etapaNova: etapa.codigo,
+        versao: updated.versao,
+      },
+      chaveDeduplicacao: `captacao.etapa_alterada:${id}:${updated.versao}`,
+      correlacaoId: correlationId,
+    },
+  });
 
   return mapDatabaseRowToContact(updated);
 }

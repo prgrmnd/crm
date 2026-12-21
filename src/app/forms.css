@@ -1,0 +1,46 @@
+.field-error {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--coral);
+}
+
+.field-error:empty {
+  display: none;
+}
+
+.field :is(input, select, textarea)[aria-invalid="true"] {
+  border-color: var(--coral);
+  background: #fff9f7;
+}
+
+html[data-theme="dark"] .field :is(input, select, textarea)[aria-invalid="true"] {
+  border-color: var(--coral);
+  background: var(--red-soft);
+}
+
+.message-history-metrics {
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  margin-top: 18px;
+  margin-bottom: 18px;
+}
+
+.message-history-note {
+  margin: 0 0 16px;
+}
+
+.filters input[type="date"] {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #dedfd4;
+  background: #fffdf9;
+  color: var(--ink);
+  font-size: 13px;
+}
+
+html[data-theme="dark"] .filters input[type="date"] {
+  background: var(--raised);
+  border-color: var(--line);
+  color: var(--ink);
+}

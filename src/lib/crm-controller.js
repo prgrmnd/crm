@@ -4159,9 +4159,10 @@ export function createCRMController(model) {
       "Salvar lista",
     );
   }
-  // PB-023: detalhe persistido da lista — membros vigentes, filtros internos e
-  // resumo do último lote importado, com desvinculação auditada no servidor.
+  // PB-023 / PB-025: detalhe persistido da lista e relatório de importação assíncrona.
   let listDetailFilters = { q: "", funnel: "" };
+  let currentImportReportReqId = 0;
+  let activeImportReportState = { importId: "", listId: "", status: "", page: 1 };
   async function serverListDetail(id, keepFilters = false) {
     if (!keepFilters) listDetailFilters = { q: "", funnel: "" };
     const reqId = ++currentListDetailReqId;
@@ -4216,11 +4217,11 @@ export function createCRMController(model) {
       )
       .join("");
     const importBlock = lastImport
-      ? `<h3 style="margin:22px 0 10px">Último lote importado</h3><div class="notice ${lastImport.status === "falhou" ? "red" : "green"}">${esc(importStatus[lastImport.status] || lastImport.status)} · ${time(lastImport.createdAt)} — ${lastImport.imported} importados · ${lastImport.duplicates} duplicados · ${lastImport.invalid} inválidos${lastImport.totalLines !== null ? ` de ${lastImport.totalLines} linhas` : ""}</div>${lastImport.discarded.length ? `<details><summary>Ver registros descartados</summary><p style="font-size:11px;margin-top:10px">${lastImport.discarded.map((r) => `Linha ${r.line}: ${esc(r.reason)}`).join("<br>")}</p></details>` : ""}`
+      ? `<h3 style="margin:22px 0 10px">Último lote importado</h3><div class="notice ${lastImport.status === "falhou" ? "red" : "green"}">${esc(importStatus[lastImport.status] || lastImport.status)} · ${time(lastImport.createdAt)} — ${lastImport.imported} importados · ${lastImport.duplicates} duplicados · ${lastImport.invalid} inválidos${lastImport.totalLines !== null ? ` de ${lastImport.totalLines} linhas` : ""}</div><div class="flex" style="flex-wrap:wrap;margin-bottom:10px">${button("Ver relatório linha a linha", "import-report", `${lastImport.id}|${l.id}`, "secondary small", "file")}${lastImport.status === "pendente" || lastImport.status === "processando" ? button("Atualizar status", "import-refresh", l.id, "quiet small") : ""}</div>${lastImport.discarded.length ? `<details><summary>Ver registros descartados</summary><p style="font-size:11px;margin-top:10px">${lastImport.discarded.map((r) => `Linha ${r.line}: ${esc(r.reason)}`).join("<br>")}</p></details>` : ""}`
       : `<p class="muted" style="margin-top:18px">Nenhum lote importado para esta lista.</p>`;
     modal(
       esc(l.name),
-      `<p class="muted" style="margin-bottom:12px">${esc(l.description)}</p><div class="flex" style="flex-wrap:wrap;margin-bottom:16px">${badge(l.category, "gold")}${l.status === "arquivada" ? badge("Arquivada", "gray") : ""}<span class="muted">${l.contactCount} ${l.contactCount === 1 ? "contato vinculado" : "contatos vinculados"}</span>${button("Editar lista", "list", l.id, "quiet small", "edit")}</div><form class="filters" id="list-detail-filters" data-list-id="${esc(l.id)}"><div class="search">${icon("search")}<input name="q" type="search" aria-label="Buscar contatos da lista" placeholder="Buscar por nome ou e-mail…" value="${esc(listDetailFilters.q)}"></div><select name="funnel" aria-label="Filtrar por funil"><option value="">Todos os funis</option>${["Inbound", "Outbound"].map((f) => `<option${f === listDetailFilters.funnel ? " selected" : ""}>${f}</option>`).join("")}</select><button class="btn secondary small" type="submit">Filtrar</button></form>${members.length ? `<div class="table-wrap"><table><thead><tr><th>Contato</th><th>Origem</th><th>Na lista desde</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${totalMembers > members.length ? `<p class="muted">Exibindo ${members.length} de ${totalMembers} contatos. Refine a busca.</p>` : ""}` : empty(filtered ? "Nenhum contato encontrado para estes filtros." : "Esta lista ainda não tem contatos vinculados.")}${importBlock}`,
+      `<p class="muted" style="margin-bottom:12px">${esc(l.description)}</p><div class="flex" style="flex-wrap:wrap;margin-bottom:16px">${badge(l.category, "gold")}${l.status === "arquivada" ? badge("Arquivada", "gray") : ""}<span class="muted">${l.contactCount} ${l.contactCount === 1 ? "contato vinculado" : "contatos vinculados"}</span>${l.status !== "arquivada" ? button("Importar CSV / Excel", "import", l.id, "small", "upload") : ""}${button("Editar lista", "list", l.id, "quiet small", "edit")}</div><form class="filters" id="list-detail-filters" data-list-id="${esc(l.id)}"><div class="search">${icon("search")}<input name="q" type="search" aria-label="Buscar contatos da lista" placeholder="Buscar por nome ou e-mail…" value="${esc(listDetailFilters.q)}"></div><select name="funnel" aria-label="Filtrar por funil"><option value="">Todos os funis</option>${["Inbound", "Outbound"].map((f) => `<option${f === listDetailFilters.funnel ? " selected" : ""}>${f}</option>`).join("")}</select><button class="btn secondary small" type="submit">Filtrar</button></form>${members.length ? `<div class="table-wrap"><table><thead><tr><th>Contato</th><th>Origem</th><th>Na lista desde</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${totalMembers > members.length ? `<p class="muted">Exibindo ${members.length} de ${totalMembers} contatos. Refine a busca.</p>` : ""}` : empty(filtered ? "Nenhum contato encontrado para estes filtros." : "Esta lista ainda não tem contatos vinculados.")}${importBlock}`,
       "",
       true,
     );
@@ -4700,19 +4701,216 @@ export function createCRMController(model) {
       return result;
     });
   }
+  async function downloadImportTemplate(format = "csv") {
+    const normalized = format === "xlsx" ? "xlsx" : "csv";
+    if (!listsDemoMode && typeof fetch === "function") {
+      try {
+        const res = await fetch(`/api/importacoes/modelo?formato=${normalized}`, {
+          cache: "no-store",
+        });
+        if (res.status === 401) {
+          logout("Sua sessão expirou. Entre novamente.");
+          return;
+        }
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw Error(err.error || "Não foi possível baixar a planilha modelo.");
+        }
+        if (typeof Blob !== "undefined" && typeof URL !== "undefined" && URL.createObjectURL) {
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          runtime.downloadURL(
+            url,
+            normalized === "xlsx"
+              ? "modelo-importacao-contatos.xlsx"
+              : "modelo-importacao-contatos.csv",
+          );
+          runtime.timeout(() => URL.revokeObjectURL(url), 1000);
+        } else {
+          const text = await res.text();
+          download("modelo-importacao-contatos.csv", text);
+        }
+        return;
+      } catch (err) {
+        toast(err.message || "Falha ao baixar planilha modelo.", "error");
+        return;
+      }
+    }
+    download(
+      "modelo-contatos-luz.csv",
+      csv([
+        ["nome", "email", "telefone", "documento", "tipo", "origem", "classificacao"],
+        ["Novo Contato", "novo@exemplo.com", "86999990000", "", "PF", "Site", "Inbound"],
+      ]),
+    );
+  }
+  async function serverImportReport(
+    importId,
+    listId = "",
+    opts = { status: "", page: 1 },
+  ) {
+    const statusFilter = String(opts?.status || "");
+    const pageNum = Math.max(1, Number(opts?.page) || 1);
+    const reqId = ++currentImportReportReqId;
+    activeImportReportState = {
+      importId,
+      listId,
+      status: statusFilter,
+      page: pageNum,
+    };
+
+    try {
+      const params = new URLSearchParams({
+        page: String(pageNum),
+        pageSize: "25",
+      });
+      if (statusFilter) params.set("status", statusFilter);
+
+      const [batchRes, linesRes] = await Promise.all([
+        fetch(`/api/importacoes/${importId}`, { cache: "no-store" }),
+        fetch(`/api/importacoes/${importId}/linhas?${params.toString()}`, {
+          cache: "no-store",
+        }),
+      ]);
+      if (batchRes.status === 401 || linesRes.status === 401) {
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      const batchData = await batchRes.json().catch(() => ({}));
+      const linesData = await linesRes.json().catch(() => ({}));
+      if (!batchRes.ok) {
+        throw Error(
+          batchData.error || "Não foi possível consultar o lote de importação.",
+        );
+      }
+      if (!linesRes.ok) {
+        throw Error(
+          linesData.error || "Não foi possível consultar as linhas do lote.",
+        );
+      }
+      if (!user || reqId !== currentImportReportReqId) return;
+
+      const batch = batchData.import;
+      const statusLabels = {
+        pendente: "Aguardando processamento",
+        processando: "Em processamento",
+        concluida: "Concluída",
+        falhou: "Falhou",
+      };
+      const lineBadge = {
+        importado: badge("Importado", ""),
+        duplicado: badge("Duplicado", "gold"),
+        invalido: badge("Inválido", "red"),
+      };
+      const inProgress =
+        batch.status === "pendente" || batch.status === "processando";
+      const rowsHtml = (linesData.lines || [])
+        .map((line) => {
+          const nome = line.rawData?.nome || "—";
+          const email = line.rawData?.email || line.rawData?.telefone || "";
+          return `<tr><td><strong>#${line.lineNumber}</strong></td><td>${lineBadge[line.status] || esc(line.status)}</td><td><strong>${esc(nome)}</strong>${email ? `<small class="automation-meta">${esc(email)}</small>` : ""}</td><td>${esc(line.reason || (line.status === "importado" ? "Contato importado e vinculado à lista." : "—"))}</td></tr>`;
+        })
+        .join("");
+
+      const filterButtons = [
+        ["", "Todas"],
+        ["importado", `Importados (${batch.imported})`],
+        ["duplicado", `Duplicados (${batch.duplicates})`],
+        ["invalido", `Inválidos (${batch.invalid})`],
+      ]
+        .map(
+          ([st, label]) =>
+            `<button type="button" class="tab${statusFilter === st ? " active" : ""}" data-action="import-report-filter" data-id="${esc(st)}">${esc(label)}</button>`,
+        )
+        .join("");
+
+      const paginationHtml =
+        linesData.totalPages > 1
+          ? `<div class="flex between" style="margin-top:14px"><small class="muted">Página ${linesData.page} de ${linesData.totalPages} (${linesData.total} linhas)</small><div class="flex">${linesData.page > 1 ? button("Anterior", "import-report-page", String(linesData.page - 1), "secondary small") : ""}${linesData.page < linesData.totalPages ? button("Próxima", "import-report-page", String(linesData.page + 1), "secondary small") : ""}</div></div>`
+          : "";
+
+      modal(
+        "Relatório da importação",
+        `<div class="notice ${batch.status === "falhou" ? "red" : "green"}" role="status"><strong>${esc(statusLabels[batch.status] || batch.status)}</strong>${batch.fileName ? ` · ${esc(batch.fileName)}` : ""}<br>${batch.imported} importados · ${batch.duplicates} duplicados · ${batch.invalid} inválidos${batch.totalLines !== null ? ` (${batch.processed} de ${batch.totalLines} linhas processadas)` : ""}${batch.lastError ? `<br>${esc(batch.lastError)}` : ""}</div><div class="tabs">${filterButtons}</div>${rowsHtml ? `<div class="table-wrap"><table><thead><tr><th>Linha</th><th>Status</th><th>Registro</th><th>Detalhe</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>${paginationHtml}` : empty(inProgress ? "Processando as linhas do lote…" : "Nenhuma linha encontrada para este filtro.")}`,
+        (listId || batch.listId
+          ? button(
+              "Voltar à lista",
+              "list-detail",
+              listId || batch.listId,
+              "secondary",
+            )
+          : "") + button("Fechar", "close"),
+        true,
+      );
+
+      if (inProgress && $("#modal").open) {
+        runtime.timeout(() => {
+          if (user && reqId === currentImportReportReqId && $("#modal").open) {
+            serverImportReport(importId, listId || batch.listId || "", {
+              status: statusFilter,
+              page: pageNum,
+            });
+          }
+        }, 1500);
+      } else if (batch.status === "concluida") {
+        fetchServerLists();
+      }
+    } catch (err) {
+      if (user && reqId === currentImportReportReqId) {
+        toast(err.message || "Falha ao carregar relatório da importação.", "error");
+      }
+    }
+  }
   function importForm(id) {
+    let lastFileKey = "";
+    let idempotencyKey = "";
     formModal(
       "Novos laços para a nossa lista",
-      `<div class="notice green">Importe CSV ou Excel (.xlsx) com as colunas <b>nome</b>, <b>email</b> e, opcionalmente, <b>telefone</b>. E-mails inválidos e duplicados serão descartados.</div>${field("Arquivo de contatos *", "file", "", "file", 'required accept=".csv,.xlsx"')}${button("Baixar modelo CSV", "csv-template", "", "quiet", "download")}<small style="display:block;margin-top:12px">Até 5 MB por arquivo. O relatório da importação fica disponível na lista.</small>`,
+      `<div class="notice green">Importe CSV ou Excel (.xlsx) com a coluna obrigatória <b>nome</b> e ao menos <b>email</b> ou <b>telefone</b> (opcionalmente <b>documento</b>, <b>tipo</b>, <b>origem</b> e <b>classificacao</b>). Linhas inválidas ou duplicadas são isoladas no relatório sem abortar o lote.</div>${field("Arquivo de contatos *", "file", "", "file", 'required accept=".csv,.xlsx"')}<div class="flex" style="flex-wrap:wrap;gap:14px">${button("Baixar modelo CSV", "csv-template", "", "quiet", "download")}${!listsDemoMode ? button("Baixar modelo Excel (.xlsx)", "xlsx-template", "", "quiet", "download") : ""}</div><small style="display:block;margin-top:12px">Até 5 MB e 10.000 contatos por lote. O relatório linha a linha fica disponível na lista.</small>`,
       async (d, f) => {
         const file = $("[name=file]", f).files[0];
+        if (!file) throw Error("Selecione um arquivo CSV ou XLSX.");
         if (file.size > 5 * 1024 * 1024)
           throw Error("O arquivo deve ter até 5 MB.");
+        if (!/\.(csv|xlsx)$/i.test(file.name))
+          throw Error("Use CSV (.csv) ou Excel (.xlsx).");
+
+        if (!listsDemoMode && typeof fetch === "function") {
+          const fileKey = `${id}:${file.name}:${file.size}:${file.lastModified || 0}`;
+          if (fileKey !== lastFileKey) {
+            lastFileKey = fileKey;
+            idempotencyKey = generateIdempotencyKey();
+          }
+          const formData = new FormData();
+          formData.append("file", file, file.name);
+          const response = await fetch(`/api/lists/${id}/imports`, {
+            method: "POST",
+            headers: { "Idempotency-Key": idempotencyKey },
+            body: formData,
+          });
+          if (response.status === 401) {
+            logout("Sua sessão expirou. Entre novamente.");
+            return;
+          }
+          const result = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            throw Error(
+              result.error || "Não foi possível iniciar a importação.",
+            );
+          }
+          const batch = result.import;
+          toast("Importação iniciada. Acompanhe o processamento e o relatório linha a linha.");
+          if (batch?.id) {
+            await serverImportReport(batch.id, id);
+          } else {
+            await serverListDetail(id, true);
+          }
+          return;
+        }
+
         let rows;
         if (/\.xlsx$/i.test(file.name)) rows = await excelRows(file);
-        else if (/\.csv$/i.test(file.name))
-          rows = D.parseCSV(await file.text());
-        else throw Error("Use CSV ou Excel .xlsx.");
+        else rows = D.parseCSV(await file.text());
         if (rows.length > 10001)
           throw Error("Importe até 10.000 contatos por arquivo.");
         const l = state.lists.find((l) => l.id === id),
@@ -5464,14 +5662,40 @@ export function createCRMController(model) {
         case "import":
           importForm(id);
           break;
+        case "import-report": {
+          const [importId, listId] = String(id || "").split("|");
+          if (importId) serverImportReport(importId, listId || "");
+          break;
+        }
+        case "import-refresh":
+          if (id) serverListDetail(id, true);
+          break;
+        case "import-report-filter":
+          if (activeImportReportState.importId) {
+            serverImportReport(
+              activeImportReportState.importId,
+              activeImportReportState.listId,
+              { status: String(id || ""), page: 1 },
+            );
+          }
+          break;
+        case "import-report-page":
+          if (activeImportReportState.importId) {
+            serverImportReport(
+              activeImportReportState.importId,
+              activeImportReportState.listId,
+              {
+                status: activeImportReportState.status,
+                page: Number(id) || 1,
+              },
+            );
+          }
+          break;
         case "csv-template":
-          download(
-            "modelo-contatos-luz.csv",
-            csv([
-              ["nome", "email", "telefone"],
-              ["Novo Contato", "novo@exemplo.com", "86999990000"],
-            ]),
-          );
+          downloadImportTemplate("csv");
+          break;
+        case "xlsx-template":
+          downloadImportTemplate("xlsx");
           break;
         case "campaign":
           campaignForm(id);

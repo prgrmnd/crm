@@ -126,7 +126,6 @@ model Usuario {
   contatosEtapas            ContatoEtapa[]
   episodiosPerdaRegistrados EpisodioPerda[]
   arquivosCriados           ArquivoAnexo[]
-  importacoesContatosCriadas ImportacaoContato[]
   recebimentosRegistrados   Recebimento[]
   recibosEmitidos           Recibo[]
   listasCriadas           ListaContato[]        @relation("ListaContatoCriadaPor")

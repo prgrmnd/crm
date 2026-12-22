@@ -157,6 +157,8 @@ export interface MessageHistoryItem {
   failureReason: string | null;
   providerErrorCode: string | null;
   campaignId: string | null;
+  occurrenceId: string | null;
+  occurrenceCompetence: string | null;
   receiptId: string | null;
   receiptCode: string | null;
   contactId: string | null;
@@ -563,6 +565,7 @@ const envioHistorySelect = {
   canal: true,
   contatoId: true,
   campanhaId: true,
+  ocorrenciaId: true,
   reciboId: true,
   assunto: true,
   emailDestino: true,
@@ -740,13 +743,15 @@ function toMessageHistoryItem(
       : null,
     providerErrorCode: row.codigoErroProvedor,
     campaignId: row.campanhaId,
+    occurrenceId: row.ocorrenciaId,
+    occurrenceCompetence: row.ocorrencia?.competenciaLocal ?? null,
     receiptId: row.reciboId,
     receiptCode: row.recibo?.codigo ?? null,
     contactId: row.contatoId,
   };
 }
 
-function sanitizeTextForDisplay(value: string | null): string | null {
+export function sanitizeTextForDisplay(value: string | null): string | null {
   if (!value) return null;
   return SENSITIVE_KEY_PATTERN.test(value)
     ? "Detalhe omitido por segurança."

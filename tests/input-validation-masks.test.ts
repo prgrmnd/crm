@@ -118,34 +118,57 @@ describe("Validação de backend em createContactInDatabase", () => {
       nome: "Indicação",
       classificacaoFixa: null,
     };
+    const baseContactRow = {
+      id: "22222222-2222-4222-8222-222222222222",
+      origemId: originRow.id,
+      classificacao: "inbound",
+      etapaCaptacaoId: "stage-1",
+      responsavelId: actor.id,
+      dataCadastro: new Date("2026-12-20T12:00:00.000Z"),
+      versao: 1,
+      origem: { nome: "Indicação" },
+      etapaCaptacao: { ordem: 1, nome: "Aprendizado e descoberta", codigo: "aprendizado_descoberta" },
+      responsavel: { id: actor.id, nome: actor.nome, email: actor.email, ativo: true },
+      preferenciasComunicacao: [],
+    };
+    const currentContactRow = () => ({
+      ...baseContactRow,
+      ...(createdData ?? {}),
+      id: baseContactRow.id,
+    });
     const tx: any = {
       origem: {
         findFirst: async () => originRow,
         findMany: async () => [originRow],
       },
       etapaCaptacao: {
-        findUnique: async () => ({ id: "stage-1", ordem: 1, nome: "Aprendizado e descoberta" }),
+        findUnique: async () => ({ id: "stage-1", ordem: 1, nome: "Aprendizado e descoberta", codigo: "aprendizado_descoberta" }),
       },
       usuario: {
-        findFirst: async () => ({ id: actor.id, nome: actor.nome, email: actor.email }),
+        findFirst: async () => ({ id: actor.id, nome: actor.nome, email: actor.email, ativo: true }),
       },
       contato: {
         findFirst: async () => null,
+        findUnique: async () => currentContactRow(),
+        findUniqueOrThrow: async () => currentContactRow(),
         create: async ({ data }: any) => {
           createdData = data;
-          return {
-            id: "22222222-2222-4222-8222-222222222222",
-            ...data,
-            versao: 1,
-            origem: { nome: "Indicação" },
-            etapaCaptacao: { ordem: 1, nome: "Aprendizado e descoberta" },
-            responsavel: { id: actor.id, nome: actor.nome, email: actor.email },
-            preferenciasComunicacao: [],
-          };
+          return currentContactRow();
         },
       },
+      postCadastroRegra: {
+        findFirst: async () => null,
+      },
+      postCadastroExecucao: {
+        findUnique: async () => null,
+        update: async () => ({ id: "exec-1" }),
+      },
+      $queryRaw: async () => [{ id: "exec-1" }],
       eventoAuditoria: {
         create: async () => ({ id: "audit-1" }),
+      },
+      eventoDominio: {
+        create: async () => ({ id: "event-1" }),
       },
     };
     return { tx, getCreated: () => createdData };

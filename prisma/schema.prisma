@@ -16,6 +16,7 @@ model Origem {
   classificacaoFixa String?   @map("classificacao_fixa") @db.VarChar(10)
   ativo             Boolean   @default(true)
   contatos          Contato[]
+  regrasPosCadastro PostCadastroRegra[]
 
   @@map("origens")
 }
@@ -27,9 +28,10 @@ model EtapaCaptacao {
   nome     String    @db.VarChar(120)
   ordem    Int       @unique(map: "etapas_captacao_ordem_unica") @db.SmallInt
   contatos Contato[]
-  contatosEtapasAnteriores ContatoEtapa[]  @relation("ContatoEtapaAnterior")
-  contatosEtapasAtuais     ContatoEtapa[]  @relation("ContatoEtapaAtual")
-  episodiosPerdaSaida      EpisodioPerda[] @relation("EpisodioPerdaSaida")
+  contatosEtapasAnteriores ContatoEtapa[]       @relation("ContatoEtapaAnterior")
+  contatosEtapasAtuais     ContatoEtapa[]       @relation("ContatoEtapaAtual")
+  episodiosPerdaSaida      EpisodioPerda[]      @relation("EpisodioPerdaSaida")
+  regrasPosCadastro        PostCadastroRegra[]  @relation("RegraPosCadastroEtapa")
 
   @@map("etapas_captacao")
 }
@@ -140,6 +142,9 @@ model Usuario {
   campanhaAgendasCriadas  CampanhaAgenda[]
   enviosSolicitados       Envio[]
   tarefasOperacionais     TarefaOperacional[] @relation("TarefaOperacionalResponsavel")
+  regrasPosCadastroResponsavel PostCadastroRegra[] @relation("RegraPosCadastroResponsavel")
+  regrasPosCadastroCriadas     PostCadastroRegra[] @relation("RegraPosCadastroCriada")
+  regrasPosCadastroAtualizadas PostCadastroRegra[] @relation("RegraPosCadastroAtualizada")
 
   @@index([criadoPorId], map: "usuarios_criado_por_idx")
   @@map("usuarios")
@@ -251,6 +256,7 @@ model Contato {
   campanhaDestinatarios   CampanhaDestinatario[]
   envios                  Envio[]
   tarefasOperacionais     TarefaOperacional[] @relation("TarefaOperacionalContato")
+  execucaoPosCadastro     PostCadastroExecucao?
 
   @@index([responsavelId, dataCadastro], map: "contatos_responsavel_data_cadastro_idx")
   @@index([origemId, classificacao], map: "contatos_origem_classificacao_idx")
@@ -577,6 +583,7 @@ model ListaContato {
   campanhasPrevias CampanhaPrevia[]
   campanhas      Campanha[]
   campanhaVersoesOrigem CampanhaVersao[]
+  regrasPosCadastro PostCadastroRegra[]
 
   @@index([criadoPorId], map: "listas_contatos_criado_por_idx")
   @@index([arquivadaPorId], map: "listas_contatos_arquivada_por_idx")
@@ -985,4 +992,61 @@ model TarefaOperacional {
   @@index([responsavelId, status, prazoEm], map: "tarefas_operacionais_responsavel_status_prazo_em_idx")
   @@index([contatoId], map: "tarefas_operacionais_contato_id_idx")
   @@map("tarefas_operacionais")
+}
+
+// Issue #99: regra de triagem automática pós-cadastro por origem/classificação.
+// O índice único parcial "regras_pos_cadastro_ativa_unica" (origem_id, classificacao)
+// WHERE ativa fica somente na migration (Prisma não modela índices parciais).
+model PostCadastroRegra {
+  id              String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm        DateTime      @default(now()) @map("criado_em") @db.Timestamptz(6)
+  atualizadoEm    DateTime      @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  nome            String        @db.VarChar(180)
+  origemId        String        @map("origem_id") @db.Uuid
+  // inbound | outbound
+  classificacao   String        @db.VarChar(10)
+  etapaInicialId  String?       @map("etapa_inicial_id") @db.Uuid
+  responsavelId   String?       @map("responsavel_id") @db.Uuid
+  listaId         String?       @map("lista_id") @db.Uuid
+  tarefaTexto     String?       @map("tarefa_texto") @db.VarChar(1000)
+  tarefaPrazoDias Int?          @map("tarefa_prazo_dias") @db.SmallInt
+  ativa           Boolean       @default(false)
+  versao          Int           @default(1)
+  criadoPorId     String?       @map("criado_por_id") @db.Uuid
+  atualizadoPorId String?       @map("atualizado_por_id") @db.Uuid
+  origem          Origem        @relation(fields: [origemId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "regras_pos_cadastro_origem_id_fkey")
+  etapaInicial    EtapaCaptacao? @relation("RegraPosCadastroEtapa", fields: [etapaInicialId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "regras_pos_cadastro_etapa_inicial_id_fkey")
+  responsavel     Usuario?      @relation("RegraPosCadastroResponsavel", fields: [responsavelId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "regras_pos_cadastro_responsavel_id_fkey")
+  lista           ListaContato? @relation(fields: [listaId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "regras_pos_cadastro_lista_id_fkey")
+  criadoPor       Usuario?      @relation("RegraPosCadastroCriada", fields: [criadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "regras_pos_cadastro_criado_por_id_fkey")
+  atualizadoPor   Usuario?      @relation("RegraPosCadastroAtualizada", fields: [atualizadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "regras_pos_cadastro_atualizado_por_id_fkey")
+  execucoes       PostCadastroExecucao[]
+
+  @@index([origemId, classificacao, ativa], map: "regras_pos_cadastro_origem_classificacao_ativa_idx")
+  @@index([etapaInicialId], map: "regras_pos_cadastro_etapa_inicial_idx")
+  @@index([responsavelId], map: "regras_pos_cadastro_responsavel_idx")
+  @@index([listaId], map: "regras_pos_cadastro_lista_idx")
+  @@index([criadoPorId], map: "regras_pos_cadastro_criado_por_idx")
+  @@index([atualizadoPorId], map: "regras_pos_cadastro_atualizado_por_idx")
+  @@map("regras_pos_cadastro")
+}
+
+// Issue #99: execução única da triagem por contato (UNIQUE em contato_id) com
+// rastreabilidade de regra/versão e correlação. Append-only por desenho de uso.
+model PostCadastroExecucao {
+  id           String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  contatoId    String          @unique(map: "execucoes_pos_cadastro_contato_unico") @map("contato_id") @db.Uuid
+  regraId      String?         @map("regra_id") @db.Uuid
+  versaoRegra  Int?            @map("versao_regra")
+  // concluida | sem_regra
+  situacao     String          @db.VarChar(20)
+  correlacaoId String          @map("correlacao_id") @db.Uuid
+  criadoEm     DateTime        @default(now()) @map("criado_em") @db.Timestamptz(6)
+  concluidoEm  DateTime?       @map("concluido_em") @db.Timestamptz(6)
+  contato      Contato         @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "execucoes_pos_cadastro_contato_id_fkey")
+  regra        PostCadastroRegra? @relation(fields: [regraId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "execucoes_pos_cadastro_regra_id_fkey")
+
+  @@index([regraId], map: "execucoes_pos_cadastro_regra_idx")
+  @@index([correlacaoId], map: "execucoes_pos_cadastro_correlacao_idx")
+  @@map("execucoes_pos_cadastro")
 }

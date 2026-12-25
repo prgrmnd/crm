@@ -16,6 +16,7 @@ import {
   type ContactMutationInput,
   type ContactQueryParams,
 } from "@/lib/contact-service.ts";
+import { PostRegistrationTriageError } from "@/lib/post-registration-triage-service.ts";
 import type { Contact, Payment } from "@/types/crm.ts";
 import D from "@/lib/domain.cjs";
 import seedFixture from "../../../../tests/fixtures/seed.cjs";
@@ -236,7 +237,10 @@ export async function POST(request: NextRequest) {
             },
           );
         } catch (error) {
-          if (error instanceof ContactServiceError) {
+          if (
+            error instanceof ContactServiceError ||
+            error instanceof PostRegistrationTriageError
+          ) {
             return NextResponse.json(
               { error: error.message, code: error.code },
               {

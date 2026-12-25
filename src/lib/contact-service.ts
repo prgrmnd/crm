@@ -1,6 +1,7 @@
 import type { Prisma } from "@/generated/prisma/client.ts";
 import type { AuthenticatedUser } from "@/lib/auth-service.ts";
 import { recordAuditEvent } from "@/lib/audit-service.ts";
+import { executePostRegistrationTriage } from "@/lib/post-registration-triage-service.ts";
 import type {
   AdhesionReceiptFile,
   CanDeleteContactResult,
@@ -1133,7 +1134,27 @@ export async function createContactInDatabase(
     tx,
   );
 
-  return mapped;
+  // Triagem operacional exclusiva do cadastro, na mesma transação.
+  await executePostRegistrationTriage(tx, {
+    contactId: created.id,
+    actor,
+    correlationId,
+  });
+
+  const finalContact = await tx.contato.findUniqueOrThrow({
+    where: { id: created.id },
+    include: {
+      origem: true,
+      etapaCaptacao: true,
+      responsavel: { select: { id: true, nome: true, email: true } },
+      preferenciasComunicacao: {
+        where: { canal: "email", vigenteAte: null },
+        include: { autor: { select: { id: true, nome: true } } },
+      },
+    },
+  });
+
+  return mapDatabaseRowToContact(finalContact);
 }
 
 export async function updateContactInDatabase(

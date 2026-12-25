@@ -199,8 +199,194 @@ describe("Integração Sprint 1 → PostgreSQL (Contatos, Ficha 360°, Interaç�
     const audits = await prisma.eventoAuditoria.findMany({
       where: { correlacaoId: correlationId, contatoId: body1.contact.id },
     });
-    assert.equal(audits.length, 1);
-    assert.equal(audits[0].acao, "Contato cadastrado");
+    assert.equal(audits.length, 2);
+    assert.deepEqual(
+      new Set(audits.map((audit) => audit.acao)),
+      new Set(["Contato cadastrado", "captacao.pos_cadastro_sem_regra"]),
+    );
+  });
+
+  test("POST /api/contacts executa triagem completa uma única vez e PATCH não reaplica", async () => {
+    const prisma = getPrismaClient();
+    const { actorId, token } = await createSession(
+      "administrador",
+      "Admin Triagem",
+    );
+    const fixedOwnerId = randomUUID();
+    await prisma.usuario.create({
+      data: {
+        id: fixedOwnerId,
+        nome: "Operador Triagem",
+        email: `${fixedOwnerId}@luz.example`,
+        senhaHash: SENHA_HASH,
+        perfil: "operador_captacao",
+      },
+    });
+    const originSuffix = randomUUID().replace(/-/g, "").slice(0, 12);
+    const origin = await prisma.origem.findUniqueOrThrow({
+      where: { codigo: "email" },
+    });
+    const targetStage = await prisma.etapaCaptacao.findFirstOrThrow({
+      where: { ordem: 3 },
+    });
+    const list = await prisma.listaContato.create({
+      data: {
+        nome: `Lista Triagem ${originSuffix}`,
+        categoria: "Triagem",
+        criadoPorId: actorId,
+      },
+    });
+    const rule = await prisma.postCadastroRegra.create({
+      data: {
+        nome: "Triagem completa",
+        origemId: origin.id,
+        classificacao: "inbound",
+        etapaInicialId: targetStage.id,
+        responsavelId: fixedOwnerId,
+        listaId: list.id,
+        tarefaTexto: "Apresentar as obras sociais",
+        tarefaPrazoDias: 2,
+        ativa: true,
+        versao: 1,
+      },
+    });
+    try {
+      const idempotencyKey = randomUUID();
+      const correlationId = randomUUID();
+      const payload = {
+        name: "Pessoa Triagem API",
+        email: `triagem-${randomUUID()}@luz.example`,
+        origin: origin.codigo,
+        funnel: "Inbound",
+        stage: 0,
+      };
+
+      const created = await createContactRoute(
+        makeRequest("http://localhost/api/contacts", "POST", token, payload, {
+          "idempotency-key": idempotencyKey,
+          "x-correlation-id": correlationId,
+        }),
+      );
+      assert.equal(created.status, 201);
+      const body = await created.json();
+      assert.equal(body.contact.stage, 2);
+      assert.equal(body.contact.owner, fixedOwnerId);
+      assert.equal(body.contact.ownerName, "Operador Triagem");
+      assert.equal(body.contact.version, 2);
+
+      const countEffects = () =>
+        Promise.all([
+          prisma.contatoEtapa.count({ where: { contatoId: body.contact.id } }),
+          prisma.listaContatoVinculo.count({
+            where: { contatoId: body.contact.id, removidoEm: null },
+          }),
+          prisma.tarefaOperacional.count({
+            where: { contatoId: body.contact.id },
+          }),
+          prisma.postCadastroExecucao.count({
+            where: { contatoId: body.contact.id },
+          }),
+          prisma.eventoDominio.count({ where: { contatoId: body.contact.id } }),
+        ]);
+
+      assert.deepEqual(await countEffects(), [1, 1, 1, 1, 1]);
+      const [execution] = await prisma.postCadastroExecucao.findMany({
+        where: { contatoId: body.contact.id },
+      });
+      const [task] = await prisma.tarefaOperacional.findMany({
+        where: { contatoId: body.contact.id },
+      });
+      assert.equal(execution.regraId, rule.id);
+      assert.equal(execution.correlacaoId, correlationId);
+      assert.equal(
+        task.chaveOrigem,
+        `pos_cadastro:${body.contact.id}:${rule.id}:1:acompanhamento`,
+      );
+
+      const replay = await createContactRoute(
+        makeRequest("http://localhost/api/contacts", "POST", token, payload, {
+          "idempotency-key": idempotencyKey,
+        }),
+      );
+      assert.equal(replay.status, 201);
+      const replayed = await replay.json();
+      assert.equal(replayed.contact.id, body.contact.id);
+      assert.deepEqual(await countEffects(), [1, 1, 1, 1, 1]);
+
+      const patched = await updateContactRoute(
+        makeRequest(
+          `http://localhost/api/contacts/${body.contact.id}`,
+          "PATCH",
+          token,
+          {
+            version: body.contact.version,
+            name: "Pessoa Triagem API Editada",
+          },
+        ),
+        { params: Promise.resolve({ id: body.contact.id }) },
+      );
+      assert.equal(patched.status, 200);
+      assert.deepEqual(await countEffects(), [1, 1, 1, 1, 1]);
+    } finally {
+      await prisma.postCadastroRegra.update({
+        where: { id: rule.id },
+        data: { ativa: false },
+      });
+    }
+  });
+
+  test("POST /api/contacts retorna 409 de triagem e faz rollback do contato quando responsável está inativo", async () => {
+    const prisma = getPrismaClient();
+    const { token } = await createSession("administrador", "Admin Triagem Inválida");
+    const inactiveOwnerId = randomUUID();
+    await prisma.usuario.create({
+      data: {
+        id: inactiveOwnerId,
+        nome: "Operador Inativo",
+        email: `${inactiveOwnerId}@luz.example`,
+        senhaHash: SENHA_HASH,
+        perfil: "operador_captacao",
+        ativo: false,
+      },
+    });
+    const origin = await prisma.origem.findUniqueOrThrow({
+      where: { codigo: "indicacao" },
+    });
+    const rule = await prisma.postCadastroRegra.create({
+      data: {
+        nome: "Triagem com responsável inativo",
+        origemId: origin.id,
+        classificacao: "outbound",
+        responsavelId: inactiveOwnerId,
+        ativa: true,
+        versao: 1,
+      },
+    });
+    const email = `triagem-invalida-${randomUUID()}@luz.example`;
+    try {
+      const response = await createContactRoute(
+        makeRequest("http://localhost/api/contacts", "POST", token, {
+          name: "Pessoa Triagem Inválida",
+          email,
+          origin: origin.codigo,
+          funnel: "Outbound",
+          stage: 0,
+        }),
+      );
+      assert.equal(response.status, 409);
+      const body = await response.json();
+      assert.equal(body.code, "TRIAGE_INVALID_OWNER");
+      assert.equal(await prisma.contato.count({ where: { email } }), 0);
+      assert.equal(
+        await prisma.eventoDominio.count({ where: { contato: { email } } }),
+        0,
+      );
+    } finally {
+      await prisma.postCadastroRegra.update({
+        where: { id: rule.id },
+        data: { ativa: false },
+      });
+    }
   });
 
   test("PATCH /api/contacts/[id] aplica controle otimista (versao 409), preserva etapa e registra auditoria", async () => {

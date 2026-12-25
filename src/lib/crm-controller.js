@@ -276,6 +276,7 @@ export function createCRMController(model) {
     listStatusFilter = "ativa",
     currentListsReqId = 0,
     currentListDetailReqId = 0,
+    currentListContactsReqId = 0,
     currentImportReportReqId = 0,
     currentCampaignReqId = 0,
     campaignAbort = null,
@@ -951,6 +952,7 @@ export function createCRMController(model) {
     listsError = null;
     currentListsReqId++;
     currentListDetailReqId++;
+    currentListContactsReqId++;
     currentImportReportReqId++;
     invalidateCampaignRequests();
     messageHistoryItems = null;
@@ -1016,6 +1018,7 @@ export function createCRMController(model) {
     if (next === "automations") next = "emails";
     if (["dashboard", "reports", "users", "audit"].includes(next)) admin();
     currentImportReportReqId++;
+    currentListContactsReqId++;
     if (page !== next) selectedContacts.clear();
     page = next;
     filters = {
@@ -2983,6 +2986,7 @@ export function createCRMController(model) {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
     currentListDetailReqId++;
+    currentListContactsReqId++;
     currentImportReportReqId++;
     invalidateCampaignRequests();
     currentMessageDetailReqId++;
@@ -4261,7 +4265,7 @@ export function createCRMController(model) {
       : `<p class="muted" style="margin-top:18px">Nenhum lote importado para esta lista.</p>`;
     modal(
       esc(l.name),
-      `<p class="muted" style="margin-bottom:12px">${esc(l.description)}</p><div class="flex" style="flex-wrap:wrap;margin-bottom:16px">${badge(l.category, "gold")}${l.status === "arquivada" ? badge("Arquivada", "gray") : ""}<span class="muted">${l.contactCount} ${l.contactCount === 1 ? "contato vinculado" : "contatos vinculados"}</span>${l.status !== "arquivada" ? button("Importar CSV / Excel", "import", l.id, "small", "upload") : ""}${button("Editar lista", "list", l.id, "quiet small", "edit")}</div><form class="filters" id="list-detail-filters" data-list-id="${esc(l.id)}"><div class="search">${icon("search")}<input name="q" type="search" aria-label="Buscar contatos da lista" placeholder="Buscar por nome ou e-mail…" value="${esc(listDetailFilters.q)}"></div><select name="funnel" aria-label="Filtrar por funil"><option value="">Todos os funis</option>${["Inbound", "Outbound"].map((f) => `<option${f === listDetailFilters.funnel ? " selected" : ""}>${f}</option>`).join("")}</select><button class="btn secondary small" type="submit">Filtrar</button></form>${members.length ? `<div class="table-wrap"><table><thead><tr><th>Contato</th><th>Origem</th><th>Na lista desde</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${totalMembers > members.length ? `<p class="muted">Exibindo ${members.length} de ${totalMembers} contatos. Refine a busca.</p>` : ""}` : empty(filtered ? "Nenhum contato encontrado para estes filtros." : "Esta lista ainda não tem contatos vinculados.")}${importBlock}`,
+      `<p class="muted" style="margin-bottom:12px">${esc(l.description)}</p><div class="flex" style="flex-wrap:wrap;margin-bottom:16px">${badge(l.category, "gold")}${l.status === "arquivada" ? badge("Arquivada", "gray") : ""}<span class="muted">${l.contactCount} ${l.contactCount === 1 ? "contato vinculado" : "contatos vinculados"}</span>${l.status !== "arquivada" ? button("Importar CSV / Excel", "import", l.id, "small", "upload") + button("Adicionar contatos", "list-contacts", l.id, "secondary small", "plus") : ""}${button("Editar lista", "list", l.id, "quiet small", "edit")}</div><form class="filters" id="list-detail-filters" data-list-id="${esc(l.id)}"><div class="search">${icon("search")}<input name="q" type="search" aria-label="Buscar contatos da lista" placeholder="Buscar por nome ou e-mail…" value="${esc(listDetailFilters.q)}"></div><select name="funnel" aria-label="Filtrar por funil"><option value="">Todos os funis</option>${["Inbound", "Outbound"].map((f) => `<option${f === listDetailFilters.funnel ? " selected" : ""}>${f}</option>`).join("")}</select><button class="btn secondary small" type="submit">Filtrar</button></form>${members.length ? `<div class="table-wrap"><table><thead><tr><th>Contato</th><th>Origem</th><th>Na lista desde</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${totalMembers > members.length ? `<p class="muted">Exibindo ${members.length} de ${totalMembers} contatos. Refine a busca.</p>` : ""}` : empty(filtered ? "Nenhum contato encontrado para estes filtros." : "Esta lista ainda não tem contatos vinculados.")}${importBlock}`,
       "",
       true,
     );
@@ -4545,13 +4549,33 @@ export function createCRMController(model) {
     toast("Relatório CSV exportado.");
   }
   function listContacts(id) {
-    const l = state.lists.find((l) => l.id === id),
-      chosen = new Set();
+    const onServer = !listsDemoMode;
+    const l = onServer
+      ? serverListById(id)
+      : state.lists.find((item) => item.id === id);
+    if (!l) {
+      throw Error("Lista não encontrada. Atualize a página.");
+    }
+    if (onServer && l.status === "arquivada") {
+      throw Error("Não é possível adicionar contatos a uma lista arquivada.");
+    }
+    const chosen = new Set(),
+      excluded = new Set();
     let current = [];
+    let selectAllMatching = false;
+    let allMatchingFilters = null;
+    let allMatchingTotal = 0;
+    let serverTotalCount = 0;
+    let modalPage = 1;
+    let modalTotalPages = 1;
+    let lastSubmitPayloadKey = "";
+    let submitIdempotencyKey = "";
+    const modalPageSize = 50;
+
     formModal(
       "Adicionar à nossa rede",
       `<p>${esc(l.name)}</p><div class="form-grid segment-filters">${field("Buscar nome ou e-mail", "q", "", "search")}${selectField(
-        "Vínculo",
+        "Tipo/vínculo",
         "link",
         [
           ["donors", "Doadores"],
@@ -4559,77 +4583,278 @@ export function createCRMController(model) {
         ],
         "",
         "Todos os contatos",
-      )}${selectField("Status de doador", "status", D.DONOR_STATUSES, "", "Todos os status")}${selectField("Modalidade", "mode", ["Recorrente", "Pontual"], "", "Todas")}${selectField("Identificação", "enrolled", [["yes", "Sócio Inscrito"]], "", "Todas")}${selectField("Origem", "origin", D.ORIGINS, "", "Todas")}${selectField("Classificação", "direction", ["Inbound", "Outbound"], "", "Todas")}${selectField("Destinação recebida", "destination", D.DESTINATIONS, "", "Todas")}${field("Pagamento a partir de", "start", "", "date")}${field("Pagamento até", "end", "", "date")}</div><div class="selection-summary" aria-live="polite"></div><label class="select-filtered"><input type="checkbox" id="list-all"> Selecionar todos os resultados <span id="list-count"></span></label>${button("Limpar seleção", "list-clear-local", "", "quiet small")}<div class="check-list" id="list-results"></div>`,
-      () => {
-        if (!chosen.size) throw Error("Selecione pelo menos um contato.");
-        const n = D.addToList(state, user, id, [...chosen]);
-        save();
+      )}${selectField("Origem", "origin", D.ORIGINS, "", "Todas")}${selectField("Etapa", "stage", D.STAGES.map((name, index) => [String(index), name]), "", "Todas as etapas")}${selectField("Status de doador", "status", D.DONOR_STATUSES, "", "Todos os status")}${selectField("Modalidade", "mode", ["Recorrente", "Pontual"], "", "Todas")}${selectField("Identificação", "enrolled", [["yes", "Sócio Inscrito"]], "", "Todas")}${selectField("Classificação", "direction", ["Inbound", "Outbound"], "", "Todas")}${selectField("Responsável", "owner", availableUsers().map((u) => [u.id, u.name]), "", "Todos")}${field("Período", "period", "", "month")}</div><div class="selection-summary" aria-live="polite"></div><label class="select-filtered"><input type="checkbox" id="list-all"> Selecionar todos os resultados <span id="list-count"></span></label>${button("Limpar seleção", "list-clear-local", "", "quiet small")}<div class="check-list" id="list-results"></div><div id="list-pagination" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px"></div>`,
+      async () => {
+        const hasExplicit = chosen.size > 0;
+        const hasGlobal = selectAllMatching && allMatchingTotal - excluded.size > 0;
+        if (!hasExplicit && !hasGlobal) throw Error("Selecione pelo menos um contato.");
+
+        if (!onServer || typeof fetch !== "function") {
+          const idsToAdd = selectAllMatching
+            ? D.segmentContacts(
+                state,
+                Object.fromEntries(runtime.formEntries(f)),
+                l.contacts,
+              )
+                .map((c) => c.id)
+                .filter((cid) => !excluded.has(cid))
+            : [...chosen];
+          if (!idsToAdd.length) throw Error("Selecione pelo menos um contato.");
+          const n = D.addToList(state, user, id, idsToAdd);
+          save();
+          closeModal();
+          render();
+          listDetail(id);
+          toast(n + " contatos adicionados, sem duplicidades.");
+          return;
+        }
+
+        const payload = selectAllMatching
+          ? {
+              selection: {
+                mode: "all_matching",
+                filters: allMatchingFilters || currentFilters(),
+                excludedContactIds: [...excluded],
+              },
+            }
+          : {
+              selection: { mode: "explicit", contactIds: [...chosen] },
+            };
+
+        const payloadKey = JSON.stringify(payload);
+        if (payloadKey !== lastSubmitPayloadKey) {
+          lastSubmitPayloadKey = payloadKey;
+          submitIdempotencyKey = generateIdempotencyKey();
+        }
+
+        const reqId = ++currentListContactsReqId;
+        const response = await fetch(`/api/lists/${encodeURIComponent(id)}/contacts/bulk`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": submitIdempotencyKey,
+          },
+          body: payloadKey,
+        });
+        if (!user || reqId !== currentListContactsReqId || !$("#modal").open) return;
+        if (response.status === 401) {
+          closeModal();
+          logout("Sua sessão expirou. Entre novamente.");
+          return;
+        }
+        const result = await response.json().catch(() => ({}));
+        if (!user || reqId !== currentListContactsReqId || !$("#modal").open) return;
+        if (!response.ok) {
+          throw Error(result?.error || "Não foi possível incluir os contatos na lista.");
+        }
+        const n = Number(result?.added ?? 0);
+        const already = Number(result?.alreadyLinked ?? 0);
+
         closeModal();
-        render();
-        listDetail(id);
-        toast(n + " contatos adicionados, sem duplicidades.");
+        await fetchServerLists();
+        await serverListDetail(id, true);
+        toast(n + " contatos adicionados. " + already + " já estavam na lista.");
       },
       "Adicionar contatos",
       true,
     );
     const f = $("#modal-form"),
       results = $("#list-results"),
+      pagination = $("#list-pagination"),
       all = $("#list-all");
-    const summary = () => {
-      const n = current.filter((c) => chosen.has(c.id)).length;
-      all.checked = current.length > 0 && n === current.length;
-      all.indeterminate = n > 0 && n < current.length;
-      all.disabled = !current.length;
-      $(".selection-summary", f).textContent =
-        chosen.size +
-        " selecionados · " +
-        [...chosen].filter((id) => !current.some((c) => c.id === id)).length +
-        " fora do resultado atual";
-      $("#list-count").textContent = "(" + current.length + ")";
+
+    const currentFilters = () => {
+      const raw = Object.fromEntries(runtime.formEntries(f));
+      const filters = {};
+      if (raw.q && String(raw.q).trim()) filters.q = String(raw.q).trim();
+      if (raw.origin && String(raw.origin).trim()) filters.origin = String(raw.origin).trim();
+      if (raw.stage !== "" && raw.stage !== undefined) filters.stage = String(raw.stage);
+      if (raw.link && String(raw.link).trim()) filters.tab = String(raw.link).trim();
+      if (raw.status && String(raw.status).trim()) filters.status = String(raw.status).trim();
+      if (raw.mode && String(raw.mode).trim()) filters.mode = String(raw.mode).trim();
+      if (raw.enrolled === "yes") filters.enrolled = true;
+      if (raw.direction && String(raw.direction).trim()) filters.funnel = String(raw.direction).trim();
+      if (raw.owner && String(raw.owner).trim()) filters.owner = String(raw.owner).trim();
+      if (raw.period && String(raw.period).trim()) filters.period = String(raw.period).trim();
+      return filters;
     };
-    const update = () => {
+
+    const selectedCount = () => {
+      if (selectAllMatching) return Math.max(0, allMatchingTotal - excluded.size);
+      return chosen.size;
+    };
+
+    const isChecked = (contactId) => {
+      if (selectAllMatching) return !excluded.has(contactId);
+      return chosen.has(contactId);
+    };
+
+    const summary = () => {
+      const visibleSelected = current.filter((c) => isChecked(c.id)).length;
+      all.checked = current.length > 0 && visibleSelected === current.length && (selectAllMatching || chosen.size > 0);
+      all.indeterminate = visibleSelected > 0 && visibleSelected < current.length;
+      all.disabled = !current.length && serverTotalCount === 0;
+      const outside = selectAllMatching
+        ? Math.max(0, allMatchingTotal - excluded.size - visibleSelected)
+        : [...chosen].filter((cid) => !current.some((c) => c.id === cid)).length;
+      const totalLabel = selectAllMatching ? ` de ${allMatchingTotal} resultado(s) filtrado(s)` : "";
+      $(".selection-summary", f).textContent =
+        selectedCount() + " selecionados" + totalLabel + " · " + outside + " fora do resultado atual";
+      $("#list-count").textContent =
+        "(" + current.length + " nesta página · " + serverTotalCount + " no total)";
+    };
+
+    const renderPagination = () => {
+      if (modalTotalPages <= 1) {
+        pagination.markup = "";
+        return;
+      }
+      pagination.markup = `<button type="button" class="btn quiet small" id="list-prev-page" ${modalPage <= 1 ? "disabled" : ""}>Anterior</button><span style="font-size:12px">Página ${modalPage} de ${modalTotalPages}</span><button type="button" class="btn quiet small" id="list-next-page" ${modalPage >= modalTotalPages ? "disabled" : ""}>Próxima</button>`;
+      const prevBtn = $("#list-prev-page", f);
+      const nextBtn = $("#list-next-page", f);
+      if (prevBtn) {
+        prevBtn.onclick = () => {
+          if (modalPage > 1) {
+            modalPage -= 1;
+            update();
+          }
+        };
+      }
+      if (nextBtn) {
+        nextBtn.onclick = () => {
+          if (modalPage < modalTotalPages) {
+            modalPage += 1;
+            update();
+          }
+        };
+      }
+    };
+
+    const renderResults = () => {
+      results.markup =
+        current
+          .map(
+            (c) =>
+              `<label><input type="checkbox" value="${esc(c.id)}" ${isChecked(c.id) ? "checked" : ""}>${esc(c.name)} <small>${esc(c.plan?.status || "Potencial doador")}${c.enrolled || D.enrolled(state, c) ? " · Sócio Inscrito" : ""} · ${esc(c.email || D.formatPhone(c.phone))}</small></label>`,
+          )
+          .join("") || empty("Nenhum contato atende aos filtros.");
+      results.findAll("input").forEach(
+        (el) =>
+        (el.onchange = () => {
+          if (selectAllMatching) {
+            if (el.checked) excluded.delete(el.value);
+            else excluded.add(el.value);
+          } else {
+            el.checked ? chosen.add(el.value) : chosen.delete(el.value);
+          }
+          summary();
+        }),
+      );
+      renderPagination();
+      summary();
+    };
+
+    const update = async () => {
+      const reqId = ++currentListContactsReqId;
       try {
-        current = D.segmentContacts(
-          state,
-          Object.fromEntries(runtime.formEntries(f)),
-          l.contacts,
-        );
+        if (onServer && typeof fetch === "function") {
+          const activeFilters = currentFilters();
+          const params = new URLSearchParams({
+            page: String(modalPage),
+            pageSize: String(modalPageSize),
+          });
+          for (const [k, v] of Object.entries(activeFilters)) {
+            if (v !== undefined && v !== "") params.set(k, String(v));
+          }
+          const res = await fetch(`/api/contacts?${params.toString()}`, { cache: "no-store" });
+          if (!user || reqId !== currentListContactsReqId || !$("#modal").open) return;
+          if (res.status === 401) {
+            closeModal();
+            logout("Sua sessão expirou. Entre novamente.");
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (!user || reqId !== currentListContactsReqId || !$("#modal").open) return;
+          if (!res.ok) {
+            throw Error(data?.error || "Não foi possível carregar os contatos.");
+          }
+          current = Array.isArray(data.contacts) ? data.contacts : [];
+          serverTotalCount = typeof data.total === "number" ? data.total : current.length;
+          modalTotalPages = Math.max(1, Number(data.totalPages) || 1);
+          modalPage = Math.max(1, Math.min(Number(data.page) || modalPage, modalTotalPages));
+          if (selectAllMatching) {
+            allMatchingTotal = serverTotalCount;
+          }
+        } else {
+          const allLocal = D.segmentContacts(
+            state,
+            Object.fromEntries(runtime.formEntries(f)),
+            l.contacts,
+          );
+          serverTotalCount = allLocal.length;
+          modalTotalPages = Math.max(1, Math.ceil(allLocal.length / modalPageSize));
+          modalPage = Math.max(1, Math.min(modalPage, modalTotalPages));
+          current = allLocal.slice((modalPage - 1) * modalPageSize, modalPage * modalPageSize);
+          if (selectAllMatching) {
+            allMatchingTotal = serverTotalCount;
+          }
+        }
         $(".error", f).textContent = "";
-        results.markup =
-          current
-            .map(
-              (c) =>
-                `<label><input type="checkbox" value="${esc(c.id)}" ${chosen.has(c.id) ? "checked" : ""}>${esc(c.name)} <small>${esc(c.plan?.status || "Potencial doador")}${D.enrolled(state, c) ? " · Sócio Inscrito" : ""} · ${esc(c.email || D.formatPhone(c.phone))}</small></label>`,
-            )
-            .join("") || empty("Nenhum contato atende aos filtros.");
-        results.findAll("input").forEach(
-          (el) =>
-            (el.onchange = () => {
-              el.checked ? chosen.add(el.value) : chosen.delete(el.value);
-              summary();
-            }),
-        );
-        summary();
+        renderResults();
       } catch (e) {
+        if (!user || reqId !== currentListContactsReqId || !$("#modal").open) return;
         current = [];
+        serverTotalCount = 0;
+        modalTotalPages = 1;
         results.markup = "";
+        pagination.markup = "";
         $(".error", f).textContent = e.message;
         summary();
       }
     };
-    $$(".segment-filters input,.segment-filters select", f).forEach(
-      (el) => (el.oninput = update),
-    );
-    all.onchange = () => {
-      current.forEach((c) =>
-        all.checked ? chosen.add(c.id) : chosen.delete(c.id),
-      );
+
+    const handleFilterChange = () => {
+      modalPage = 1;
+      if (selectAllMatching) {
+        selectAllMatching = false;
+        allMatchingFilters = null;
+        allMatchingTotal = 0;
+        excluded.clear();
+        all.checked = false;
+        toast("Seleção global reiniciada: os filtros mudaram.");
+      }
       update();
+    };
+    $$(".segment-filters input", f).forEach((el) => {
+      if (el.type === "month" || el.type === "date") el.onchange = handleFilterChange;
+      else el.oninput = handleFilterChange;
+    });
+    $$(".segment-filters select", f).forEach((el) => {
+      el.onchange = handleFilterChange;
+    });
+    all.onchange = () => {
+      if (all.checked) {
+        selectAllMatching = true;
+        excluded.clear();
+        allMatchingFilters = currentFilters();
+        allMatchingTotal = serverTotalCount;
+      } else {
+        selectAllMatching = false;
+        allMatchingFilters = null;
+        allMatchingTotal = 0;
+        excluded.clear();
+        chosen.clear();
+      }
+      renderResults();
     };
     $("[data-action=list-clear-local]", f).onclick = (e) => {
       e.stopPropagation();
       chosen.clear();
-      update();
+      excluded.clear();
+      selectAllMatching = false;
+      allMatchingFilters = null;
+      allMatchingTotal = 0;
+      renderResults();
     };
     update();
   }
@@ -6442,6 +6667,7 @@ export function createCRMController(model) {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
     currentListDetailReqId++;
+    currentListContactsReqId++;
     currentImportReportReqId++;
     invalidateCampaignRequests();
     currentMessageDetailReqId++;
@@ -6450,6 +6676,7 @@ export function createCRMController(model) {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
     currentListDetailReqId++;
+    currentListContactsReqId++;
     currentImportReportReqId++;
     invalidateCampaignRequests();
     currentMessageDetailReqId++;

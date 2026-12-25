@@ -139,7 +139,7 @@ model Usuario {
   campanhaVersoesCongeladas CampanhaVersao[]    @relation("CampanhaVersaoCongeladaPor")
   campanhaAgendasCriadas  CampanhaAgenda[]
   enviosSolicitados       Envio[]
-  tarefasOperacionais     TarefaOperacional[]
+  tarefasOperacionais     TarefaOperacional[] @relation("TarefaOperacionalResponsavel")
 
   @@index([criadoPorId], map: "usuarios_criado_por_idx")
   @@map("usuarios")
@@ -250,7 +250,7 @@ model Contato {
   importacaoLinhas        ImportacaoLinha[]
   campanhaDestinatarios   CampanhaDestinatario[]
   envios                  Envio[]
-  tarefasOperacionais     TarefaOperacional[]
+  tarefasOperacionais     TarefaOperacional[] @relation("TarefaOperacionalContato")
 
   @@index([responsavelId, dataCadastro], map: "contatos_responsavel_data_cadastro_idx")
   @@index([origemId, classificacao], map: "contatos_origem_classificacao_idx")
@@ -961,30 +961,28 @@ model EnvioWebhook {
   @@map("envio_webhooks")
 }
 
-// PB-067: tarefas operacionais consolidadas do pós-cadastro e da
-// cobrança/reengajamento. O índice parcial de pendências fica só na migration.
+// PB-067 (issue #91): tarefas operacionais consolidadas do pós-cadastro,
+// cobrança e reengajamento, com deduplicação por chave_origem.
 model TarefaOperacional {
   id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   criadoEm      DateTime  @default(now()) @map("criado_em") @db.Timestamptz(6)
   atualizadoEm  DateTime  @default(now()) @map("atualizado_em") @db.Timestamptz(6)
-  // Chave normalize lower(trim(chave_origem)) e é UNIQUE na migration.
   chaveOrigem   String    @unique(map: "tarefas_operacionais_chave_origem_unico") @map("chave_origem") @db.VarChar(200)
   // pos_cadastro | cobranca | reengajamento
-  tipo          String    @db.VarChar(20)
+  tipo          String    @db.VarChar(30)
   titulo        String    @db.VarChar(180)
+  descricao     String?   @db.VarChar(1000)
   responsavelId String    @map("responsavel_id") @db.Uuid
-  // Vínculo opcional com a central de contatos para alimentar a central do sino.
+  // Vínculo opcional com contatos; nem toda pendência operacional tem contato.
   contatoId     String?   @map("contato_id") @db.Uuid
-  // Compromisso diário: prazo é DATE, não timestamp.
-  prazo         DateTime  @db.Date
-  // pendente | concluida | cancelada
+  prazoEm       DateTime? @map("prazo_em") @db.Timestamptz(6)
+  // pendente | em_andamento | concluida | cancelada
   status        String    @default("pendente") @db.VarChar(20)
-  concluidoEm   DateTime? @map("concluido_em") @db.Timestamptz(6)
-  responsavel   Usuario   @relation(fields: [responsavelId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "tarefas_operacionais_responsavel_id_fkey")
-  contato       Contato?  @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "tarefas_operacionais_contato_id_fkey")
+  concluidaEm   DateTime? @map("concluida_em") @db.Timestamptz(6)
+  responsavel   Usuario   @relation("TarefaOperacionalResponsavel", fields: [responsavelId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "tarefas_operacionais_responsavel_id_fkey")
+  contato       Contato?  @relation("TarefaOperacionalContato", fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "tarefas_operacionais_contato_id_fkey")
 
-  @@index([responsavelId, status, prazo], map: "tarefas_operacionais_responsavel_status_prazo_idx")
-  @@index([contatoId, criadoEm(sort: Desc)], map: "tarefas_operacionais_contato_criado_em_idx")
-  @@index([tipo, status], map: "tarefas_operacionais_tipo_status_idx")
+  @@index([responsavelId, status, prazoEm], map: "tarefas_operacionais_responsavel_status_prazo_em_idx")
+  @@index([contatoId], map: "tarefas_operacionais_contato_id_idx")
   @@map("tarefas_operacionais")
 }

@@ -170,7 +170,7 @@ export async function bulkAddContactsToList(
   if (!list) {
     throw new ContactServiceError(404, "Lista de contatos não encontrada.", "LIST_NOT_FOUND");
   }
-  if (list.situacao === "arquivada") {
+  if (list.situacao !== "ativa") {
     throw new ContactServiceError(
       409,
       "Não é possível adicionar contatos a uma lista arquivada.",

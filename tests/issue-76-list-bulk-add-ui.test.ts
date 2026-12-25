@@ -387,6 +387,244 @@ describe("Issue #76 [PB-024]: UI de inclusão em lote integrada às listas persi
     assert.doesNotMatch(model.view.find("#modal")?.textContent || "", /Contato Tardio/);
   });
 
+  for (const scenario of [
+    {
+      label: "navigate()",
+      trigger: (model: ReturnType<typeof createViewState>) => {
+        model.dispatch(model.view.find('[data-action="nav"][data-id="dashboard"]'), "click");
+      },
+    },
+    {
+      label: "logout()",
+      trigger: (model: ReturnType<typeof createViewState>) => {
+        model.dispatch(model.view.find('[data-action="logout"]'), "click");
+      },
+    },
+    {
+      label: "#modal cancel (ESC)",
+      trigger: (model: ReturnType<typeof createViewState>) => {
+        model.dispatch(model.view.find("#modal"), "cancel");
+      },
+    },
+    {
+      label: "#modal close",
+      trigger: (model: ReturnType<typeof createViewState>) => {
+        model.dispatch(model.view.find("#modal"), "close");
+      },
+    },
+  ]) {
+    test(`descarta resposta tardia de /api/contacts após ${scenario.label} na modal de inclusão em lote`, async () => {
+      const listId = randomUUID();
+      let releaseContacts!: () => void;
+      const contactsGate = new Promise<void>((resolve) => {
+        releaseContacts = resolve;
+      });
+      const listObj = {
+        id: listId,
+        name: "Lista In-Flight",
+        category: "Campanhas",
+        description: "",
+        status: "ativa",
+        archivedAt: null,
+        createdAt: "2026-12-20T10:00:00.000Z",
+        updatedAt: "2026-12-20T10:00:00.000Z",
+        contactCount: 0,
+      };
+
+      (globalThis as any).fetch = async (input: string) => {
+        const url = String(input);
+        if (url.includes("/api/auth/session")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              user: {
+                id: randomUUID(),
+                name: "Marina Costa",
+                email: "marina@exemplo.com",
+                profile: "administrador",
+              },
+            }),
+          };
+        }
+        if (url.includes("/api/auth/logout")) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (url.includes("/api/users")) {
+          return { ok: true, status: 200, json: async () => ({ users: [] }) };
+        }
+        if (url.startsWith("/api/contacts?")) {
+          await contactsGate;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              contacts: [{ id: randomUUID(), name: "Contato Tardio", email: "tardio@luz.org", phone: "" }],
+              total: 1,
+              page: 1,
+              pageSize: 50,
+              totalPages: 1,
+            }),
+          };
+        }
+        if (url.includes(`/api/lists/${listId}/contacts`)) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              list: listObj,
+              members: [],
+              totalMembers: 0,
+              lastImport: null,
+            }),
+          };
+        }
+        if (url.includes("/api/lists")) {
+          return { ok: true, status: 200, json: async () => ({ lists: [listObj] }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      };
+
+      const model = createViewState(() => {});
+      models.push(model);
+      createCRMController(model);
+      await wait();
+
+      model.dispatch(model.view.find('[data-action="nav"][data-id="lists"]'), "click");
+      await wait();
+      model.dispatch(model.view.find(`[data-action="list-detail"][data-id="${listId}"]`), "click");
+      await wait();
+      model.dispatch(model.view.find(`[data-action="list-contacts"][data-id="${listId}"]`), "click");
+      await wait();
+
+      scenario.trigger(model);
+      await wait();
+
+      releaseContacts();
+      await wait();
+      assert.doesNotMatch(model.view.find("#modal")?.textContent || "", /Contato Tardio/);
+    });
+  }
+
+  test("descarta retorno tardio do submit em voo após fechar modal", async () => {
+    const listId = randomUUID();
+    const c1 = randomUUID();
+    let releaseBulk!: () => void;
+    const bulkGate = new Promise<void>((resolve) => {
+      releaseBulk = resolve;
+    });
+    let detailFetchesAfterOpen = 0;
+    let inSubmit = false;
+    const listObj = {
+      id: listId,
+      name: "Lista Submit In-Flight",
+      category: "Campanhas",
+      description: "",
+      status: "ativa",
+      archivedAt: null,
+      createdAt: "2026-12-20T10:00:00.000Z",
+      updatedAt: "2026-12-20T10:00:00.000Z",
+      contactCount: 0,
+    };
+
+    (globalThis as any).fetch = async (input: string, init?: any) => {
+      const url = String(input);
+      const method = init?.method || "GET";
+      if (url.includes("/api/auth/session")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            user: {
+              id: randomUUID(),
+              name: "Marina Costa",
+              email: "marina@exemplo.com",
+              profile: "administrador",
+            },
+          }),
+        };
+      }
+      if (url.includes("/api/users")) {
+        return { ok: true, status: 200, json: async () => ({ users: [] }) };
+      }
+      if (url.startsWith("/api/contacts?")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            contacts: [{ id: c1, name: "Ana Submit", email: "ana@luz.org", phone: "" }],
+            total: 1,
+            page: 1,
+            pageSize: 50,
+            totalPages: 1,
+          }),
+        };
+      }
+      if (url.endsWith(`/api/lists/${listId}/contacts/bulk`) && method === "POST") {
+        await bulkGate;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            listId,
+            requested: 1,
+            matched: 1,
+            added: 1,
+            alreadyLinked: 0,
+            correlationId: randomUUID(),
+          }),
+        };
+      }
+      if (url.includes(`/api/lists/${listId}/contacts`)) {
+        if (inSubmit) detailFetchesAfterOpen++;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            list: listObj,
+            members: [],
+            totalMembers: 0,
+            lastImport: null,
+          }),
+        };
+      }
+      if (url.includes("/api/lists")) {
+        return { ok: true, status: 200, json: async () => ({ lists: [listObj] }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+
+    const model = createViewState(() => {});
+    models.push(model);
+    createCRMController(model);
+    await wait();
+
+    model.dispatch(model.view.find('[data-action="nav"][data-id="lists"]'), "click");
+    await wait();
+    model.dispatch(model.view.find(`[data-action="list-detail"][data-id="${listId}"]`), "click");
+    await wait();
+    model.dispatch(model.view.find(`[data-action="list-contacts"][data-id="${listId}"]`), "click");
+    await wait();
+
+    const checkbox = model.view.find(`#list-results input[value="${c1}"]`);
+    checkbox.checked = true;
+    model.dispatch(checkbox, "change");
+    await wait();
+
+    inSubmit = true;
+    model.dispatch(model.view.find("#modal-form"), "submit");
+    await wait();
+
+    model.dispatch(model.view.find('#modal [data-action="close"]'), "click");
+    await wait();
+    assert.equal(model.view.find("#modal").open, false);
+
+    releaseBulk();
+    await wait();
+    assert.equal(model.view.find("#modal").open, false);
+    assert.equal(detailFetchesAfterOpen, 0);
+  });
+
   test("rota POST /api/lists/:id/contacts/bulk retorna 401 sem cookie e 503 sem DATABASE_URL", async () => {
     const listId = randomUUID();
     const prevUrl = process.env.DATABASE_URL;

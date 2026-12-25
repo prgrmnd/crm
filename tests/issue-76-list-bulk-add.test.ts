@@ -337,7 +337,7 @@ describe(
       assert.equal(payloadReplay.added, 1);
       assert.equal(payloadReplay.correlationId, payload1.correlationId);
 
-      // Mesma chave com payload diferente na mesma lista -> 409.
+      // Mesma chave com payload diferente na mesma lista -> 409 com x-correlation-id.
       const reqConflict = createRequest(
         `http://localhost/api/lists/${listA.id}/contacts/bulk`,
         { selection: { mode: "explicit", contactIds: [c2.id] } },
@@ -346,6 +346,18 @@ describe(
       );
       const resConflict = await POST(reqConflict, { params: Promise.resolve({ id: listA.id }) });
       assert.equal(resConflict.status, 409);
+      assert.equal(STRICT_UUID_REGEX.test(resConflict.headers.get("x-correlation-id") || ""), true);
+
+      // Idempotency-Key inválida -> 400 com x-correlation-id.
+      const reqInvalidKey = createRequest(
+        `http://localhost/api/lists/${listA.id}/contacts/bulk`,
+        bodyA,
+        sessionToken,
+        { "idempotency-key": "   " },
+      );
+      const resInvalidKey = await POST(reqInvalidKey, { params: Promise.resolve({ id: listA.id }) });
+      assert.equal(resInvalidKey.status, 400);
+      assert.equal(STRICT_UUID_REGEX.test(resInvalidKey.headers.get("x-correlation-id") || ""), true);
 
       // Mesma chave em outra lista -> escopo isolado por listId, executa normalmente (200).
       const reqOtherList = createRequest(
@@ -681,6 +693,65 @@ describe(
       );
       const res = await POST(req, { params: Promise.resolve({ id: list.id }) });
       assert.equal(res.status, 400);
+    });
+
+    test("descarta UUID de contato inexistente em explicit (requested > matched)", async () => {
+      const prisma = getPrismaClient();
+      const list = await seedList("Lista UUID Inexistente #76");
+      const c1 = await seedContact({ nome: "Contato Existente" });
+      const missingContactId = randomUUID();
+
+      const res = await POST(
+        createRequest(
+          `http://localhost/api/lists/${list.id}/contacts/bulk`,
+          { selection: { mode: "explicit", contactIds: [c1.id, missingContactId] } },
+          sessionToken,
+        ),
+        { params: Promise.resolve({ id: list.id }) },
+      );
+      assert.equal(res.status, 200);
+      const payload = await res.json();
+      assert.equal(payload.requested, 2);
+      assert.equal(payload.matched, 1);
+      assert.equal(payload.added, 1);
+      assert.equal(payload.alreadyLinked, 0);
+
+      const links = await prisma.listaContatoVinculo.findMany({ where: { listaId: list.id } });
+      assert.deepEqual(
+        links.map((l) => l.contatoId),
+        [c1.id],
+      );
+    });
+
+    test("retorna HTTP 400 quando contactIds ou excludedContactIds excedem 1000 itens", async () => {
+      const list = await seedList("Lista Limite Lote #76");
+      const overLimitIds = Array.from({ length: 1001 }, () => randomUUID());
+
+      const resExplicit = await POST(
+        createRequest(
+          `http://localhost/api/lists/${list.id}/contacts/bulk`,
+          { selection: { mode: "explicit", contactIds: overLimitIds } },
+          sessionToken,
+        ),
+        { params: Promise.resolve({ id: list.id }) },
+      );
+      assert.equal(resExplicit.status, 400);
+
+      const resExcluded = await POST(
+        createRequest(
+          `http://localhost/api/lists/${list.id}/contacts/bulk`,
+          {
+            selection: {
+              mode: "all_matching",
+              filters: {},
+              excludedContactIds: overLimitIds,
+            },
+          },
+          sessionToken,
+        ),
+        { params: Promise.resolve({ id: list.id }) },
+      );
+      assert.equal(resExcluded.status, 400);
     });
   },
 );

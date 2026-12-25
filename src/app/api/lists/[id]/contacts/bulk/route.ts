@@ -69,7 +69,7 @@ export async function POST(
   const prisma = getPrismaClient();
 
   try {
-    return await withIdempotency(
+    const response = await withIdempotency(
       request,
       {
         userId: authenticatedUser.id,
@@ -95,6 +95,10 @@ export async function POST(
       },
       prisma,
     );
+    if (!response.headers.get("x-correlation-id")) {
+      response.headers.set("x-correlation-id", correlationId);
+    }
+    return response;
   } catch (error) {
     if (error instanceof ContactServiceError) {
       return NextResponse.json(

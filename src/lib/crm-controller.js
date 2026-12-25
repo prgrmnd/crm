@@ -1004,6 +1004,7 @@ export function createCRMController(model) {
     if (next === "automations") next = "emails";
     if (["dashboard", "reports", "users", "audit"].includes(next)) admin();
     currentImportReportReqId++;
+    currentListContactsReqId++;
     if (page !== next) selectedContacts.clear();
     page = next;
     filters = {
@@ -4589,6 +4590,7 @@ export function createCRMController(model) {
           submitIdempotencyKey = generateIdempotencyKey();
         }
 
+        const reqId = ++currentListContactsReqId;
         const response = await fetch(`/api/lists/${encodeURIComponent(id)}/contacts/bulk`, {
           method: "POST",
           headers: {
@@ -4597,16 +4599,17 @@ export function createCRMController(model) {
           },
           body: payloadKey,
         });
+        if (!user || reqId !== currentListContactsReqId || !$("#modal").open) return;
         if (response.status === 401) {
           closeModal();
           logout("Sua sessão expirou. Entre novamente.");
           return;
         }
         const result = await response.json().catch(() => ({}));
+        if (!user || reqId !== currentListContactsReqId || !$("#modal").open) return;
         if (!response.ok) {
           throw Error(result?.error || "Não foi possível incluir os contatos na lista.");
         }
-        if (!user) return;
         const n = Number(result?.added ?? 0);
         const already = Number(result?.alreadyLinked ?? 0);
 

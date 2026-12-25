@@ -75,6 +75,10 @@ export interface ContactEmailDb {
   eventoAuditoria: {
     create(args: { data: Prisma.EventoAuditoriaUncheckedCreateInput }): Promise<unknown>;
   };
+  $queryRaw?: <T = unknown>(
+    query: TemplateStringsArray,
+    ...values: unknown[]
+  ) => Promise<T>;
   $transaction?: <T>(fn: (tx: Omit<ContactEmailDb, "$transaction">) => Promise<T>) => Promise<T>;
 }
 
@@ -166,6 +170,7 @@ export function buildIndividualContactEmail(input: {
   body: string;
   contactId: string;
   correlationId: string;
+  idempotencyKey?: string;
 }): EmailMessage {
   const safeName = escapeHtml(input.recipientName?.trim() || "Olá");
   const safeSubject = escapeHtml(input.subject);
@@ -197,13 +202,118 @@ export function buildIndividualContactEmail(input: {
     subject: input.subject,
     text: input.body,
     html,
-    idempotencyKey: `manual:${input.contactId}:${input.correlationId}`.slice(0, 200),
+    idempotencyKey: (
+      input.idempotencyKey ||
+      `manual:${input.contactId}:${input.correlationId}`
+    ).slice(0, 200),
     correlationId: input.correlationId,
     tags: {
       flow: "manual_contact_email",
       contactId: input.contactId,
     },
   };
+}
+
+/**
+ * Valida contato e opt-out em transação usando FOR SHARE na mesma ordem de locks
+ * de `respostas_aplicar_descadastro` (contatos -> preferencias_comunicacao) e
+ * `clock_timestamp()` do PostgreSQL para evitar TOCTOU e deadlocks.
+ */
+async function validateAndLockRecipient(
+  tx: Omit<ContactEmailDb, "$transaction">,
+  contactId: string,
+): Promise<{
+  contact: { id: string; nome: string; email: string | null };
+  normalizedEmail: string;
+}> {
+  let contact: { id: string; nome: string; email: string | null } | null = null;
+  let activePreference: { id: string; situacao: string } | null = null;
+
+  if (typeof tx.$queryRaw === "function") {
+    const contacts = await tx.$queryRaw<
+      Array<{ id: string; nome: string; email: string | null }>
+    >`SELECT id, nome, email
+        FROM contatos
+       WHERE id = ${contactId}::uuid
+         AND excluido_em IS NULL
+       FOR SHARE`;
+    contact = contacts[0] ?? null;
+
+    if (!contact) {
+      throw new ContactEmailError(
+        404,
+        "Contato não encontrado.",
+        "CONTACT_NOT_FOUND",
+      );
+    }
+
+    const preferences = await tx.$queryRaw<
+      Array<{ id: string; situacao: string }>
+    >`SELECT id, situacao
+        FROM preferencias_comunicacao
+       WHERE contato_id = ${contact.id}::uuid
+         AND canal = 'email'
+         AND vigente_desde <= clock_timestamp()
+         AND (vigente_ate IS NULL OR vigente_ate > clock_timestamp())
+       ORDER BY vigente_desde DESC, criado_em DESC
+       LIMIT 1
+       FOR SHARE`;
+    activePreference = preferences[0] ?? null;
+  } else {
+    contact = await tx.contato.findFirst({
+      where: { id: contactId, excluidoEm: null },
+      select: { id: true, nome: true, email: true },
+    });
+
+    if (!contact) {
+      throw new ContactEmailError(
+        404,
+        "Contato não encontrado.",
+        "CONTACT_NOT_FOUND",
+      );
+    }
+
+    const now = new Date();
+    activePreference = await tx.preferenciaComunicacao.findFirst({
+      where: {
+        contatoId: contact.id,
+        canal: "email",
+        vigenteDesde: { lte: now },
+        OR: [{ vigenteAte: null }, { vigenteAte: { gt: now } }],
+      },
+      orderBy: [{ vigenteDesde: "desc" }, { criadoEm: "desc" }],
+      select: { id: true, situacao: true },
+    });
+  }
+
+  if (!contact.email?.trim()) {
+    throw new ContactEmailError(
+      422,
+      "Este contato não possui e-mail cadastrado.",
+      "CONTACT_EMAIL_MISSING",
+    );
+  }
+
+  let normalizedEmail: string;
+  try {
+    normalizedEmail = extractAddress(contact.email);
+  } catch {
+    throw new ContactEmailError(
+      422,
+      "O e-mail cadastrado neste contato é inválido.",
+      "CONTACT_EMAIL_INVALID",
+    );
+  }
+
+  if (activePreference?.situacao === "descadastrado") {
+    throw new ContactEmailError(
+      409,
+      "Envio recusado: contato descadastrado (opt-out ativo) para e-mail.",
+      "CONTACT_OPT_OUT",
+    );
+  }
+
+  return { contact, normalizedEmail };
 }
 
 /**
@@ -231,58 +341,39 @@ export async function sendIndividualContactEmail(input: {
 
   const { assunto, mensagem } = normalizeIndividualEmailInput(input.payload);
 
-  const contact = await input.db.contato.findFirst({
-    where: { id: input.contactId, excluidoEm: null },
-    select: { id: true, nome: true, email: true },
-  });
-  if (!contact) {
-    throw new ContactEmailError(
-      404,
-      "Contato não encontrado.",
-      "CONTACT_NOT_FOUND",
-    );
+  const runValidation = (tx: Omit<ContactEmailDb, "$transaction">) =>
+    validateAndLockRecipient(tx, input.contactId);
+
+  const { contact, normalizedEmail } =
+    typeof input.db.$transaction === "function"
+      ? await input.db.$transaction(runValidation)
+      : await runValidation(input.db);
+
+  let provider: EmailProvider;
+  if (input.provider) {
+    provider = input.provider;
+  } else {
+    try {
+      provider = getEmailProvider();
+    } catch (error) {
+      const safeCode =
+        error instanceof EmailProviderError && error.code
+          ? error.code
+          : "EMAIL_CONFIG_INVALID";
+      throw new ContactEmailError(
+        502,
+        "Não foi possível enviar o e-mail: configuração do provedor de e-mail inválida ou indisponível.",
+        safeCode,
+      );
+    }
   }
 
-  if (!contact.email?.trim()) {
-    throw new ContactEmailError(
-      422,
-      "Este contato não possui e-mail cadastrado.",
-      "CONTACT_EMAIL_MISSING",
-    );
-  }
+  const hubIdempotencyKey = (
+    input.idempotencyKey
+      ? `manual:${contact.id}:${input.idempotencyKey}`
+      : `manual:${contact.id}:${input.correlationId}`
+  ).slice(0, 200);
 
-  let normalizedEmail: string;
-  try {
-    normalizedEmail = extractAddress(contact.email);
-  } catch {
-    throw new ContactEmailError(
-      422,
-      "O e-mail cadastrado neste contato é inválido.",
-      "CONTACT_EMAIL_INVALID",
-    );
-  }
-
-  const now = new Date();
-  const activePreference = await input.db.preferenciaComunicacao.findFirst({
-    where: {
-      contatoId: contact.id,
-      canal: "email",
-      vigenteDesde: { lte: now },
-      OR: [{ vigenteAte: null }, { vigenteAte: { gt: now } }],
-    },
-    orderBy: [{ vigenteDesde: "desc" }, { criadoEm: "desc" }],
-    select: { id: true, situacao: true },
-  });
-
-  if (activePreference?.situacao === "descadastrado") {
-    throw new ContactEmailError(
-      409,
-      "Envio recusado: contato descadastrado (opt-out ativo) para e-mail.",
-      "CONTACT_OPT_OUT",
-    );
-  }
-
-  const provider = input.provider ?? getEmailProvider();
   const emailMessage = buildIndividualContactEmail({
     recipientEmail: normalizedEmail,
     recipientName: contact.nome,
@@ -290,17 +381,12 @@ export async function sendIndividualContactEmail(input: {
     body: mensagem,
     contactId: contact.id,
     correlationId: input.correlationId,
+    idempotencyKey: hubIdempotencyKey,
   });
 
   const contentDigest = createHash("sha256")
     .update(`${assunto}\n${mensagem}`)
     .digest("hex");
-
-  const hubIdempotencyKey = (
-    input.idempotencyKey
-      ? `manual:${contact.id}:${input.idempotencyKey}`
-      : `manual:${contact.id}:${input.correlationId}`
-  ).slice(0, 200);
 
   const startedAt = Date.now();
   let sent: EmailSendResult | undefined;

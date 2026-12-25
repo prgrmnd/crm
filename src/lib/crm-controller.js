@@ -309,6 +309,8 @@ export function createCRMController(model) {
     activeProfileContact = null,
     serverContactCache = new Map(),
     currentContactsReqId = 0,
+    currentProfileReqId = 0,
+    currentContactEmailReqId = 0,
     currentAdherenceReqId = 0,
     currentSuspensionReqId = 0,
     lastContactsRequestKey = "",
@@ -930,6 +932,8 @@ export function createCRMController(model) {
     contactsLoading = false;
     contactsError = null;
     currentContactsReqId++;
+    currentProfileReqId++;
+    currentContactEmailReqId++;
     currentAdherenceReqId++;
     currentSuspensionReqId++;
     lastContactsRequestKey = "";
@@ -1023,6 +1027,8 @@ export function createCRMController(model) {
     contactsLoading = false;
     contactsError = null;
     currentContactsReqId++;
+    currentProfileReqId++;
+    currentContactEmailReqId++;
     currentAdherenceReqId++;
     currentSuspensionReqId++;
     currentMessageHistoryReqId++;
@@ -2946,6 +2952,8 @@ export function createCRMController(model) {
   function closeModal() {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
+    currentProfileReqId++;
+    currentContactEmailReqId++;
     currentListDetailReqId++;
     currentImportReportReqId++;
     currentMessageDetailReqId++;
@@ -3326,14 +3334,17 @@ export function createCRMController(model) {
       (isContactsListingPage() || isUuid(id) || serverContactCache.has(id));
 
     if (shouldUseApi) {
+      const reqId = ++currentProfileReqId;
       try {
         const res = await fetch(`/api/contacts/${id}`, { cache: "no-store" });
+        if (!user || reqId !== currentProfileReqId) return;
         if (res.status === 401) {
           logout("Sua sessão expirou. Entre novamente.");
           return;
         }
         if (res.ok) {
           const data = await res.json();
+          if (!user || reqId !== currentProfileReqId) return;
           if (data.contact) {
             activeProfileContact = data.contact;
             serverContactCache.set(data.contact.id, data.contact);
@@ -3341,27 +3352,26 @@ export function createCRMController(model) {
             return;
           }
         }
-        if (res.status === 404) {
+        const errData = await res.json().catch(() => ({}));
+        if (!user || reqId !== currentProfileReqId) return;
+        if (res.status === 503 && errData.code === "DATABASE_NOT_CONFIGURED") {
           const fallback = findContactById(id);
-          if (fallback && !isUuid(id)) {
+          if (fallback) {
             renderProfileModal(fallback);
             return;
           }
-          toast("Contato não encontrado.", "error");
+        }
+        if (res.status === 404) {
+          toast(errData.error || "Contato não encontrado.", "error");
           return;
         }
-        const errData = await res.json().catch(() => ({}));
         toast(
           errData.error || "Não foi possível carregar a ficha do contato.",
           "error",
         );
         return;
       } catch (err) {
-        const fallback = findContactById(id);
-        if (fallback) {
-          renderProfileModal(fallback);
-          return;
-        }
+        if (!user || reqId !== currentProfileReqId) return;
         toast(
           err.message || "Não foi possível carregar a ficha do contato.",
           "error",
@@ -3806,6 +3816,7 @@ export function createCRMController(model) {
         }
 
         if (onServer) {
+          const reqId = ++currentContactEmailReqId;
           const payloadObj = { assunto: subject, mensagem: body };
           const serialized = JSON.stringify(payloadObj);
           if (!idempotencyKey || serialized !== lastPayload) {
@@ -3821,14 +3832,42 @@ export function createCRMController(model) {
             },
             body: serialized,
           });
+          if (!user || reqId !== currentContactEmailReqId) return;
           if (response.status === 401) {
             logout("Sua sessão expirou. Entre novamente.");
             return;
           }
           const result = await response.json().catch(() => ({}));
+          if (!user || reqId !== currentContactEmailReqId) return;
+          if (
+            response.status === 503 &&
+            result.code === "DATABASE_NOT_CONFIGURED"
+          ) {
+            activeUser();
+            if (!state.contacts.some((item) => item.id === c.id)) {
+              state.contacts.push({
+                ...c,
+                history: Array.isArray(c.history) ? [...c.history] : [],
+                payments: Array.isArray(c.payments) ? [...c.payments] : [],
+              });
+            }
+            D.send(state, user, [id], subject, body);
+            save();
+            closeModal();
+            render();
+            await profile(id);
+            toast("E-mail individual registrado na linha do tempo.");
+            return;
+          }
           if (!response.ok) {
             if (response.status === 409 && result.code === "CONTACT_OPT_OUT") {
               await profile(id);
+              toast(
+                result.error ||
+                  "Envio recusado: contato descadastrado (opt-out ativo) para e-mail.",
+                "error",
+              );
+              return;
             }
             throw Error(result.error || "Não foi possível enviar o e-mail.");
           }
@@ -6210,6 +6249,8 @@ export function createCRMController(model) {
   $("#modal").on("cancel", () => {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
+    currentProfileReqId++;
+    currentContactEmailReqId++;
     currentListDetailReqId++;
     currentImportReportReqId++;
     currentMessageDetailReqId++;
@@ -6217,6 +6258,8 @@ export function createCRMController(model) {
   $("#modal").on("close", () => {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
+    currentProfileReqId++;
+    currentContactEmailReqId++;
     currentListDetailReqId++;
     currentImportReportReqId++;
     currentMessageDetailReqId++;

@@ -138,6 +138,7 @@ export interface CampaignDetail {
   createdById: string;
   createdByName: string;
   previewId: string | null;
+  versionId: string | null;
   subject: string;
   body: string;
   status: string;
@@ -525,6 +526,11 @@ export async function getCampaignById(
     include: {
       lista: { select: { id: true, nome: true } },
       criadaPor: { select: { id: true, nome: true } },
+      versoes: {
+        orderBy: { numeroVersao: "desc" },
+        take: 1,
+        select: { id: true, numeroVersao: true, status: true },
+      },
       destinatarios: {
         orderBy: [{ nomeSnapshot: "asc" }, { contatoId: "asc" }],
       },
@@ -540,6 +546,7 @@ export async function getCampaignById(
     createdById: campaign.criadaPor.id,
     createdByName: campaign.criadaPor.nome,
     previewId: campaign.previaId,
+    versionId: campaign.versoes[0]?.id ?? null,
     subject: campaign.assunto,
     body: campaign.corpo,
     status: campaign.status,

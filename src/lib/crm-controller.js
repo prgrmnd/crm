@@ -312,6 +312,7 @@ export function createCRMController(model) {
     schedulesError = null,
     scheduleFilters = { status: "", type: "" },
     currentSchedulesReqId = 0,
+    currentScheduleContextId = 0,
     pendingScheduleActions = new Set(),
     messageHistoryError = null,
     currentMessageHistoryReqId = 0,
@@ -715,6 +716,7 @@ export function createCRMController(model) {
   async function runScheduleAction(id, action, reason) {
     const item = serverScheduleById(id);
     if (!item?.schedule || pendingScheduleActions.has(id)) return false;
+    const contextId = currentScheduleContextId;
     pendingScheduleActions.add(id);
     try {
       const res = await fetch(`/api/campaigns/schedules/${id}`, {
@@ -729,7 +731,9 @@ export function createCRMController(model) {
           ...(reason ? { reason } : {}),
         }),
       });
+      if (contextId !== currentScheduleContextId) return false;
       const data = await res.json().catch(() => ({}));
+      if (contextId !== currentScheduleContextId) return false;
       if (res.status === 401) {
         logout("Sua sessão expirou. Entre novamente.");
         return false;
@@ -750,6 +754,7 @@ export function createCRMController(model) {
       await fetchServerSchedules();
       return true;
     } catch (err) {
+      if (contextId !== currentScheduleContextId) return false;
       toast(err.message || "Não foi possível atualizar o envio.", "error");
       return false;
     } finally {
@@ -1338,6 +1343,7 @@ export function createCRMController(model) {
     schedulesError = null;
     scheduleFilters = { status: "", type: "" };
     currentSchedulesReqId++;
+    currentScheduleContextId++;
     pendingScheduleActions.clear();
     currentMessageDetailReqId++;
     currentOccurrenceAuditReqId++;
@@ -1415,6 +1421,7 @@ export function createCRMController(model) {
     currentMessageHistoryReqId++;
     currentMessageDetailReqId++;
     currentSchedulesReqId++;
+    currentScheduleContextId++;
     currentOccurrenceAuditReqId++;
     invalidateCampaignRequests();
     lastContactsRequestKey = "";
@@ -1866,11 +1873,11 @@ export function createCRMController(model) {
   function serverScheduleNext(item) {
     const s = item.schedule;
     if (!s) return "—";
-    if (s.nextRunAt) return time(s.nextRunAt);
+    if (s.nextRunAt) return esc(time(s.nextRunAt));
     if (s.status === "pausada" && s.pausedAt)
-      return `<span class="muted">Pausado em ${time(s.pausedAt)}</span>`;
+      return `<span class="muted">Pausado em ${esc(time(s.pausedAt))}</span>`;
     if (s.status === "cancelada" && s.cancelledAt)
-      return `<span class="muted">Cancelado em ${time(s.cancelledAt)}</span>`;
+      return `<span class="muted">Cancelado em ${esc(time(s.cancelledAt))}</span>`;
     return "—";
   }
   function serverSchedulesHTML() {
@@ -1888,10 +1895,12 @@ export function createCRMController(model) {
           ? scheduleStatusLabels[st] || st
           : item.campaignStatus;
         const tone = st === "ativa" ? "" : st === "inativa" ? "gold" : "gray";
-        const actions = item.actions
+        const recipients = Number(item.recipients) || 0;
+        const actions = (Array.isArray(item.actions) ? item.actions : [])
+          .filter((a) => Object.prototype.hasOwnProperty.call(label, a))
           .map((a) => button(label[a], "schedule-" + a, item.id, style[a]))
           .join("");
-        return `<tr><td><strong>${esc(item.subject)}</strong><small class="automation-meta">${esc(serverScheduleTiming(item))}${item.listName ? " · Lista " + esc(item.listName) : ""}</small></td><td>${item.recipients} ${item.recipients === 1 ? "destinatário" : "destinatários"}</td><td>${serverScheduleNext(item)}</td><td>${badge(statusText, tone)}</td><td><div class="email-row-actions">${actions || '<span class="muted">—</span>'}</div></td></tr>`;
+        return `<tr><td><strong>${esc(item.subject)}</strong><small class="automation-meta">${esc(serverScheduleTiming(item))}${item.listName ? " · Lista " + esc(item.listName) : ""}</small></td><td>${recipients} ${recipients === 1 ? "destinatário" : "destinatários"}</td><td>${serverScheduleNext(item)}</td><td>${badge(statusText, tone)}</td><td><div class="email-row-actions">${actions || '<span class="muted">—</span>'}</div></td></tr>`;
       })
       .join("");
     return `<div class="filters"><div class="search">${icon("search")}<input id="search" type="search" aria-label="Buscar envios" placeholder="Buscar pelo assunto…" value="${esc(filters.q)}"></div>${select("scheduleStatus", Object.entries(scheduleStatusLabels), scheduleFilters.status, "Todas as situações")}${select(
@@ -6034,6 +6043,8 @@ export function createCRMController(model) {
         save();
 
         render();
+        if (page === "emails" && emailTab === "messages" && serverSchedules !== null)
+          fetchServerSchedules();
         toast(`${preview.eligibleCount} destinatário(s) congelado(s) nesta campanha.`);
         await campaignDetail(campaignId);
       } catch (err) {
@@ -6674,6 +6685,7 @@ export function createCRMController(model) {
           currentMessageHistoryReqId++;
           currentMessageDetailReqId++;
           currentSchedulesReqId++;
+          currentScheduleContextId++;
           currentOccurrenceAuditReqId++;
           if (emailTab === "history") {
             messageHistoryPagination.page = 1;

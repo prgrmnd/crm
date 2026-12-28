@@ -304,38 +304,65 @@ testWithDatabase('[PB-027] gestão de envios e recorrências', async (client, t)
 
   await t.test('rotas: sessão, validação, permissão, concorrência e idempotência', async () => {
     const f = await fixture();
-    const req = (url, { method = 'GET', body, token = actor.token, key } = {}) => {
+    const req = (url, { method = 'GET', body, token = actor.token, key, corr } = {}) => {
       const headers = {};
       if (token) headers.cookie = `${SESSION_COOKIE}=${token}`;
       if (key) headers['idempotency-key'] = key;
-      if (body) headers['content-type'] = 'application/json';
+      if (corr) headers['x-correlation-id'] = corr;
+      if (body !== undefined) headers['content-type'] = 'application/json';
       return new NextRequest('http://localhost' + url, {
         method,
         headers,
-        body: body ? JSON.stringify(body) : undefined,
+        body: body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined,
       });
     };
     const post = async (id, body, opts = {}) => {
       const res = await member.POST(req('/api/campaigns/schedules/' + id, { method: 'POST', body, ...opts }), {
         params: Promise.resolve({ id }),
       });
-      return { status: res.status, data: await res.json() };
+      return { status: res.status, headers: res.headers, data: await res.json() };
     };
 
-    const list = await collection.GET(req('/api/campaigns/schedules?status=ativa&q=' + encodeURIComponent(f.subject)));
+    const listCorr = randomUUID();
+    const list = await collection.GET(
+      req('/api/campaigns/schedules?status=ativa&q=' + encodeURIComponent(f.subject), { corr: listCorr }),
+    );
     assert.equal(list.status, 200);
+    assert.equal(list.headers.get('x-correlation-id'), listCorr);
     assert.deepEqual(
       (await list.json()).items.map((i) => i.id),
       [f.campaignId],
     );
-    const badFilter = await collection.GET(req('/api/campaigns/schedules?status=qualquer'));
+    const badFilterCorr = randomUUID();
+    const badFilter = await collection.GET(req('/api/campaigns/schedules?status=qualquer', { corr: badFilterCorr }));
     assert.equal(badFilter.status, 400);
+    assert.equal(badFilter.headers.get('x-correlation-id'), badFilterCorr);
     assert.equal((await badFilter.json()).code, 'INVALID_STATUS');
-    assert.equal((await collection.GET(req('/api/campaigns/schedules', { token: null }))).status, 401);
+    const unauthGetCorr = randomUUID();
+    const unauthGet = await collection.GET(req('/api/campaigns/schedules', { token: null, corr: unauthGetCorr }));
+    assert.equal(unauthGet.status, 401);
+    assert.equal(unauthGet.headers.get('x-correlation-id'), unauthGetCorr);
 
-    assert.equal((await post(f.campaignId, { action: 'pause', agendaId: f.agendaId }, { token: null })).status, 401);
-    let r = await post('nao-e-uuid', { action: 'pause', agendaId: f.agendaId });
+    const unauthPostCorr = randomUUID();
+    const unauthPost = await post(f.campaignId, { action: 'pause', agendaId: f.agendaId }, { token: null, corr: unauthPostCorr });
+    assert.equal(unauthPost.status, 401);
+    assert.equal(unauthPost.headers.get('x-correlation-id'), unauthPostCorr);
+
+    const invalidIdCorr = randomUUID();
+    let r = await post('nao-e-uuid', { action: 'pause', agendaId: f.agendaId }, { corr: invalidIdCorr });
     assert.deepEqual([r.status, r.data.code], [400, 'INVALID_CAMPAIGN_ID']);
+    assert.equal(r.headers.get('x-correlation-id'), invalidIdCorr);
+
+    const invalidJsonCorr = randomUUID();
+    r = await post(f.campaignId, '{invalido', { corr: invalidJsonCorr });
+    assert.equal(r.status, 400);
+    assert.equal(r.headers.get('x-correlation-id'), invalidJsonCorr);
+
+    const badKeyCorr = randomUUID();
+    r = await post(f.campaignId, { action: 'pause', agendaId: f.agendaId }, { key: 'nao-e-uuid', corr: badKeyCorr });
+    assert.equal(r.status, 400);
+    assert.equal(r.headers.get('x-correlation-id'), badKeyCorr);
+
     r = await post(f.campaignId, { action: 'apagar', agendaId: f.agendaId });
     assert.deepEqual([r.status, r.data.code], [400, 'INVALID_ACTION']);
     r = await post(f.campaignId, { action: 'pause', agendaId: 'x' });
@@ -354,6 +381,10 @@ testWithDatabase('[PB-027] gestão de envios e recorrências', async (client, t)
     const replay = await post(f.campaignId, { action: 'pause', agendaId: f.agendaId }, { key });
     assert.equal(replay.status, 200);
     assert.deepEqual(replay.data, first.data);
+    const conflictKeyCorr = randomUUID();
+    const conflictKey = await post(f.campaignId, { action: 'cancel', agendaId: f.agendaId }, { key, corr: conflictKeyCorr });
+    assert.equal(conflictKey.status, 409);
+    assert.equal(conflictKey.headers.get('x-correlation-id'), conflictKeyCorr);
     r = await post(f.campaignId, { action: 'pause', agendaId: f.agendaId });
     assert.deepEqual([r.status, r.data.code], [409, 'INVALID_TRANSITION']);
 

@@ -73,7 +73,11 @@ export function availableActions(
     return ["pause", "cancel"];
   if (agendaStatus === "pausada" && campaignStatus === "pausada")
     return ["resume", "cancel"];
-  if (agendaStatus === "inativa") return ["cancel"];
+  if (
+    agendaStatus === "inativa" &&
+    !["cancelada", "concluida"].includes(campaignStatus)
+  )
+    return ["cancel"];
   return [];
 }
 
@@ -245,7 +249,12 @@ export async function listScheduledSends(
  * auditável e a ocorrência é finalizada. O lock da campanha (mesma ordem do
  * worker da PB-031) garante que nenhum disparo esteja dentro da transação.
  */
-async function closeOpenOccurrences(tx: Tx, agendaId: string, reason: string) {
+async function closeOpenOccurrences(
+  tx: Tx,
+  agendaId: string,
+  reason: string,
+  now: Date = new Date(),
+) {
   const open = await tx.campanhaOcorrencia.findMany({
     where: { agendaId, status: { in: ["agendada", "processando"] } },
     orderBy: [{ agendadaPara: "asc" }, { id: "asc" }],
@@ -263,7 +272,6 @@ async function closeOpenOccurrences(tx: Tx, agendaId: string, reason: string) {
       where: { ocorrenciaId: o.id, estado: "pendente" },
       orderBy: { id: "asc" },
     });
-    const now = new Date();
     for (const e of pending) {
       await tx.envioTentativa.create({
         data: {
@@ -393,7 +401,7 @@ export async function changeSchedule(
 
   if (action === "pause") {
     // A coleta (PB-031) exige campanha e agenda ativas: a pausa vale na hora.
-    interruptedSends = await closeOpenOccurrences(tx, a.id, INTERRUPTED);
+    interruptedSends = await closeOpenOccurrences(tx, a.id, INTERRUPTED, now);
     campaignStatus = "pausada";
     agenda = await tx.campanhaAgenda.update({
       where: { id: a.id },
@@ -407,14 +415,14 @@ export async function changeSchedule(
         "INVALID_TRANSITION",
       );
     const next = nextRunAfterResume(a, now);
-    await closeOpenOccurrences(tx, a.id, INTERRUPTED);
+    await closeOpenOccurrences(tx, a.id, INTERRUPTED, now);
     campaignStatus = "ativa";
     agenda = await tx.campanhaAgenda.update({
       where: { id: a.id },
       data: { status: "ativa", pausadaEm: null, proximaExecucaoEm: next },
     });
   } else {
-    interruptedSends = await closeOpenOccurrences(tx, a.id, CANCELLED);
+    interruptedSends = await closeOpenOccurrences(tx, a.id, CANCELLED, now);
     campaignStatus = "cancelada";
     agenda = await tx.campanhaAgenda.update({
       where: { id: a.id },

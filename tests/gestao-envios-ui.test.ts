@@ -1,9 +1,160 @@
 import { test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { NextRequest } from "next/server";
+import { GET as listSchedulesRoute } from "../src/app/api/campaigns/schedules/route.ts";
+import { POST as changeScheduleRoute } from "../src/app/api/campaigns/schedules/[id]/route.ts";
+import {
+  availableActions,
+  nextRunAfterResume,
+  ScheduleServiceError,
+} from "../src/lib/campaign-schedule-service.ts";
+import { SESSION_COOKIE } from "../src/lib/auth-service.ts";
+import { STRICT_UUID_REGEX } from "../src/lib/contact-service.ts";
 import { createViewState } from "../src/lib/view-state.js";
 import { createCRMController } from "../src/lib/crm-controller.js";
 import D from "./fixtures/seed.cjs";
+
+describe("Issue #79 [PB-027]: rotas (401 -> 503 DATABASE_NOT_CONFIGURED, x-correlation-id) e domínio", () => {
+  test("GET e POST aplicam ordem estrita 401 -> 503 DATABASE_NOT_CONFIGURED e anexam x-correlation-id", async () => {
+    const previousDatabaseUrl = process.env.DATABASE_URL;
+    delete process.env.DATABASE_URL;
+    try {
+      const corrGet401 = randomUUID();
+      const getUnauth = await listSchedulesRoute(
+        new NextRequest("http://localhost/api/campaigns/schedules", {
+          method: "GET",
+          headers: { "x-correlation-id": corrGet401 },
+        }),
+      );
+      assert.equal(getUnauth.status, 401);
+      assert.equal(getUnauth.headers.get("x-correlation-id"), corrGet401);
+
+      const getAutoCorr = await listSchedulesRoute(
+        new NextRequest("http://localhost/api/campaigns/schedules", {
+          method: "GET",
+        }),
+      );
+      assert.equal(getAutoCorr.status, 401);
+      assert.match(
+        getAutoCorr.headers.get("x-correlation-id") ?? "",
+        STRICT_UUID_REGEX,
+      );
+
+      const fakeToken = randomBytes(32).toString("base64url");
+      const corrGet503 = randomUUID();
+      const getNoDb = await listSchedulesRoute(
+        new NextRequest("http://localhost/api/campaigns/schedules", {
+          method: "GET",
+          headers: {
+            cookie: `${SESSION_COOKIE}=${fakeToken}`,
+            "x-correlation-id": corrGet503,
+          },
+        }),
+      );
+      assert.equal(getNoDb.status, 503);
+      assert.equal(getNoDb.headers.get("x-correlation-id"), corrGet503);
+      assert.equal((await getNoDb.json()).code, "DATABASE_NOT_CONFIGURED");
+
+      const campaignId = randomUUID();
+      const corrPost401 = randomUUID();
+      const postUnauth = await changeScheduleRoute(
+        new NextRequest(
+          `http://localhost/api/campaigns/schedules/${campaignId}`,
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-correlation-id": corrPost401,
+            },
+            body: JSON.stringify({ action: "pause", agendaId: randomUUID() }),
+          },
+        ),
+        { params: Promise.resolve({ id: campaignId }) },
+      );
+      assert.equal(postUnauth.status, 401);
+      assert.equal(postUnauth.headers.get("x-correlation-id"), corrPost401);
+
+      const corrPost503 = randomUUID();
+      const postNoDb = await changeScheduleRoute(
+        new NextRequest(
+          `http://localhost/api/campaigns/schedules/${campaignId}`,
+          {
+            method: "POST",
+            headers: {
+              cookie: `${SESSION_COOKIE}=${fakeToken}`,
+              "content-type": "application/json",
+              "x-correlation-id": corrPost503,
+            },
+            body: JSON.stringify({ action: "pause", agendaId: randomUUID() }),
+          },
+        ),
+        { params: Promise.resolve({ id: campaignId }) },
+      );
+      assert.equal(postNoDb.status, 503);
+      assert.equal(postNoDb.headers.get("x-correlation-id"), corrPost503);
+      assert.equal((await postNoDb.json()).code, "DATABASE_NOT_CONFIGURED");
+    } finally {
+      if (previousDatabaseUrl !== undefined) {
+        process.env.DATABASE_URL = previousDatabaseUrl;
+      } else {
+        delete process.env.DATABASE_URL;
+      }
+    }
+  });
+
+  test("availableActions bloqueia cancelamento em campanha já terminal e respeita estados", () => {
+    assert.deepEqual(availableActions("ativa", "ativa"), ["pause", "cancel"]);
+    assert.deepEqual(availableActions("pausada", "pausada"), [
+      "resume",
+      "cancel",
+    ]);
+    assert.deepEqual(availableActions("rascunho", "inativa"), ["cancel"]);
+    assert.deepEqual(availableActions("cancelada", "inativa"), []);
+    assert.deepEqual(availableActions("concluida", "inativa"), []);
+    assert.deepEqual(availableActions("cancelada", "cancelada"), []);
+  });
+
+  test("nextRunAfterResume rejeita envio único vencido e vigência encerrada", () => {
+    const now = new Date("2027-02-01T12:00:00.000Z");
+    assert.throws(
+      () =>
+        nextRunAfterResume(
+          {
+            tipoAgenda: "unico",
+            agendadoPara: new Date("2027-01-15T12:00:00.000Z"),
+            fimVigencia: null,
+          } as any,
+          now,
+        ),
+      (err: unknown) =>
+        err instanceof ScheduleServiceError &&
+        err.status === 422 &&
+        err.code === "SCHEDULE_EXPIRED",
+    );
+
+    assert.throws(
+      () =>
+        nextRunAfterResume(
+          {
+            tipoAgenda: "recorrente",
+            frequencia: "semanal",
+            diaSemana: 1,
+            horarioLocal: "09:00",
+            fusoHorario: "America/Sao_Paulo",
+            ordinalMensal: null,
+            inicioVigencia: new Date("2026-01-01T00:00:00.000Z"),
+            fimVigencia: new Date("2027-01-01T00:00:00.000Z"),
+          } as any,
+          now,
+        ),
+      (err: unknown) =>
+        err instanceof ScheduleServiceError &&
+        err.status === 422 &&
+        err.code === "NO_NEXT_RUN",
+    );
+  });
+});
 
 // PB-027: painel "Envios e recorrências" integrado ao servidor.
 describe("Issue #79 [PB-027]: painel de envios e recorrências", () => {
@@ -394,5 +545,170 @@ describe("Issue #79 [PB-027]: painel de envios e recorrências", () => {
     assert.match(text, /Os envios são simulados/);
     assert.match(text, /Crie um e-mail, escolha os destinatários/);
     assert.equal(model.view.find('select[name="scheduleStatus"]'), null);
+  });
+
+  test("erro 500 no servidor exibe alerta de erro com retentativa sem cair em modo demonstração", async () => {
+    const original = globalThis.fetch;
+    server([]);
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string, init?: any) => {
+      if (url.startsWith("/api/campaigns/schedules")) {
+        return {
+          ok: false,
+          status: 500,
+          json: async () => ({ error: "Falha temporária no servidor." }),
+        };
+      }
+      return baseFetch(url, init);
+    }) as any;
+    try {
+      const model = await openPanel();
+      const text = main(model);
+      assert.match(text, /Falha temporária no servidor/);
+      assert.doesNotMatch(text, /Os envios são simulados/);
+      assert.ok(model.view.find('[data-action="retry-schedules"]'));
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  test("escapa HTML (XSS) em assunto, lista e modal de cancelamento e ignora ações inválidas", async () => {
+    const xssItem = item({
+      subject: '<img src=x onerror="window.__xss=1">Boletim',
+      listName: "<script>alert(1)</script>Doadores",
+      actions: ["pause", "cancel", 'evil" onclick="alert(1)'],
+    });
+    server([xssItem]);
+    const model = await openPanel();
+    const html = model.view.find("#main")?.markup || "";
+    assert.doesNotMatch(html, /<img\s+src=x/i);
+    assert.doesNotMatch(html, /<script>/i);
+    assert.doesNotMatch(html, /onclick=/i);
+    assert.match(html, /&lt;img src=x/);
+    assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+
+    model.dispatch(
+      model.view.find(
+        `[data-action="schedule-cancel"][data-id="${xssItem.id}"]`,
+      ),
+      "click",
+    );
+    await wait();
+    const modalHtml = model.view.find("#modal")?.markup || "";
+    assert.doesNotMatch(modalHtml, /<img\s+src=x/i);
+    assert.match(modalHtml, /&lt;img src=x/);
+  });
+
+  test("invalida respostas em voo de listagem e de ação ao mudar filtro ou sair da aba", async () => {
+    const firstItem = item({ subject: "Resultado Antigo" });
+    const secondItem = item({ subject: "Resultado Novo" });
+    let resolveSlowList!: (v: any) => void;
+    let resolveSlowAction!: (v: any) => void;
+    let listCalls = 0;
+
+    globalThis.fetch = (async (url: string, init?: any) => {
+      const method = init?.method || "GET";
+      if (url.includes("/api/auth/session"))
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            user: {
+              id: "admin",
+              name: "Marina Costa",
+              email: "marina@exemplo.com",
+              profile: "administrador",
+            },
+          }),
+        };
+      if (url.includes("/api/users"))
+        return { ok: true, status: 200, json: async () => ({ users: [] }) };
+      if (url.includes("/api/messages/history"))
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ items: [], pagination: { page: 1, pageSize: 20, total: 0, totalPages: 1 } }),
+        };
+      if (url.startsWith("/api/campaigns/schedules/") && method === "POST") {
+        return new Promise((resolve) => {
+          resolveSlowAction = resolve;
+        });
+      }
+      if (url.startsWith("/api/campaigns/schedules")) {
+        listCalls++;
+        if (listCalls === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ items: [firstItem] }),
+          };
+        }
+        if (listCalls === 2) {
+          return new Promise((resolve) => {
+            resolveSlowList = resolve;
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ items: [secondItem] }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    }) as any;
+
+    const model = await openPanel();
+    assert.match(main(model), /Resultado Antigo/);
+
+    // Dispara filtro 1 (lento) e logo depois filtro 2 (rápido)
+    const status = model.view.find('select[name="scheduleStatus"]');
+    status.value = "pausada";
+    model.dispatch(status, "change");
+    status.value = "ativa";
+    model.dispatch(status, "change");
+    await wait();
+    assert.match(main(model), /Resultado Novo/);
+
+    // Resposta atrasada do filtro 1 chega depois e deve ser ignorada
+    resolveSlowList({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [firstItem] }),
+    });
+    await wait();
+    assert.match(main(model), /Resultado Novo/);
+    assert.doesNotMatch(main(model), /Resultado Antigo/);
+
+    // Dispara ação de pausa e troca de aba antes da resposta voltar
+    const listsBeforeAction = listCalls;
+    model.dispatch(
+      model.view.find(
+        `[data-action="schedule-pause"][data-id="${secondItem.id}"]`,
+      ),
+      "click",
+    );
+    model.dispatch(
+      model.view.find('[data-action="email-tab"][data-id="history"]'),
+      "click",
+    );
+    resolveSlowAction({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        schedule: {
+          campaignId: secondItem.id,
+          agendaId: secondItem.schedule.agendaId,
+          status: "pausada",
+          campaignStatus: "pausada",
+          actions: ["resume", "cancel"],
+        },
+      }),
+    });
+    await wait();
+    assert.equal(listCalls, listsBeforeAction);
+    assert.doesNotMatch(
+      model.view.find("#toasts")?.textContent || "",
+      /pausados/,
+    );
   });
 });

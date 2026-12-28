@@ -18,7 +18,9 @@
     "db:migrate": "prisma migrate dev",
     "db:deploy": "prisma migrate deploy",
     "db:bootstrap-admin": "node scripts/bootstrap-admin.mjs",
-    "db:studio": "prisma studio"
+    "db:studio": "prisma studio",
+    "worker": "node --experimental-strip-types scripts/worker.mjs",
+    "worker:once": "node --experimental-strip-types scripts/worker.mjs --once"
   },
   "dependencies": {
     "@prisma/adapter-pg": "7.10.0",

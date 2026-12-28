@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { SESSION_COOKIE } from "@/lib/auth-service.ts";
 import { getPrismaClient } from "@/lib/prisma.ts";
 import { getOccurrenceRecipientsAudit } from "@/lib/occurrence-audit-service.ts";
 import { messageHistoryErrorResponse } from "@/lib/message-history-route.ts";
@@ -7,6 +8,15 @@ import {
   requireSession,
   resolveCorrelationId,
 } from "@/lib/list-route-helpers.ts";
+
+function attachAuditHeaders(
+  response: NextResponse,
+  correlationId: string,
+): NextResponse {
+  response.headers.set("cache-control", "no-store");
+  response.headers.set("x-correlation-id", correlationId);
+  return response;
+}
 
 /**
  * GET /api/messages/occurrences/[id]/recipients
@@ -17,13 +27,32 @@ export async function GET(
   request: NextRequest,
   context: { params: Promise<{ id: string }> },
 ) {
-  if (!process.env.DATABASE_URL) return databaseNotConfigured();
+  const correlationId = resolveCorrelationId(request);
+
+  if (!request.cookies.get(SESSION_COOKIE)?.value) {
+    return NextResponse.json(
+      { error: "Sua sessão expirou. Entre novamente." },
+      {
+        status: 401,
+        headers: {
+          "cache-control": "no-store",
+          "x-correlation-id": correlationId,
+        },
+      },
+    );
+  }
+
+  if (!process.env.DATABASE_URL) {
+    return attachAuditHeaders(databaseNotConfigured(), correlationId);
+  }
+
   const user = await requireSession(request);
-  if (user instanceof NextResponse) return user;
+  if (user instanceof NextResponse) {
+    return attachAuditHeaders(user, correlationId);
+  }
 
   const { id } = await context.params;
   const params = request.nextUrl.searchParams;
-  const correlationId = resolveCorrelationId(request);
 
   try {
     const result = await getOccurrenceRecipientsAudit(getPrismaClient(), id, {

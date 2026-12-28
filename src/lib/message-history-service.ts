@@ -75,7 +75,15 @@ const SENSITIVE_RECOVERY_SUBJECT_TERMS = [
 ] as const;
 
 const SENSITIVE_KEY_PATTERN =
-  /(senha|password|credential|credencial|token|secret|segredo|salt|hash|authorization|cookie)/i;
+  /(senha|password|credential|credencial|token|secret|segredo|salt|hash|authorization|cookie|x-api-key|api[\s_-]?key|private[\s_-]?key|\bjwt\b)/i;
+
+const SENSITIVE_SECRET_PATTERNS: readonly RegExp[] = [
+  SENSITIVE_KEY_PATTERN,
+  /\bbearer\s+\S+/i,
+  /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/,
+  /(?:^|[^A-Za-z0-9_])(?:(?:re|RE|sk|SK)_[A-Za-z0-9_-]{3,}|SG\.[A-Za-z0-9._-]{3,})/,
+  /[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@[^\s]+/i,
+];
 
 const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const PERIOD_REGEX = /^\d{4}-\d{2}$/;
@@ -751,11 +759,14 @@ function toMessageHistoryItem(
   };
 }
 
+export function isSensitiveText(value: string | null | undefined): boolean {
+  if (!value) return false;
+  return SENSITIVE_SECRET_PATTERNS.some((pattern) => pattern.test(value));
+}
+
 export function sanitizeTextForDisplay(value: string | null): string | null {
   if (!value) return null;
-  return SENSITIVE_KEY_PATTERN.test(value)
-    ? "Detalhe omitido por segurança."
-    : value;
+  return isSensitiveText(value) ? "Detalhe omitido por segurança." : value;
 }
 
 async function loadDefaultSender(db: DbClient): Promise<MessageSenderInfo> {

@@ -126,7 +126,10 @@ describe("Issue #85 [PB-033]: UI de Auditoria da Ocorrência por Destinatário",
     };
   }
 
-  function mockApis(auditHandler: (url: string, init?: any) => Promise<any>) {
+  function mockApis(
+    auditHandler: (url: string, init?: any) => Promise<any>,
+    detailHandler?: (url: string, init?: any) => Promise<any>,
+  ) {
     globalThis.fetch = (async (url: string, init?: any) => {
       if (url.includes("/api/auth/session")) {
         return {
@@ -150,6 +153,9 @@ describe("Issue #85 [PB-033]: UI de Auditoria da Ocorrência por Destinatário",
       }
       if (url.includes("/api/messages/occurrences/")) {
         return auditHandler(url, init);
+      }
+      if (url.includes(`/api/messages/history/${MSG_ID}`) && detailHandler) {
+        return detailHandler(url, init);
       }
       if (url.includes("/api/messages/history")) {
         return {
@@ -387,6 +393,185 @@ describe("Issue #85 [PB-033]: UI de Auditoria da Ocorrência por Destinatário",
       if (flow === "close" || flow === "logout") {
         assert.equal(modal.open, false, `Modal não deve reabrir após ${flow}`);
       }
+    }
+  });
+
+  test("executa busca textual (occurrenceAuditQuery), paginação (prev/next) e abre message-history-detail a partir do modal", async () => {
+    const requestedAuditUrls: string[] = [];
+    const requestedDetailUrls: string[] = [];
+
+    mockApis(
+      async (url) => {
+        requestedAuditUrls.push(url);
+        const parsed = new URL(url, "http://localhost");
+        const page = Number(parsed.searchParams.get("page") || "1");
+        const q = parsed.searchParams.get("q") || "";
+
+        if (q === "bruno") {
+          const payload = makeAuditPayload();
+          payload.items = payload.items.filter((i: any) =>
+            i.recipientEmail.includes("bruno"),
+          );
+          payload.pagination = { page: 1, pageSize: 20, total: 1, totalPages: 1 };
+          return { ok: true, status: 200, json: async () => payload };
+        }
+
+        if (page === 2) {
+          const payload = makeAuditPayload({
+            items: [makeAuditPayload().items[1]],
+            pagination: { page: 2, pageSize: 1, total: 2, totalPages: 2 },
+          });
+          return { ok: true, status: 200, json: async () => payload };
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          json: async () =>
+            makeAuditPayload({
+              items: [makeAuditPayload().items[0]],
+              pagination: { page: 1, pageSize: 1, total: 2, totalPages: 2 },
+            }),
+        };
+      },
+      async (url) => {
+        requestedDetailUrls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            item: {
+              id: MSG_ID,
+              sentAt: "2026-12-21T12:01:00.000Z",
+              acceptedAt: null,
+              deliveredAt: null,
+              blockedAt: "2026-12-21T12:01:00.000Z",
+              failedAt: null,
+              lastAttemptAt: null,
+              channel: "email",
+              channelLabel: "E-mail",
+              originType: "campanha",
+              originLabel: "Campanha",
+              originDetail: "Campanha Solidária · v1 · 2026-12-21",
+              subject: "Campanha Solidária",
+              recipientName: "Ana Bloqueada",
+              recipientEmail: "ana@exemplo.org",
+              senderName: "Luz da Esperança",
+              senderEmail: "contato@luz.org",
+              requestedByName: "Admin",
+              status: "bloqueado",
+              statusLabel: "Bloqueado",
+              totalAttempts: 0,
+              provider: null,
+              blockReason: "opt_out",
+              failureReason: null,
+              providerErrorCode: null,
+              occurrenceId: OCC_ID,
+              occurrenceCompetence: "2026-12-21",
+              attempts: [],
+              webhooks: [],
+            },
+          }),
+        };
+      },
+    );
+
+    const model = mountController();
+    await wait(50);
+    await openHistoryTab(model);
+
+    model.dispatch(
+      model.view.find(`[data-action="occurrence-audit"][data-id="${OCC_ID}"]`),
+      "click",
+    );
+    await wait(60);
+
+    const modal = model.view.find("#modal");
+    assert.match(modal.markup, /Ana Bloqueada/);
+    assert.match(modal.markup, /P(?:&#xe1;|á)gina 1 de 2/);
+
+    // Paginação: Próxima página (page=2)
+    model.dispatch(
+      modal.find('[data-action="occurrence-audit-next"]'),
+      "click",
+    );
+    await wait(60);
+    assert.ok(requestedAuditUrls.some((u) => u.includes("page=2")));
+    assert.match(modal.markup, /Bruno Falha/);
+    assert.match(modal.markup, /P(?:&#xe1;|á)gina 2 de 2/);
+
+    // Paginação: Página anterior (page=1)
+    model.dispatch(
+      modal.find('[data-action="occurrence-audit-prev"]'),
+      "click",
+    );
+    await wait(60);
+    assert.match(modal.markup, /Ana Bloqueada/);
+    assert.match(modal.markup, /P(?:&#xe1;|á)gina 1 de 2/);
+
+    // Busca textual (#occurrence-audit-filter-form / occurrenceAuditQuery)
+    const filterForm = modal.find("#occurrence-audit-filter-form");
+    const queryInput = filterForm.find('[name="occurrenceAuditQuery"]');
+    queryInput.value = "bruno";
+    model.dispatch(filterForm, "submit");
+    await wait(60);
+
+    assert.ok(requestedAuditUrls.some((u) => u.includes("q=bruno")));
+    assert.match(modal.markup, /Bruno Falha/);
+    assert.doesNotMatch(modal.markup, /Ana Bloqueada/);
+
+    // Limpa filtros para voltar à página 1 com Ana Bloqueada (MSG_ID)
+    model.dispatch(
+      modal.find('[data-action="occurrence-audit-clear"]'),
+      "click",
+    );
+    await wait(60);
+    assert.match(modal.markup, /Ana Bloqueada/);
+
+    // Navega para message-history-detail a partir do modal de auditoria
+    model.dispatch(
+      modal.find(`[data-action="message-history-detail"][data-id="${MSG_ID}"]`),
+      "click",
+    );
+    await wait(60);
+
+    assert.equal(requestedDetailUrls.length, 1);
+    assert.ok(requestedDetailUrls[0].includes(`/api/messages/history/${MSG_ID}`));
+    assert.match(modal.markup, /Detalhes do envio/);
+    assert.match(modal.markup, /data-action="occurrence-audit"/);
+  });
+
+  test("exibe erro 500 e 503 sem fallback de demonstração indevido", async () => {
+    for (const status of [500, 503] as const) {
+      mockApis(async () => ({
+        ok: false,
+        status,
+        json: async () => ({
+          error:
+            status === 503
+              ? "Banco de dados não configurado."
+              : "Falha interna ao carregar auditoria.",
+          code: status === 503 ? "DATABASE_NOT_CONFIGURED" : "INTERNAL_ERROR",
+        }),
+      }));
+
+      const model = mountController();
+      await wait(50);
+      await openHistoryTab(model);
+
+      model.dispatch(
+        model.view.find(`[data-action="occurrence-audit"][data-id="${OCC_ID}"]`),
+        "click",
+      );
+      await wait(60);
+
+      const modal = model.view.find("#modal");
+      assert.equal(modal.open, true);
+      assert.match(modal.markup, /role="alert"/);
+      assert.match(modal.markup, /Erro ao carregar auditoria/i);
+      assert.match(modal.markup, /data-action="occurrence-audit-retry"/);
+      assert.doesNotMatch(modal.markup, /modo demonstra/i);
+      assert.doesNotMatch(modal.markup, /Ana Bloqueada|Bruno Falha/);
     }
   });
 });

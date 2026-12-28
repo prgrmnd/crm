@@ -13,6 +13,7 @@ import {
   STATUS_LABELS,
   buildOperationalHistoryBaseWhere,
   isExcludedPasswordRecoveryMessage,
+  isSensitiveText,
   sanitizeTextForDisplay,
   type MessageDeliveryStatus,
   type MessageDeliveryTotals,
@@ -346,6 +347,35 @@ function toRecipientAuditItem(
   };
 }
 
+function matchesSafeAuditSearch(
+  row: OccurrenceRecipientRow,
+  rawQuery: string,
+): boolean {
+  const needle = rawQuery.trim().toLowerCase();
+  if (!needle) return true;
+
+  const searchableFields: Array<string | null | undefined> = [
+    row.emailDestino,
+    row.nomeDestino,
+    row.contato?.nome,
+  ];
+
+  if (row.motivoBloqueio && !isSensitiveText(row.motivoBloqueio)) {
+    searchableFields.push(row.motivoBloqueio);
+  }
+  if (row.motivoFalha && !isSensitiveText(row.motivoFalha)) {
+    searchableFields.push(row.motivoFalha);
+  }
+  if (row.codigoErroProvedor && !isSensitiveText(row.codigoErroProvedor)) {
+    searchableFields.push(row.codigoErroProvedor);
+  }
+
+  return searchableFields.some(
+    (field) =>
+      typeof field === "string" && field.toLowerCase().includes(needle),
+  );
+}
+
 /**
  * Auditoria individual por destinatário de uma ocorrência de campanha (PB-033),
  * com totalizadores por estado, filtro por estado/busca e justificativa formal
@@ -438,40 +468,78 @@ export async function getOccurrenceRecipientsAudit(
     ? { AND: [...baseClauses, { estado: query.status }] }
     : totalsWhere;
 
-  const groupedTotals = await db.envio.groupBy({
-    by: ["estado"],
-    where: totalsWhere,
-    _count: { _all: true },
-  });
-
   const totals = emptyTotals();
-  for (const group of groupedTotals) {
-    const count = group._count._all;
-    totals.total += count;
-    if (group.estado in totals && group.estado !== "total") {
-      totals[group.estado as MessageDeliveryStatus] = count;
+  let filteredTotal = 0;
+  let totalPages = 1;
+  let safePage = 1;
+  let safeRows: OccurrenceRecipientRow[] = [];
+
+  if (!query.q) {
+    const groupedTotals = await db.envio.groupBy({
+      by: ["estado"],
+      where: totalsWhere,
+      _count: { _all: true },
+    });
+
+    for (const group of groupedTotals) {
+      const count = group._count._all;
+      totals.total += count;
+      if (group.estado in totals && group.estado !== "total") {
+        totals[group.estado as MessageDeliveryStatus] = count;
+      }
     }
+
+    filteredTotal = query.status ? totals[query.status] : totals.total;
+    totalPages = Math.max(1, Math.ceil(filteredTotal / query.pageSize));
+    safePage = Math.min(query.page, totalPages);
+    const skip = (safePage - 1) * query.pageSize;
+
+    const rows =
+      filteredTotal === 0
+        ? []
+        : await db.envio.findMany({
+            where: listWhere,
+            select: occurrenceRecipientSelect,
+            orderBy: [{ criadoEm: "desc" }, { id: "desc" }],
+            skip,
+            take: query.pageSize,
+          });
+
+    safeRows = rows.filter((row) => !isExcludedPasswordRecoveryMessage(row));
+  } else {
+    // Quando há busca textual `q`, filtramos em memória apenas sobre campos não
+    // redigidos para impedir oráculo de busca sobre credenciais ou segredos.
+    const candidateRows = await db.envio.findMany({
+      where: totalsWhere,
+      select: occurrenceRecipientSelect,
+      orderBy: [{ criadoEm: "desc" }, { id: "desc" }],
+    });
+
+    const safeMatchedRows = candidateRows.filter(
+      (row) =>
+        !isExcludedPasswordRecoveryMessage(row) &&
+        matchesSafeAuditSearch(row, query.q),
+    );
+
+    for (const row of safeMatchedRows) {
+      const status = (
+        (ALLOWED_MESSAGE_STATUSES as readonly string[]).includes(row.estado)
+          ? row.estado
+          : "pendente"
+      ) as MessageDeliveryStatus;
+      totals.total += 1;
+      totals[status] += 1;
+    }
+
+    const statusRows = query.status
+      ? safeMatchedRows.filter((row) => row.estado === query.status)
+      : safeMatchedRows;
+    filteredTotal = statusRows.length;
+    totalPages = Math.max(1, Math.ceil(filteredTotal / query.pageSize));
+    safePage = Math.min(query.page, totalPages);
+    const skip = (safePage - 1) * query.pageSize;
+    safeRows = statusRows.slice(skip, skip + query.pageSize);
   }
-
-  const filteredTotal = query.status ? totals[query.status] : totals.total;
-  const totalPages = Math.max(1, Math.ceil(filteredTotal / query.pageSize));
-  const safePage = Math.min(query.page, totalPages);
-  const skip = (safePage - 1) * query.pageSize;
-
-  const rows =
-    filteredTotal === 0
-      ? []
-      : await db.envio.findMany({
-          where: listWhere,
-          select: occurrenceRecipientSelect,
-          orderBy: [{ criadoEm: "desc" }, { id: "desc" }],
-          skip,
-          take: query.pageSize,
-        });
-
-  const safeRows = rows.filter(
-    (row) => !isExcludedPasswordRecoveryMessage(row),
-  );
 
   return {
     occurrence: {

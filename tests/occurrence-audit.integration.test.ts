@@ -45,10 +45,25 @@ describe(
           [usuario.id, tokenHash],
         );
 
-        const authedRequest = (url: string) =>
+        const authedRequest = (url: string, correlationId?: string) =>
           new NextRequest(url, {
-            headers: { cookie: `${SESSION_COOKIE}=${sessionToken}` },
+            headers: {
+              cookie: `${SESSION_COOKIE}=${sessionToken}`,
+              ...(correlationId ? { "x-correlation-id": correlationId } : {}),
+            },
           });
+
+        const assertCorrelationAndNoStore = (
+          res: Response,
+          expectedCorrelationId?: string,
+        ) => {
+          const cid = res.headers.get("x-correlation-id");
+          assert.ok(cid, "Header x-correlation-id deve estar presente");
+          if (expectedCorrelationId) {
+            assert.equal(cid, expectedCorrelationId);
+          }
+          assert.equal(res.headers.get("cache-control"), "no-store");
+        };
 
         const {
           rows: [campanha],
@@ -165,7 +180,7 @@ describe(
           ],
         );
 
-        // 4. Falha (provedor)
+        // 4. Falha (provedor sem segredo)
         await client.query(
           `INSERT INTO envios (
              criado_em, origem_tipo, canal, campanha_id, versao_id, ocorrencia_id,
@@ -185,66 +200,144 @@ describe(
           ],
         );
 
-        // 401 sem sessão
+        // 5. Falha com segredos do provedor (sanitização + bloqueio de oráculo em q)
+        const secretFailureText =
+          "HTTP 401 Bearer secret_tok_999 x-api-key re_live_abc12345 SG.def456.ghi789 sk_live_xyz999 smtps://mailer:superpass99@smtp.luz.example:465";
+        await client.query(
+          `INSERT INTO envios (
+             criado_em, origem_tipo, canal, campanha_id, versao_id, ocorrencia_id,
+             solicitado_por, email_destino, nome_destino, assunto, estado,
+             provedor, motivo_falha, codigo_erro_provedor, total_tentativas, falhou_em
+           )
+           VALUES ($1, 'campanha', 'email', $2, $3, $4, $5, $6, 'Gabriel Segredo', $7, 'falha',
+                   'resend', $8, 'PROVIDER_AUTH', 1, $1)`,
+          [
+            baseTs,
+            campanha.id,
+            versao.id,
+            ocorrencia.id,
+            usuario.id,
+            `gabriel-${runTag}@luz.example`,
+            `Campanha Auditoria ${runTag}`,
+            secretFailureText,
+          ],
+        );
+
+        // 6 e 7. Mensagens PB-002 vinculadas à mesma ocorrência — devem ser excluídas via SQL NULL-safe
+        await client.query(
+          `INSERT INTO envios (
+             criado_em, origem_tipo, canal, campanha_id, versao_id, ocorrencia_id,
+             solicitado_por, email_destino, nome_destino, assunto, estado,
+             chave_idempotencia, total_tentativas
+           )
+           VALUES
+             ($1, 'transacional', 'email', $2, $3, $4, $5, $6, 'Reset Transacional', 'Recuperação de senha', 'entregue', $7, 1),
+             ($1, 'campanha', 'email', $2, $3, $4, $5, $8, 'Reset Campanha', 'Redefinição de senha', 'bloqueado', $9, 0)`,
+          [
+            baseTs,
+            campanha.id,
+            versao.id,
+            ocorrencia.id,
+            usuario.id,
+            `pb002-trans-${runTag}@luz.example`,
+            `pb-002-trans-${runTag}`,
+            `pb002-camp-${runTag}@luz.example`,
+            `pb-002-camp-${runTag}`,
+          ],
+        );
+
+        // 401 sem cookie de sessão (com x-correlation-id e cache-control: no-store)
+        const cid401 = randomUUID();
         const res401 = await getOccurrenceRecipients(
           new NextRequest(
             `http://localhost/api/messages/occurrences/${ocorrencia.id}/recipients`,
+            { headers: { "x-correlation-id": cid401 } },
           ),
           { params: Promise.resolve({ id: ocorrencia.id }) },
         );
         assert.equal(res401.status, 401);
+        assertCorrelationAndNoStore(res401, cid401);
+
+        // 401 com cookie inválido (via requireSession) também devolve x-correlation-id e no-store
+        const cid401Invalid = randomUUID();
+        const res401Invalid = await getOccurrenceRecipients(
+          new NextRequest(
+            `http://localhost/api/messages/occurrences/${ocorrencia.id}/recipients`,
+            {
+              headers: {
+                cookie: `${SESSION_COOKIE}=sessao-invalida`,
+                "x-correlation-id": cid401Invalid,
+              },
+            },
+          ),
+          { params: Promise.resolve({ id: ocorrencia.id }) },
+        );
+        assert.equal(res401Invalid.status, 401);
+        assertCorrelationAndNoStore(res401Invalid, cid401Invalid);
 
         // 400 UUID inválido
+        const cid400Id = randomUUID();
         const res400Id = await getOccurrenceRecipients(
           authedRequest(
             "http://localhost/api/messages/occurrences/invalido/recipients",
+            cid400Id,
           ),
           { params: Promise.resolve({ id: "invalido" }) },
         );
         assert.equal(res400Id.status, 400);
+        assertCorrelationAndNoStore(res400Id, cid400Id);
 
         // 400 estado inválido
+        const cid400Status = randomUUID();
         const res400Status = await getOccurrenceRecipients(
           authedRequest(
             `http://localhost/api/messages/occurrences/${ocorrencia.id}/recipients?status=invalido`,
+            cid400Status,
           ),
           { params: Promise.resolve({ id: ocorrencia.id }) },
         );
         assert.equal(res400Status.status, 400);
+        assertCorrelationAndNoStore(res400Status, cid400Status);
 
         // 404 ocorrência inexistente
         const missingId = randomUUID();
+        const cid404 = randomUUID();
         const res404 = await getOccurrenceRecipients(
           authedRequest(
             `http://localhost/api/messages/occurrences/${missingId}/recipients`,
+            cid404,
           ),
           { params: Promise.resolve({ id: missingId }) },
         );
         assert.equal(res404.status, 404);
+        assertCorrelationAndNoStore(res404, cid404);
 
-        // 200 listagem completa + totals groupBy
+        // 200 listagem completa + totals groupBy (PB-002 excluído via SQL NULL-safe)
+        const cid200 = randomUUID();
         const resAll = await getOccurrenceRecipients(
           authedRequest(
             `http://localhost/api/messages/occurrences/${ocorrencia.id}/recipients?page=1&pageSize=2`,
+            cid200,
           ),
           { params: Promise.resolve({ id: ocorrencia.id }) },
         );
         assert.equal(resAll.status, 200);
+        assertCorrelationAndNoStore(resAll, cid200);
         const bodyAll = await resAll.json();
         assert.equal(bodyAll.occurrence.id, ocorrencia.id);
         assert.deepEqual(bodyAll.totals, {
-          total: 4,
+          total: 5,
           pendente: 0,
           aceito: 1,
           entregue: 1,
           bloqueado: 1,
-          falha: 1,
+          falha: 2,
         });
-        assert.equal(bodyAll.pagination.total, 4);
-        assert.equal(bodyAll.pagination.totalPages, 2);
+        assert.equal(bodyAll.pagination.total, 5);
+        assert.equal(bodyAll.pagination.totalPages, 3);
         assert.equal(bodyAll.items.length, 2);
 
-        // Página 2 com desempate determinístico (criado_em DESC, id DESC)
+        // Páginas 2 e 3 com desempate determinístico (criado_em DESC, id DESC) e sem PB-002
         const resPage2 = await getOccurrenceRecipients(
           authedRequest(
             `http://localhost/api/messages/occurrences/${ocorrencia.id}/recipients?page=2&pageSize=2`,
@@ -252,13 +345,33 @@ describe(
           { params: Promise.resolve({ id: ocorrencia.id }) },
         );
         assert.equal(resPage2.status, 200);
+        assertCorrelationAndNoStore(resPage2);
         const bodyPage2 = await resPage2.json();
         assert.equal(bodyPage2.items.length, 2);
-        const combinedIds = [
-          ...bodyAll.items.map((i: any) => i.id),
-          ...bodyPage2.items.map((i: any) => i.id),
+
+        const resPage3 = await getOccurrenceRecipients(
+          authedRequest(
+            `http://localhost/api/messages/occurrences/${ocorrencia.id}/recipients?page=3&pageSize=2`,
+          ),
+          { params: Promise.resolve({ id: ocorrencia.id }) },
+        );
+        assert.equal(resPage3.status, 200);
+        assertCorrelationAndNoStore(resPage3);
+        const bodyPage3 = await resPage3.json();
+        assert.equal(bodyPage3.items.length, 1);
+
+        const allItems = [
+          ...bodyAll.items,
+          ...bodyPage2.items,
+          ...bodyPage3.items,
         ];
-        assert.equal(new Set(combinedIds).size, 4);
+        assert.equal(new Set(allItems.map((i: any) => i.id)).size, 5);
+        assert.ok(
+          allItems.every(
+            (i: any) => !String(i.recipientEmail).startsWith("pb002-"),
+          ),
+          "Nenhum envio PB-002 deve aparecer na auditoria",
+        );
 
         // Filtro por estado bloqueado + justificativa formal de opt-out
         const resBlocked = await getOccurrenceRecipients(
@@ -268,9 +381,10 @@ describe(
           { params: Promise.resolve({ id: ocorrencia.id }) },
         );
         assert.equal(resBlocked.status, 200);
+        assertCorrelationAndNoStore(resBlocked);
         const bodyBlocked = await resBlocked.json();
         assert.equal(bodyBlocked.pagination.total, 1);
-        assert.equal(bodyBlocked.totals.total, 4);
+        assert.equal(bodyBlocked.totals.total, 5);
         assert.equal(bodyBlocked.items[0].status, "bloqueado");
         assert.equal(bodyBlocked.items[0].justificationType, "bloqueio");
         assert.match(
@@ -278,7 +392,7 @@ describe(
           /Opt-out vigente/i,
         );
 
-        // Filtro por estado falha + justificativa formal do provedor
+        // Filtro por estado falha + justificativa formal do provedor + redação dos novos padrões de segredos
         const resFailed = await getOccurrenceRecipients(
           authedRequest(
             `http://localhost/api/messages/occurrences/${ocorrencia.id}/recipients?status=falha`,
@@ -286,24 +400,104 @@ describe(
           { params: Promise.resolve({ id: ocorrencia.id }) },
         );
         assert.equal(resFailed.status, 200);
+        assertCorrelationAndNoStore(resFailed);
         const bodyFailed = await resFailed.json();
-        assert.equal(bodyFailed.pagination.total, 1);
-        assert.equal(bodyFailed.items[0].status, "falha");
-        assert.equal(bodyFailed.items[0].providerErrorCode, "SMTP_550");
+        assert.equal(bodyFailed.pagination.total, 2);
+
+        const fabioItem = bodyFailed.items.find((i: any) =>
+          String(i.recipientEmail).startsWith(`fabio-${runTag}`),
+        );
+        assert.ok(fabioItem);
+        assert.equal(fabioItem.status, "falha");
+        assert.equal(fabioItem.providerErrorCode, "SMTP_550");
         assert.match(
-          bodyFailed.items[0].formalJustification,
+          fabioItem.formalJustification,
           /550 5\.1\.1 Mailbox does not exist \(código SMTP_550\)/,
         );
 
-        // 503 quando DATABASE_URL não configurado
+        const gabrielItem = bodyFailed.items.find((i: any) =>
+          String(i.recipientEmail).startsWith(`gabriel-${runTag}`),
+        );
+        assert.ok(gabrielItem);
+        assert.equal(gabrielItem.failureReason, "Detalhe omitido por segurança.");
+        assert.match(
+          gabrielItem.formalJustification,
+          /Detalhe omitido por segurança\./,
+        );
+        assert.doesNotMatch(
+          JSON.stringify(gabrielItem),
+          /secret_tok_999|re_live_abc12345|SG\.def456|sk_live_xyz999|superpass99/,
+        );
+
+        // Busca q sem oráculo no PostgreSQL real
+        for (const secretProbe of [
+          "secret_tok_999",
+          "re_live_abc12345",
+          "SG.def456",
+          "sk_live_xyz999",
+          "superpass99",
+        ]) {
+          const resOracle = await getOccurrenceRecipients(
+            authedRequest(
+              `http://localhost/api/messages/occurrences/${ocorrencia.id}/recipients?q=${encodeURIComponent(secretProbe)}`,
+            ),
+            { params: Promise.resolve({ id: ocorrencia.id }) },
+          );
+          assert.equal(resOracle.status, 200);
+          assertCorrelationAndNoStore(resOracle);
+          const bodyOracle = await resOracle.json();
+          assert.equal(
+            bodyOracle.items.length,
+            0,
+            `Busca q=${secretProbe} não pode atuar como oráculo`,
+          );
+          assert.equal(bodyOracle.totals.total, 0);
+          assert.equal(bodyOracle.pagination.total, 0);
+        }
+
+        // Busca q por campo não sensível encontra o destinatário (inclusive falha pública)
+        const resSafeQuery = await getOccurrenceRecipients(
+          authedRequest(
+            `http://localhost/api/messages/occurrences/${ocorrencia.id}/recipients?q=Mailbox`,
+          ),
+          { params: Promise.resolve({ id: ocorrencia.id }) },
+        );
+        assert.equal(resSafeQuery.status, 200);
+        assertCorrelationAndNoStore(resSafeQuery);
+        const bodySafeQuery = await resSafeQuery.json();
+        assert.equal(bodySafeQuery.items.length, 1);
+        assert.equal(bodySafeQuery.totals.total, 1);
+        assert.equal(
+          bodySafeQuery.items[0].recipientEmail,
+          `fabio-${runTag}@luz.example`,
+        );
+
+        // Ordem estrita 401 -> 503 quando DATABASE_URL não está configurado
         delete process.env.DATABASE_URL;
+
+        // Sem cookie + sem DATABASE_URL -> 401 com x-correlation-id e cache-control: no-store
+        const cid401NoDb = randomUUID();
+        const res401NoDb = await getOccurrenceRecipients(
+          new NextRequest(
+            `http://localhost/api/messages/occurrences/${ocorrencia.id}/recipients`,
+            { headers: { "x-correlation-id": cid401NoDb } },
+          ),
+          { params: Promise.resolve({ id: ocorrencia.id }) },
+        );
+        assert.equal(res401NoDb.status, 401);
+        assertCorrelationAndNoStore(res401NoDb, cid401NoDb);
+
+        // Com cookie + sem DATABASE_URL -> 503 DATABASE_NOT_CONFIGURED com x-correlation-id e cache-control: no-store
+        const cid503 = randomUUID();
         const res503 = await getOccurrenceRecipients(
           authedRequest(
             `http://localhost/api/messages/occurrences/${ocorrencia.id}/recipients`,
+            cid503,
           ),
           { params: Promise.resolve({ id: ocorrencia.id }) },
         );
         assert.equal(res503.status, 503);
+        assertCorrelationAndNoStore(res503, cid503);
         const body503 = await res503.json();
         assert.equal(body503.code, "DATABASE_NOT_CONFIGURED");
       } finally {

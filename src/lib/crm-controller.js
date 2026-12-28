@@ -1,5 +1,16 @@
 import D from "./domain.cjs";
 import { lossCivilDate, nextLossCivilDate } from "./loss-dates.mjs";
+import {
+  CAMPAIGN_PREVIEW_MAX_PAGES,
+  CAMPAIGN_PREVIEW_PAGE_SIZE,
+  buildCampaignPreviewRequest,
+  buildLifecycleSaveRequest,
+  buildLifecycleTransitionRequest,
+  defaultCampaignSchedule,
+  groupCampaignRecipients,
+  isCampaignRequestCurrent,
+  mergeCampaignPreviewPages,
+} from "./campaign-editor.js";
 
 export function createCRMController(model) {
   const { view, runtime } = model;
@@ -265,7 +276,10 @@ export function createCRMController(model) {
     listStatusFilter = "ativa",
     currentListsReqId = 0,
     currentListDetailReqId = 0,
+    currentListContactsReqId = 0,
     currentImportReportReqId = 0,
+    currentCampaignReqId = 0,
+    campaignAbort = null,
     activeImportReportState = { importId: "", listId: "", status: "", page: 1 },
     messageHistoryItems = null,
     messageHistoryTotals = {
@@ -302,6 +316,17 @@ export function createCRMController(model) {
     messageHistoryError = null,
     currentMessageHistoryReqId = 0,
     currentMessageDetailReqId = 0,
+    currentOccurrenceAuditReqId = 0,
+    occurrenceAuditState = {
+      occurrenceId: "",
+      occurrence: null,
+      items: [],
+      totals: null,
+      pagination: { page: 1, pageSize: 20, total: 0, totalPages: 1 },
+      filters: { status: "", q: "" },
+      loading: false,
+      error: null,
+    },
     funnelLoading = false,
     funnelError = null,
     currentFunnelReqId = 0,
@@ -316,6 +341,8 @@ export function createCRMController(model) {
     activeProfileContact = null,
     serverContactCache = new Map(),
     currentContactsReqId = 0,
+    currentProfileReqId = 0,
+    currentContactEmailReqId = 0,
     currentAdherenceReqId = 0,
     currentSuspensionReqId = 0,
     lastContactsRequestKey = "",
@@ -819,6 +846,7 @@ export function createCRMController(model) {
   async function openServerMessageDetail(id) {
     if (!user || typeof fetch !== "function") return;
     const reqId = ++currentMessageDetailReqId;
+    currentOccurrenceAuditReqId++;
     try {
       const res = await fetch(
         `/api/messages/history/${encodeURIComponent(id)}`,
@@ -869,6 +897,7 @@ export function createCRMController(model) {
           <div><dt>Data e hora</dt><dd>${time(item.sentAt)}</dd></div>
           <div><dt>Canal</dt><dd>${esc(item.channelLabel)}</dd></div>
           <div><dt>Origem</dt><dd>${esc(item.originLabel)}${item.originDetail ? " · " + esc(item.originDetail) : ""}</dd></div>
+          ${item.occurrenceCompetence ? `<div><dt>Competência da ocorrência</dt><dd>${esc(item.occurrenceCompetence)}</dd></div>` : ""}
           <div><dt>Remetente</dt><dd>${esc(senderText)}</dd></div>
           <div><dt>Solicitante</dt><dd>${esc(item.requestedByName)}</dd></div>
           <div><dt>Destinatário</dt><dd>${esc(recipientText)}</dd></div>
@@ -885,13 +914,238 @@ export function createCRMController(model) {
         ${item.attempts?.length ? `<div class="timeline">${item.attempts.map((a) => `<article class="event"><h3>Tentativa ${a.attemptNumber} · ${esc(attemptLabel[a.result] || a.result)}</h3><p>${esc(a.detail || (a.provider ? "Provedor: " + a.provider : "Sem detalhes adicionais"))}</p><small>${time(a.createdAt)}${a.errorCode ? " · Código " + esc(a.errorCode) : ""}${a.durationMs != null ? " · " + a.durationMs + " ms" : ""}</small></article>`).join("")}</div>` : empty("Nenhuma tentativa registrada para este envio.")}
         <h3 class="automation-subject">Eventos de webhook</h3>
         ${item.webhooks?.length ? `<div class="timeline">${item.webhooks.map((w) => `<article class="event"><h3>${esc(w.eventType)} · ${esc(webhookLabel[w.processingStatus] || w.processingStatus)}</h3><p>${esc(w.provider)}${w.mappedStatus ? " · " + esc(w.mappedStatus) : ""}${w.processingError ? " · " + esc(w.processingError) : ""}</p><small>${time(w.occurredAt || w.createdAt)}</small></article>`).join("")}</div>` : empty("Nenhum webhook recebido para este envio.")}`,
-        button("Fechar", "close"),
+        `${item.occurrenceId ? button("Auditar ocorrência", "occurrence-audit", item.occurrenceId, "secondary") : ""}${button("Fechar", "close")}`,
         true,
       );
     } catch (err) {
       if (user && reqId === currentMessageDetailReqId) {
         toast(err.message, "error");
       }
+    }
+  }
+  function renderOccurrenceAuditModal() {
+    const occ = occurrenceAuditState.occurrence;
+    const totals = occurrenceAuditState.totals || {
+      total: 0,
+      pendente: 0,
+      aceito: 0,
+      entregue: 0,
+      bloqueado: 0,
+      falha: 0,
+    };
+    const pagination = occurrenceAuditState.pagination || {
+      page: 1,
+      pageSize: 20,
+      total: 0,
+      totalPages: 1,
+    };
+    const activeStatus = occurrenceAuditState.filters.status || "";
+    const activeQuery = occurrenceAuditState.filters.q || "";
+    const statusTone = (status) =>
+      status === "falha" || status === "bloqueado"
+        ? "red"
+        : status === "pendente" || status === "aceito"
+          ? "gold"
+          : "";
+
+    const statusFilters = [
+      ["", `Todos (${totals.total})`],
+      ["entregue", `Entregues (${totals.entregue})`],
+      ["aceito", `Aceitos (${totals.aceito})`],
+      ["bloqueado", `Bloqueados (${totals.bloqueado})`],
+      ["falha", `Falhas (${totals.falha})`],
+      ["pendente", `Pendentes (${totals.pendente})`],
+    ];
+
+    const headerHTML = occ
+      ? `<h3>${esc(occ.campaignSubject)}</h3>
+         <p class="automation-subject">
+           ${badge(occ.statusLabel, occ.status === "falhou" || occ.status === "cancelada" ? "red" : occ.status === "executada" ? "" : "gold")}
+           ${badge(`v${occ.versionNumber}`, "gray")}
+           ${badge(occ.competence, "gold")}
+         </p>
+         <dl class="details">
+           <div><dt>Agendada para</dt><dd>${time(occ.scheduledFor)}</dd></div>
+           <div><dt>Executada em</dt><dd>${occ.executedAt ? time(occ.executedAt) : "—"}</dd></div>
+           <div><dt>Fuso horário</dt><dd>${esc(occ.timeZone)}</dd></div>
+           <div><dt>Tentativas da ocorrência</dt><dd>${Number(occ.attempts || 0)}</dd></div>
+         </dl>
+         ${occ.ignoredReason ? `<p class="notice red">Motivo da ocorrência ignorada: ${esc(occ.ignoredReason)}</p>` : ""}`
+      : "";
+
+    const metricsHTML = occ
+      ? `<div class="metrics" aria-label="Resumo por estado dos destinatários">
+          ${metric("Destinatários", totals.total, "Total na ocorrência", "mail")}
+          ${metric("Entregues", totals.entregue, "Confirmados", "check")}
+          ${metric("Aceitos", totals.aceito, "Aceitos pelo provedor", "clock", true)}
+          ${metric("Bloqueados", totals.bloqueado, "Opt-out ou inelegível", "shield", true)}
+          ${metric("Falhas", totals.falha, "Falha de entrega", "close", true)}
+        </div>`
+      : "";
+
+    const filtersHTMLBlock = `<div class="filters" style="margin-top:14px">
+      <div class="flex" role="group" aria-label="Filtrar destinatários por estado" style="flex-wrap:wrap;gap:6px">
+        ${statusFilters
+          .map(
+            ([value, label]) =>
+              `<button type="button" class="btn ${activeStatus === value ? "" : "secondary"} small" data-action="occurrence-audit-status" data-id="${esc(value)}" aria-pressed="${activeStatus === value ? "true" : "false"}">${esc(label)}</button>`,
+          )
+          .join("")}
+      </div>
+      <form id="occurrence-audit-filter-form" class="flex" style="margin-top:10px;gap:8px;flex-wrap:wrap">
+        <input type="search" name="occurrenceAuditQuery" value="${esc(activeQuery)}" aria-label="Buscar destinatário ou justificativa na ocorrência" placeholder="Buscar destinatário, e-mail ou justificativa…">
+        <button type="submit" class="btn secondary small">Filtrar</button>
+        ${activeStatus || activeQuery ? button("Limpar filtros", "occurrence-audit-clear", "", "quiet small") : ""}
+      </form>
+    </div>`;
+
+    let listHTML = "";
+    if (occurrenceAuditState.error) {
+      listHTML = `<div class="notice red" role="alert" style="margin-top:14px;display:flex;align-items:center;justify-content:space-between"><span><strong>Erro ao carregar auditoria:</strong> ${esc(occurrenceAuditState.error)}</span>${button("Tentar novamente", "occurrence-audit-retry", "", "secondary small")}</div>`;
+    } else if (
+      occurrenceAuditState.loading &&
+      !occurrenceAuditState.items.length
+    ) {
+      listHTML = `<div class="contacts-loading" aria-live="polite" style="padding:32px;text-align:center"><div class="empty">${icon("clock")}Carregando auditoria da ocorrência por destinatário…</div></div>`;
+    } else if (!occurrenceAuditState.items.length) {
+      listHTML = empty(
+        activeStatus || activeQuery
+          ? "Nenhum destinatário encontrado para os filtros aplicados nesta ocorrência."
+          : "Nenhum destinatário registrado nesta ocorrência.",
+      );
+    } else {
+      const rows = occurrenceAuditState.items
+        .map((item) => {
+          const recipientTitle = item.recipientName
+            ? `<strong>${esc(item.recipientName)}</strong><small class="automation-meta">${esc(item.recipientEmail)}</small>`
+            : `<strong>${esc(item.recipientEmail)}</strong>`;
+          const justificationCell = item.formalJustification
+            ? `<span class="notice red" style="display:inline-block;margin:0;padding:4px 8px">${esc(item.formalJustification)}</span>${item.justificationCode && !item.formalJustification.includes(item.justificationCode) ? `<small class="automation-meta">Código: ${esc(item.justificationCode)}</small>` : ""}`
+            : `<span class="muted">${item.status === "entregue" ? "Entrega confirmada" : item.status === "aceito" ? "Aceito pelo provedor" : "Sem bloqueio ou falha"}</span>`;
+          const timestamp =
+            item.deliveredAt ||
+            item.blockedAt ||
+            item.failedAt ||
+            item.acceptedAt ||
+            item.sentAt;
+          const totalAttempts = Number(item.totalAttempts || 0);
+          return `<tr>
+            <td>${recipientTitle}</td>
+            <td>${badge(item.statusLabel, statusTone(item.status))}<small class="automation-meta">${totalAttempts} ${totalAttempts === 1 ? "tentativa" : "tentativas"}</small></td>
+            <td>${justificationCell}</td>
+            <td>${time(timestamp)}${item.provider ? `<small class="automation-meta">${esc(item.provider)}</small>` : ""}</td>
+            <td>${button("Envio", "message-history-detail", item.id, "quiet small")}</td>
+          </tr>`;
+        })
+        .join("");
+
+      listHTML = `<div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>Destinatário</th><th>Estado</th><th>Justificativa formal</th><th>Atualização</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+      <div class="flex between" style="padding:12px 0 0;border-top:1px solid var(--line);margin-top:12px">
+        <small>${pagination.total} ${pagination.total === 1 ? "destinatário" : "destinatários"} · Página ${pagination.page} de ${pagination.totalPages}</small>
+        <div class="flex">
+          <button type="button" class="btn secondary small" data-action="occurrence-audit-prev" ${pagination.page <= 1 ? "disabled" : ""}>Anterior</button>
+          <button type="button" class="btn secondary small" data-action="occurrence-audit-next" ${pagination.page >= pagination.totalPages ? "disabled" : ""}>Próxima</button>
+        </div>
+      </div>`;
+    }
+
+    modal(
+      "Auditoria da ocorrência por destinatário",
+      `${headerHTML}${metricsHTML}${filtersHTMLBlock}${listHTML}`,
+      button("Fechar", "close"),
+      true,
+    );
+
+    const filterForm = $("#occurrence-audit-filter-form", $("#modal"));
+    if (filterForm) {
+      filterForm.onsubmit = (e) => {
+        e.preventDefault();
+        const input = $("[name=occurrenceAuditQuery]", filterForm);
+        occurrenceAuditState.filters.q = input
+          ? String(input.value || "").trim()
+          : "";
+        occurrenceAuditState.pagination.page = 1;
+        openServerOccurrenceAudit(occurrenceAuditState.occurrenceId);
+      };
+    }
+  }
+
+  async function openServerOccurrenceAudit(
+    occurrenceId,
+    { reset = false } = {},
+  ) {
+    if (!user || typeof fetch !== "function" || !occurrenceId) return;
+    if (reset || occurrenceAuditState.occurrenceId !== occurrenceId) {
+      occurrenceAuditState = {
+        occurrenceId,
+        occurrence: null,
+        items: [],
+        totals: null,
+        pagination: { page: 1, pageSize: 20, total: 0, totalPages: 1 },
+        filters: { status: "", q: "" },
+        loading: true,
+        error: null,
+      };
+    } else {
+      occurrenceAuditState.loading = true;
+      occurrenceAuditState.error = null;
+    }
+
+    currentMessageDetailReqId++;
+    const reqId = ++currentOccurrenceAuditReqId;
+    renderOccurrenceAuditModal();
+
+    try {
+      const params = new URLSearchParams({
+        page: String(occurrenceAuditState.pagination.page),
+        pageSize: String(occurrenceAuditState.pagination.pageSize || 20),
+      });
+      if (occurrenceAuditState.filters.status) {
+        params.set("status", occurrenceAuditState.filters.status);
+      }
+      if (occurrenceAuditState.filters.q) {
+        params.set("q", occurrenceAuditState.filters.q);
+      }
+
+      const res = await fetch(
+        `/api/messages/occurrences/${encodeURIComponent(occurrenceId)}/recipients?${params.toString()}`,
+        { cache: "no-store" },
+      );
+      if (!user || reqId !== currentOccurrenceAuditReqId) return;
+      if (res.status === 401) {
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!user || reqId !== currentOccurrenceAuditReqId) return;
+
+      occurrenceAuditState.loading = false;
+      if (!res.ok || !data.occurrence) {
+        occurrenceAuditState.error =
+          data.error ||
+          "Não foi possível carregar a auditoria da ocorrência por destinatário.";
+      } else {
+        occurrenceAuditState.occurrence = data.occurrence;
+        occurrenceAuditState.items = Array.isArray(data.items)
+          ? data.items
+          : [];
+        occurrenceAuditState.totals = data.totals || null;
+        occurrenceAuditState.pagination = data.pagination || {
+          page: 1,
+          pageSize: 20,
+          total: 0,
+          totalPages: 1,
+        };
+        occurrenceAuditState.error = null;
+      }
+      renderOccurrenceAuditModal();
+    } catch (err) {
+      if (!user || reqId !== currentOccurrenceAuditReqId) return;
+      occurrenceAuditState.loading = false;
+      occurrenceAuditState.error =
+        err.message ||
+        "Não foi possível carregar a auditoria da ocorrência por destinatário.";
+      renderOccurrenceAuditModal();
     }
   }
   function funnelContact(id) {
@@ -1038,6 +1292,8 @@ export function createCRMController(model) {
     contactsLoading = false;
     contactsError = null;
     currentContactsReqId++;
+    currentProfileReqId++;
+    currentContactEmailReqId++;
     currentAdherenceReqId++;
     currentSuspensionReqId++;
     lastContactsRequestKey = "";
@@ -1046,7 +1302,9 @@ export function createCRMController(model) {
     listsError = null;
     currentListsReqId++;
     currentListDetailReqId++;
+    currentListContactsReqId++;
     currentImportReportReqId++;
+    invalidateCampaignRequests();
     messageHistoryItems = null;
     messageHistoryTotals = {
       total: 0,
@@ -1082,6 +1340,17 @@ export function createCRMController(model) {
     currentSchedulesReqId++;
     pendingScheduleActions.clear();
     currentMessageDetailReqId++;
+    currentOccurrenceAuditReqId++;
+    occurrenceAuditState = {
+      occurrenceId: "",
+      occurrence: null,
+      items: [],
+      totals: null,
+      pagination: { page: 1, pageSize: 20, total: 0, totalPages: 1 },
+      filters: { status: "", q: "" },
+      loading: false,
+      error: null,
+    };
     funnelLoading = false;
     funnelError = null;
     currentFunnelReqId++;
@@ -1117,6 +1386,7 @@ export function createCRMController(model) {
     if (next === "automations") next = "emails";
     if (["dashboard", "reports", "users", "audit"].includes(next)) admin();
     currentImportReportReqId++;
+    currentListContactsReqId++;
     if (page !== next) selectedContacts.clear();
     page = next;
     filters = {
@@ -1138,11 +1408,15 @@ export function createCRMController(model) {
     contactsLoading = false;
     contactsError = null;
     currentContactsReqId++;
+    currentProfileReqId++;
+    currentContactEmailReqId++;
     currentAdherenceReqId++;
     currentSuspensionReqId++;
     currentMessageHistoryReqId++;
     currentMessageDetailReqId++;
     currentSchedulesReqId++;
+    currentOccurrenceAuditReqId++;
+    invalidateCampaignRequests();
     lastContactsRequestKey = "";
     serverFunnel = null;
     funnelError = null;
@@ -1833,6 +2107,7 @@ export function createCRMController(model) {
         emailTab = "messages";
         currentMessageHistoryReqId++;
         currentMessageDetailReqId++;
+        currentOccurrenceAuditReqId++;
         if (page !== "emails") navigate("emails");
         else render();
         toast("E-mail ativado. Os envios do sistema são simulados.");
@@ -2044,7 +2319,7 @@ export function createCRMController(model) {
             <td><strong>${esc(item.subject)}</strong><small class="automation-meta">${esc(recipient)}</small></td>
             <td><strong>${esc(item.originLabel)}</strong>${item.originDetail ? ` · <span class="muted">${esc(item.originDetail)}</span>` : ""}<small class="automation-meta">Remetente: ${esc(sender)} · Solicitado por ${esc(item.requestedByName)}</small></td>
             <td>${badge(item.statusLabel, statusTone(item.status))}<small class="automation-meta">${item.totalAttempts} ${item.totalAttempts === 1 ? "tentativa" : "tentativas"}</small></td>
-            <td>${button("Detalhes", "message-history-detail", item.id, "quiet small")}</td>
+            <td><div class="flex">${item.occurrenceId ? button("Auditar ocorrência", "occurrence-audit", item.occurrenceId, "secondary small") : ""}${button("Detalhes", "message-history-detail", item.id, "quiet small")}</div></td>
           </tr>`;
         })
         .join("");
@@ -3145,12 +3420,38 @@ export function createCRMController(model) {
     });
   }
   let returnFocus;
+  function invalidateCampaignRequests() {
+    currentCampaignReqId++;
+    if (campaignAbort) {
+      try {
+        campaignAbort.abort();
+      } catch {}
+      campaignAbort = null;
+    }
+  }
+  function startCampaignAbortController() {
+    if (campaignAbort) {
+      try {
+        campaignAbort.abort();
+      } catch {}
+      campaignAbort = null;
+    }
+    const controller =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
+    campaignAbort = controller;
+    return controller;
+  }
   function closeModal() {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
+    currentProfileReqId++;
+    currentContactEmailReqId++;
     currentListDetailReqId++;
+    currentListContactsReqId++;
     currentImportReportReqId++;
+    invalidateCampaignRequests();
     currentMessageDetailReqId++;
+    currentOccurrenceAuditReqId++;
     const m = $("#modal");
     if (m.open) m.close();
     m.markup = "";
@@ -3528,14 +3829,17 @@ export function createCRMController(model) {
       (isContactsListingPage() || isUuid(id) || serverContactCache.has(id));
 
     if (shouldUseApi) {
+      const reqId = ++currentProfileReqId;
       try {
         const res = await fetch(`/api/contacts/${id}`, { cache: "no-store" });
+        if (!user || reqId !== currentProfileReqId) return;
         if (res.status === 401) {
           logout("Sua sessão expirou. Entre novamente.");
           return;
         }
         if (res.ok) {
           const data = await res.json();
+          if (!user || reqId !== currentProfileReqId) return;
           if (data.contact) {
             activeProfileContact = data.contact;
             serverContactCache.set(data.contact.id, data.contact);
@@ -3543,27 +3847,26 @@ export function createCRMController(model) {
             return;
           }
         }
-        if (res.status === 404) {
+        const errData = await res.json().catch(() => ({}));
+        if (!user || reqId !== currentProfileReqId) return;
+        if (res.status === 503 && errData.code === "DATABASE_NOT_CONFIGURED") {
           const fallback = findContactById(id);
-          if (fallback && !isUuid(id)) {
+          if (fallback) {
             renderProfileModal(fallback);
             return;
           }
-          toast("Contato não encontrado.", "error");
+        }
+        if (res.status === 404) {
+          toast(errData.error || "Contato não encontrado.", "error");
           return;
         }
-        const errData = await res.json().catch(() => ({}));
         toast(
           errData.error || "Não foi possível carregar a ficha do contato.",
           "error",
         );
         return;
       } catch (err) {
-        const fallback = findContactById(id);
-        if (fallback) {
-          renderProfileModal(fallback);
-          return;
-        }
+        if (!user || reqId !== currentProfileReqId) return;
         toast(
           err.message || "Não foi possível carregar a ficha do contato.",
           "error",
@@ -3964,6 +4267,132 @@ export function createCRMController(model) {
         if (!Number.isNaN(selected.getTime()) && selected > new Date()) {
           dateInput.value = updateMax();
         }
+      };
+    }
+  }
+  function contactMailForm(id) {
+    const c =
+      (activeProfileContact?.id === id ? activeProfileContact : null) ||
+      serverContactCache.get(id) ||
+      findContactById(id);
+    if (!c) throw Error("Contato não encontrado.");
+
+    const optOutRec = c.optOutDetails || getActiveOptOutRec(state, id);
+    const hasOptOut = !!(c.optOut || optOutRec);
+    if (hasOptOut) {
+      throw Error(
+        "Envio recusado: contato descadastrado (opt-out ativo) para e-mail.",
+      );
+    }
+    if (!c.email || !String(c.email).trim()) {
+      throw Error("Este contato não possui e-mail cadastrado.");
+    }
+
+    const onServer = typeof fetch === "function" && isUuid(c.id);
+    let lastPayload = "";
+    let idempotencyKey = "";
+
+    formModal(
+      "Enviar mensagem individual",
+      `<div class="notice green" style="margin-bottom:16px">Para <b>${esc(c.name)}</b> &lt;${esc(c.email)}&gt;</div>${field("Assunto da mensagem *", "subject", "", "text", 'required maxlength="180" placeholder="Ex.: Agradecimento e próximos passos"')}<div class="field"><label for="f-body">Mensagem *</label><textarea id="f-body" name="body" required maxlength="10000" rows="6" placeholder="Escreva sua mensagem personalizada para este contato…"></textarea><small id="f-body-count" class="muted">0 / 10000</small></div><small>O envio respeita a trava de opt-out, é registrado no Hub Central de Envios e aparece na linha do tempo.</small>`,
+      async (d) => {
+        const subject = String(d.subject ?? "").trim();
+        const body = String(d.body ?? "").trim();
+        if (!subject) throw Error("Informe o assunto da mensagem.");
+        if (/[\r\n\0]/.test(subject)) {
+          throw Error("O assunto contém caracteres inválidos.");
+        }
+        if (subject.length > 180) {
+          throw Error("O assunto não pode ultrapassar 180 caracteres.");
+        }
+        if (!body) throw Error("Informe o conteúdo da mensagem.");
+        if (body.length > 10000) {
+          throw Error("A mensagem não pode ultrapassar 10000 caracteres.");
+        }
+
+        if (onServer) {
+          const reqId = ++currentContactEmailReqId;
+          const payloadObj = { assunto: subject, mensagem: body };
+          const serialized = JSON.stringify(payloadObj);
+          if (!idempotencyKey || serialized !== lastPayload) {
+            idempotencyKey = generateIdempotencyKey();
+            lastPayload = serialized;
+          }
+
+          const response = await fetch(`/api/contacts/${id}/email`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "Idempotency-Key": idempotencyKey,
+            },
+            body: serialized,
+          });
+          if (!user || reqId !== currentContactEmailReqId) return;
+          if (response.status === 401) {
+            logout("Sua sessão expirou. Entre novamente.");
+            return;
+          }
+          const result = await response.json().catch(() => ({}));
+          if (!user || reqId !== currentContactEmailReqId) return;
+          if (
+            response.status === 503 &&
+            result.code === "DATABASE_NOT_CONFIGURED"
+          ) {
+            activeUser();
+            if (!state.contacts.some((item) => item.id === c.id)) {
+              state.contacts.push({
+                ...c,
+                history: Array.isArray(c.history) ? [...c.history] : [],
+                payments: Array.isArray(c.payments) ? [...c.payments] : [],
+              });
+            }
+            D.send(state, user, [id], subject, body);
+            save();
+            render();
+            await profile(id);
+            if (!user || reqId !== currentContactEmailReqId) return;
+            if ($f("#modal-form")) closeModal();
+            toast("E-mail individual registrado na linha do tempo.");
+            return;
+          }
+          if (!response.ok) {
+            if (response.status === 409 && result.code === "CONTACT_OPT_OUT") {
+              await profile(id);
+              if (!user || reqId !== currentContactEmailReqId) return;
+              toast(
+                result.error ||
+                  "Envio recusado: contato descadastrado (opt-out ativo) para e-mail.",
+                "error",
+              );
+              return;
+            }
+            throw Error(result.error || "Não foi possível enviar o e-mail.");
+          }
+
+          await profile(id);
+          if (!user || reqId !== currentContactEmailReqId) return;
+          if ($f("#modal-form")) closeModal();
+          toast("E-mail individual enviado e registrado na linha do tempo.");
+          return;
+        }
+
+        activeUser();
+        D.send(state, user, [id], subject, body);
+        save();
+        closeModal();
+        render();
+        await profile(id);
+        toast("E-mail individual registrado na linha do tempo.");
+      },
+      "Enviar e-mail",
+    );
+
+    const bodyEl = $f("#f-body");
+    const counterEl = $f("#f-body-count");
+    if (bodyEl && counterEl) {
+      counterEl.textContent = `${bodyEl.value.length} / 10000`;
+      bodyEl.oninput = () => {
+        counterEl.textContent = `${bodyEl.value.length} / 10000`;
       };
     }
   }
@@ -4426,7 +4855,7 @@ export function createCRMController(model) {
       : `<p class="muted" style="margin-top:18px">Nenhum lote importado para esta lista.</p>`;
     modal(
       esc(l.name),
-      `<p class="muted" style="margin-bottom:12px">${esc(l.description)}</p><div class="flex" style="flex-wrap:wrap;margin-bottom:16px">${badge(l.category, "gold")}${l.status === "arquivada" ? badge("Arquivada", "gray") : ""}<span class="muted">${l.contactCount} ${l.contactCount === 1 ? "contato vinculado" : "contatos vinculados"}</span>${l.status !== "arquivada" ? button("Importar CSV / Excel", "import", l.id, "small", "upload") : ""}${button("Editar lista", "list", l.id, "quiet small", "edit")}</div><form class="filters" id="list-detail-filters" data-list-id="${esc(l.id)}"><div class="search">${icon("search")}<input name="q" type="search" aria-label="Buscar contatos da lista" placeholder="Buscar por nome ou e-mail…" value="${esc(listDetailFilters.q)}"></div><select name="funnel" aria-label="Filtrar por funil"><option value="">Todos os funis</option>${["Inbound", "Outbound"].map((f) => `<option${f === listDetailFilters.funnel ? " selected" : ""}>${f}</option>`).join("")}</select><button class="btn secondary small" type="submit">Filtrar</button></form>${members.length ? `<div class="table-wrap"><table><thead><tr><th>Contato</th><th>Origem</th><th>Na lista desde</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${totalMembers > members.length ? `<p class="muted">Exibindo ${members.length} de ${totalMembers} contatos. Refine a busca.</p>` : ""}` : empty(filtered ? "Nenhum contato encontrado para estes filtros." : "Esta lista ainda não tem contatos vinculados.")}${importBlock}`,
+      `<p class="muted" style="margin-bottom:12px">${esc(l.description)}</p><div class="flex" style="flex-wrap:wrap;margin-bottom:16px">${badge(l.category, "gold")}${l.status === "arquivada" ? badge("Arquivada", "gray") : ""}<span class="muted">${l.contactCount} ${l.contactCount === 1 ? "contato vinculado" : "contatos vinculados"}</span>${l.status !== "arquivada" ? button("Importar CSV / Excel", "import", l.id, "small", "upload") + button("Adicionar contatos", "list-contacts", l.id, "secondary small", "plus") : ""}${button("Editar lista", "list", l.id, "quiet small", "edit")}</div><form class="filters" id="list-detail-filters" data-list-id="${esc(l.id)}"><div class="search">${icon("search")}<input name="q" type="search" aria-label="Buscar contatos da lista" placeholder="Buscar por nome ou e-mail…" value="${esc(listDetailFilters.q)}"></div><select name="funnel" aria-label="Filtrar por funil"><option value="">Todos os funis</option>${["Inbound", "Outbound"].map((f) => `<option${f === listDetailFilters.funnel ? " selected" : ""}>${f}</option>`).join("")}</select><button class="btn secondary small" type="submit">Filtrar</button></form>${members.length ? `<div class="table-wrap"><table><thead><tr><th>Contato</th><th>Origem</th><th>Na lista desde</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${totalMembers > members.length ? `<p class="muted">Exibindo ${members.length} de ${totalMembers} contatos. Refine a busca.</p>` : ""}` : empty(filtered ? "Nenhum contato encontrado para estes filtros." : "Esta lista ainda não tem contatos vinculados.")}${importBlock}`,
       "",
       true,
     );
@@ -4710,13 +5139,33 @@ export function createCRMController(model) {
     toast("Relatório CSV exportado.");
   }
   function listContacts(id) {
-    const l = state.lists.find((l) => l.id === id),
-      chosen = new Set();
+    const onServer = !listsDemoMode;
+    const l = onServer
+      ? serverListById(id)
+      : state.lists.find((item) => item.id === id);
+    if (!l) {
+      throw Error("Lista não encontrada. Atualize a página.");
+    }
+    if (onServer && l.status === "arquivada") {
+      throw Error("Não é possível adicionar contatos a uma lista arquivada.");
+    }
+    const chosen = new Set(),
+      excluded = new Set();
     let current = [];
+    let selectAllMatching = false;
+    let allMatchingFilters = null;
+    let allMatchingTotal = 0;
+    let serverTotalCount = 0;
+    let modalPage = 1;
+    let modalTotalPages = 1;
+    let lastSubmitPayloadKey = "";
+    let submitIdempotencyKey = "";
+    const modalPageSize = 50;
+
     formModal(
       "Adicionar à nossa rede",
       `<p>${esc(l.name)}</p><div class="form-grid segment-filters">${field("Buscar nome ou e-mail", "q", "", "search")}${selectField(
-        "Vínculo",
+        "Tipo/vínculo",
         "link",
         [
           ["donors", "Doadores"],
@@ -4724,77 +5173,278 @@ export function createCRMController(model) {
         ],
         "",
         "Todos os contatos",
-      )}${selectField("Status de doador", "status", D.DONOR_STATUSES, "", "Todos os status")}${selectField("Modalidade", "mode", ["Recorrente", "Pontual"], "", "Todas")}${selectField("Identificação", "enrolled", [["yes", "Sócio Inscrito"]], "", "Todas")}${selectField("Origem", "origin", D.ORIGINS, "", "Todas")}${selectField("Classificação", "direction", ["Inbound", "Outbound"], "", "Todas")}${selectField("Destinação recebida", "destination", D.DESTINATIONS, "", "Todas")}${field("Pagamento a partir de", "start", "", "date")}${field("Pagamento até", "end", "", "date")}</div><div class="selection-summary" aria-live="polite"></div><label class="select-filtered"><input type="checkbox" id="list-all"> Selecionar todos os resultados <span id="list-count"></span></label>${button("Limpar seleção", "list-clear-local", "", "quiet small")}<div class="check-list" id="list-results"></div>`,
-      () => {
-        if (!chosen.size) throw Error("Selecione pelo menos um contato.");
-        const n = D.addToList(state, user, id, [...chosen]);
-        save();
+      )}${selectField("Origem", "origin", D.ORIGINS, "", "Todas")}${selectField("Etapa", "stage", D.STAGES.map((name, index) => [String(index), name]), "", "Todas as etapas")}${selectField("Status de doador", "status", D.DONOR_STATUSES, "", "Todos os status")}${selectField("Modalidade", "mode", ["Recorrente", "Pontual"], "", "Todas")}${selectField("Identificação", "enrolled", [["yes", "Sócio Inscrito"]], "", "Todas")}${selectField("Classificação", "direction", ["Inbound", "Outbound"], "", "Todas")}${selectField("Responsável", "owner", availableUsers().map((u) => [u.id, u.name]), "", "Todos")}${field("Período", "period", "", "month")}</div><div class="selection-summary" aria-live="polite"></div><label class="select-filtered"><input type="checkbox" id="list-all"> Selecionar todos os resultados <span id="list-count"></span></label>${button("Limpar seleção", "list-clear-local", "", "quiet small")}<div class="check-list" id="list-results"></div><div id="list-pagination" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px"></div>`,
+      async () => {
+        const hasExplicit = chosen.size > 0;
+        const hasGlobal = selectAllMatching && allMatchingTotal - excluded.size > 0;
+        if (!hasExplicit && !hasGlobal) throw Error("Selecione pelo menos um contato.");
+
+        if (!onServer || typeof fetch !== "function") {
+          const idsToAdd = selectAllMatching
+            ? D.segmentContacts(
+                state,
+                Object.fromEntries(runtime.formEntries(f)),
+                l.contacts,
+              )
+                .map((c) => c.id)
+                .filter((cid) => !excluded.has(cid))
+            : [...chosen];
+          if (!idsToAdd.length) throw Error("Selecione pelo menos um contato.");
+          const n = D.addToList(state, user, id, idsToAdd);
+          save();
+          closeModal();
+          render();
+          listDetail(id);
+          toast(n + " contatos adicionados, sem duplicidades.");
+          return;
+        }
+
+        const payload = selectAllMatching
+          ? {
+              selection: {
+                mode: "all_matching",
+                filters: allMatchingFilters || currentFilters(),
+                excludedContactIds: [...excluded],
+              },
+            }
+          : {
+              selection: { mode: "explicit", contactIds: [...chosen] },
+            };
+
+        const payloadKey = JSON.stringify(payload);
+        if (payloadKey !== lastSubmitPayloadKey) {
+          lastSubmitPayloadKey = payloadKey;
+          submitIdempotencyKey = generateIdempotencyKey();
+        }
+
+        const reqId = ++currentListContactsReqId;
+        const response = await fetch(`/api/lists/${encodeURIComponent(id)}/contacts/bulk`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": submitIdempotencyKey,
+          },
+          body: payloadKey,
+        });
+        if (!user || reqId !== currentListContactsReqId || !$("#modal").open) return;
+        if (response.status === 401) {
+          closeModal();
+          logout("Sua sessão expirou. Entre novamente.");
+          return;
+        }
+        const result = await response.json().catch(() => ({}));
+        if (!user || reqId !== currentListContactsReqId || !$("#modal").open) return;
+        if (!response.ok) {
+          throw Error(result?.error || "Não foi possível incluir os contatos na lista.");
+        }
+        const n = Number(result?.added ?? 0);
+        const already = Number(result?.alreadyLinked ?? 0);
+
         closeModal();
-        render();
-        listDetail(id);
-        toast(n + " contatos adicionados, sem duplicidades.");
+        await fetchServerLists();
+        await serverListDetail(id, true);
+        toast(n + " contatos adicionados. " + already + " já estavam na lista.");
       },
       "Adicionar contatos",
       true,
     );
     const f = $("#modal-form"),
       results = $("#list-results"),
+      pagination = $("#list-pagination"),
       all = $("#list-all");
-    const summary = () => {
-      const n = current.filter((c) => chosen.has(c.id)).length;
-      all.checked = current.length > 0 && n === current.length;
-      all.indeterminate = n > 0 && n < current.length;
-      all.disabled = !current.length;
-      $(".selection-summary", f).textContent =
-        chosen.size +
-        " selecionados · " +
-        [...chosen].filter((id) => !current.some((c) => c.id === id)).length +
-        " fora do resultado atual";
-      $("#list-count").textContent = "(" + current.length + ")";
+
+    const currentFilters = () => {
+      const raw = Object.fromEntries(runtime.formEntries(f));
+      const filters = {};
+      if (raw.q && String(raw.q).trim()) filters.q = String(raw.q).trim();
+      if (raw.origin && String(raw.origin).trim()) filters.origin = String(raw.origin).trim();
+      if (raw.stage !== "" && raw.stage !== undefined) filters.stage = String(raw.stage);
+      if (raw.link && String(raw.link).trim()) filters.tab = String(raw.link).trim();
+      if (raw.status && String(raw.status).trim()) filters.status = String(raw.status).trim();
+      if (raw.mode && String(raw.mode).trim()) filters.mode = String(raw.mode).trim();
+      if (raw.enrolled === "yes") filters.enrolled = true;
+      if (raw.direction && String(raw.direction).trim()) filters.funnel = String(raw.direction).trim();
+      if (raw.owner && String(raw.owner).trim()) filters.owner = String(raw.owner).trim();
+      if (raw.period && String(raw.period).trim()) filters.period = String(raw.period).trim();
+      return filters;
     };
-    const update = () => {
+
+    const selectedCount = () => {
+      if (selectAllMatching) return Math.max(0, allMatchingTotal - excluded.size);
+      return chosen.size;
+    };
+
+    const isChecked = (contactId) => {
+      if (selectAllMatching) return !excluded.has(contactId);
+      return chosen.has(contactId);
+    };
+
+    const summary = () => {
+      const visibleSelected = current.filter((c) => isChecked(c.id)).length;
+      all.checked = current.length > 0 && visibleSelected === current.length && (selectAllMatching || chosen.size > 0);
+      all.indeterminate = visibleSelected > 0 && visibleSelected < current.length;
+      all.disabled = !current.length && serverTotalCount === 0;
+      const outside = selectAllMatching
+        ? Math.max(0, allMatchingTotal - excluded.size - visibleSelected)
+        : [...chosen].filter((cid) => !current.some((c) => c.id === cid)).length;
+      const totalLabel = selectAllMatching ? ` de ${allMatchingTotal} resultado(s) filtrado(s)` : "";
+      $(".selection-summary", f).textContent =
+        selectedCount() + " selecionados" + totalLabel + " · " + outside + " fora do resultado atual";
+      $("#list-count").textContent =
+        "(" + current.length + " nesta página · " + serverTotalCount + " no total)";
+    };
+
+    const renderPagination = () => {
+      if (modalTotalPages <= 1) {
+        pagination.markup = "";
+        return;
+      }
+      pagination.markup = `<button type="button" class="btn quiet small" id="list-prev-page" ${modalPage <= 1 ? "disabled" : ""}>Anterior</button><span style="font-size:12px">Página ${modalPage} de ${modalTotalPages}</span><button type="button" class="btn quiet small" id="list-next-page" ${modalPage >= modalTotalPages ? "disabled" : ""}>Próxima</button>`;
+      const prevBtn = $("#list-prev-page", f);
+      const nextBtn = $("#list-next-page", f);
+      if (prevBtn) {
+        prevBtn.onclick = () => {
+          if (modalPage > 1) {
+            modalPage -= 1;
+            update();
+          }
+        };
+      }
+      if (nextBtn) {
+        nextBtn.onclick = () => {
+          if (modalPage < modalTotalPages) {
+            modalPage += 1;
+            update();
+          }
+        };
+      }
+    };
+
+    const renderResults = () => {
+      results.markup =
+        current
+          .map(
+            (c) =>
+              `<label><input type="checkbox" value="${esc(c.id)}" ${isChecked(c.id) ? "checked" : ""}>${esc(c.name)} <small>${esc(c.plan?.status || "Potencial doador")}${c.enrolled || D.enrolled(state, c) ? " · Sócio Inscrito" : ""} · ${esc(c.email || D.formatPhone(c.phone))}</small></label>`,
+          )
+          .join("") || empty("Nenhum contato atende aos filtros.");
+      results.findAll("input").forEach(
+        (el) =>
+        (el.onchange = () => {
+          if (selectAllMatching) {
+            if (el.checked) excluded.delete(el.value);
+            else excluded.add(el.value);
+          } else {
+            el.checked ? chosen.add(el.value) : chosen.delete(el.value);
+          }
+          summary();
+        }),
+      );
+      renderPagination();
+      summary();
+    };
+
+    const update = async () => {
+      const reqId = ++currentListContactsReqId;
       try {
-        current = D.segmentContacts(
-          state,
-          Object.fromEntries(runtime.formEntries(f)),
-          l.contacts,
-        );
+        if (onServer && typeof fetch === "function") {
+          const activeFilters = currentFilters();
+          const params = new URLSearchParams({
+            page: String(modalPage),
+            pageSize: String(modalPageSize),
+          });
+          for (const [k, v] of Object.entries(activeFilters)) {
+            if (v !== undefined && v !== "") params.set(k, String(v));
+          }
+          const res = await fetch(`/api/contacts?${params.toString()}`, { cache: "no-store" });
+          if (!user || reqId !== currentListContactsReqId || !$("#modal").open) return;
+          if (res.status === 401) {
+            closeModal();
+            logout("Sua sessão expirou. Entre novamente.");
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (!user || reqId !== currentListContactsReqId || !$("#modal").open) return;
+          if (!res.ok) {
+            throw Error(data?.error || "Não foi possível carregar os contatos.");
+          }
+          current = Array.isArray(data.contacts) ? data.contacts : [];
+          serverTotalCount = typeof data.total === "number" ? data.total : current.length;
+          modalTotalPages = Math.max(1, Number(data.totalPages) || 1);
+          modalPage = Math.max(1, Math.min(Number(data.page) || modalPage, modalTotalPages));
+          if (selectAllMatching) {
+            allMatchingTotal = serverTotalCount;
+          }
+        } else {
+          const allLocal = D.segmentContacts(
+            state,
+            Object.fromEntries(runtime.formEntries(f)),
+            l.contacts,
+          );
+          serverTotalCount = allLocal.length;
+          modalTotalPages = Math.max(1, Math.ceil(allLocal.length / modalPageSize));
+          modalPage = Math.max(1, Math.min(modalPage, modalTotalPages));
+          current = allLocal.slice((modalPage - 1) * modalPageSize, modalPage * modalPageSize);
+          if (selectAllMatching) {
+            allMatchingTotal = serverTotalCount;
+          }
+        }
         $(".error", f).textContent = "";
-        results.markup =
-          current
-            .map(
-              (c) =>
-                `<label><input type="checkbox" value="${esc(c.id)}" ${chosen.has(c.id) ? "checked" : ""}>${esc(c.name)} <small>${esc(c.plan?.status || "Potencial doador")}${D.enrolled(state, c) ? " · Sócio Inscrito" : ""} · ${esc(c.email || D.formatPhone(c.phone))}</small></label>`,
-            )
-            .join("") || empty("Nenhum contato atende aos filtros.");
-        results.findAll("input").forEach(
-          (el) =>
-            (el.onchange = () => {
-              el.checked ? chosen.add(el.value) : chosen.delete(el.value);
-              summary();
-            }),
-        );
-        summary();
+        renderResults();
       } catch (e) {
+        if (!user || reqId !== currentListContactsReqId || !$("#modal").open) return;
         current = [];
+        serverTotalCount = 0;
+        modalTotalPages = 1;
         results.markup = "";
+        pagination.markup = "";
         $(".error", f).textContent = e.message;
         summary();
       }
     };
-    $$(".segment-filters input,.segment-filters select", f).forEach(
-      (el) => (el.oninput = update),
-    );
-    all.onchange = () => {
-      current.forEach((c) =>
-        all.checked ? chosen.add(c.id) : chosen.delete(c.id),
-      );
+
+    const handleFilterChange = () => {
+      modalPage = 1;
+      if (selectAllMatching) {
+        selectAllMatching = false;
+        allMatchingFilters = null;
+        allMatchingTotal = 0;
+        excluded.clear();
+        all.checked = false;
+        toast("Seleção global reiniciada: os filtros mudaram.");
+      }
       update();
+    };
+    $$(".segment-filters input", f).forEach((el) => {
+      if (el.type === "month" || el.type === "date") el.onchange = handleFilterChange;
+      else el.oninput = handleFilterChange;
+    });
+    $$(".segment-filters select", f).forEach((el) => {
+      el.onchange = handleFilterChange;
+    });
+    all.onchange = () => {
+      if (all.checked) {
+        selectAllMatching = true;
+        excluded.clear();
+        allMatchingFilters = currentFilters();
+        allMatchingTotal = serverTotalCount;
+      } else {
+        selectAllMatching = false;
+        allMatchingFilters = null;
+        allMatchingTotal = 0;
+        excluded.clear();
+        chosen.clear();
+      }
+      renderResults();
     };
     $("[data-action=list-clear-local]", f).onclick = (e) => {
       e.stopPropagation();
       chosen.clear();
-      update();
+      excluded.clear();
+      selectAllMatching = false;
+      allMatchingFilters = null;
+      allMatchingTotal = 0;
+      renderResults();
     };
     update();
   }
@@ -5136,60 +5786,350 @@ export function createCRMController(model) {
       "Importar contatos",
     );
   }
-  function campaignForm(listId = "", contactId = "") {
-    if (!state.lists.length && !contactId)
-      throw Error("Crie uma lista de contatos antes da campanha.");
+  async function campaignApi(path, payload, headers = {}, options = {}) {
+    const response = await fetch(path, {
+      method: options.method || "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: payload === undefined ? undefined : JSON.stringify(payload),
+      signal: options.signal,
+      cache: options.cache,
+    });
+    if (response.status === 401) {
+      logout("Sua sessão expirou. Entre novamente.");
+      throw Error("Sua sessão expirou. Entre novamente.");
+    }
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = Error(
+        result.error || "Não foi possível concluir a operação da campanha.",
+      );
+      error.status = response.status;
+      error.code = result.code;
+      throw error;
+    }
+    return result;
+  }
+
+  async function loadCampaignLists(signal) {
+    const res = await fetch("/api/lists?status=ativa", {
+      cache: "no-store",
+      signal,
+    });
+    if (res.status === 401) {
+      logout("Sua sessão expirou. Entre novamente.");
+      throw Error("Sua sessão expirou. Entre novamente.");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !Array.isArray(data.lists)) {
+      throw Error(data.error || "Não foi possível carregar as listas de contatos.");
+    }
+    return data.lists;
+  }
+
+  async function campaignForm(listId = "", contactId = "", draft = {}) {
+    const selectedContact = contactId ? findContactById(contactId) : null;
+    if (contactId && !selectedContact) {
+      toast("Contato não encontrado para a campanha.", "error");
+      return;
+    }
+
+    const reqId = ++currentCampaignReqId;
+    const controller = startCampaignAbortController();
+    let activeLists = [];
+    try {
+      activeLists = await loadCampaignLists(controller?.signal);
+    } catch (err) {
+      if (err?.name === "AbortError" || !isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      toast(err.message, "error");
+      return;
+    } finally {
+      if (campaignAbort === controller) campaignAbort = null;
+    }
+    if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+    if (!activeLists.length) {
+      toast("Crie uma lista de contatos ativa antes da campanha.", "error");
+      return;
+    }
+
+    const initialListId =
+      (listId && activeLists.some((l) => l.id === listId) && listId) ||
+      activeLists[0]?.id ||
+      "";
+    const schedule = draft.schedule || defaultCampaignSchedule();
+
     formModal(
       "Uma mensagem pode aproximar",
-      `${
-        contactId
-          ? `<div class="notice green">Para ${esc(state.contacts.find((c) => c.id === contactId).name)}</div>`
-          : selectField(
-              "Lista de destinatários *",
-              "listId",
-              state.lists.map((l) => [l.id, l.name]),
-              listId || state.lists[0]?.id,
-            )
-      }${field("Assunto da mensagem *", "subject", "", "text", 'required maxlength="180"')}<div class="field"><label for="f-body">Mensagem *</label><textarea id="f-body" name="body" required maxlength="10000" rows="6" placeholder="Olá! Queremos compartilhar um pouco do que estamos construindo juntos…"></textarea></div><small>Contatos descadastrados ou sem e-mail ficam fora do envio.</small>`,
-      (d) => {
-        const ids = contactId
-          ? [contactId]
-          : state.lists.find((l) => l.id === d.listId).contacts;
-        const eligible = ids.filter((id) => {
-          const c = state.contacts.find((c) => c.id === id);
-          return c?.email && !c.optOut;
-        });
-        if (!eligible.length)
-          throw Error("Nenhum destinatário elegível nesta lista.");
-        modal(
-          "Revise a mensagem",
-          `<div class="notice green">${eligible.length} destinatário(s) elegível(is) · ${ids.length - eligible.length} excluído(s)</div><h3 style="margin-bottom:15px">${esc(d.subject)}</h3><div class="campaign-preview">${esc(d.body)}</div>`,
-          button("Voltar", "campaign-back") +
-            button("Confirmar envio", "campaign-send", "", "", "mail"),
-        );
-        $("[data-action=campaign-send]").onclick = (e) => {
-          e.stopPropagation();
-          try {
-            activeUser();
-            const n = D.send(state, user, ids, d.subject, d.body);
-            save();
-            closeModal();
-            render();
-            toast(n + " mensagens registradas nas linhas do tempo.");
-          } catch (err) {
-            toast(err.message, "error");
-          }
-        };
-        $("[data-action=campaign-back]").onclick = (e) => {
-          e.stopPropagation();
-          campaignForm(d.listId, contactId);
-          $("[name=subject]").value = d.subject;
-          $("[name=body]").value = d.body;
-        };
+      `${contactId
+        ? `<div class="notice green">Campanha para o contexto de ${esc(selectedContact.name)}. Selecione a lista ativa que contém o público desta campanha.</div>`
+        : ""}${selectField(
+            "Lista de destinatários *",
+            "listId",
+            activeLists.map((l) => [l.id, l.name + (l.contactCount != null ? ` (${l.contactCount})` : "")]),
+            initialListId,
+          )}${field("Assunto da mensagem *", "subject", draft.subject || "", "text", 'required maxlength="180"')}<div class="field"><label for="f-body">Mensagem *</label><textarea id="f-body" name="body" required maxlength="10000" rows="6" placeholder="Olá! Queremos compartilhar um pouco do que estamos construindo juntos…">${esc(draft.body || "")}</textarea></div><div class="notice">O público é calculado no servidor no momento da revisão. Contatos descadastrados, sem e-mail válido, indisponíveis ou sem preferência vigente ficam bloqueados. A aprovação só ocorre após revisão explícita e usa a janela mínima de 30 minutos.</div>`,
+      async (d) => {
+        const targetList = activeLists.find((l) => l.id === d.listId);
+        if (!targetList) throw Error("Selecione uma lista ativa.");
+
+        const reqId = ++currentCampaignReqId;
+        const controller = startCampaignAbortController();
+        try {
+          const saveResult = await campaignApi(
+            "/api/campaigns/lifecycle",
+            buildLifecycleSaveRequest({
+              campaignId: draft.campaignId,
+              versionId: draft.versionId,
+              listId: targetList.id,
+              subject: d.subject,
+              body: d.body,
+              schedule,
+            }),
+            { "Idempotency-Key": generateIdempotencyKey() },
+            { signal: controller?.signal },
+          );
+          if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+          await campaignPreview(targetList, d.subject, d.body, {
+            contactId,
+            sourceListId: contactId ? "" : targetList.id,
+            campaignId: saveResult.campaignId,
+            versionId: saveResult.versionId,
+            schedule,
+          }, reqId);
+        } catch (err) {
+          if (err?.name === "AbortError") return;
+          if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+          throw err;
+        } finally {
+          if (campaignAbort === controller) campaignAbort = null;
+        }
       },
-      "Revisar mensagem",
+      "Revisar público",
+      true,
     );
   }
+
+  async function campaignPreview(targetList, subject, body, context, reqId) {
+    const pages = [];
+    let page = 1;
+    let totalPages = 1;
+    const controller = startCampaignAbortController();
+    try {
+      do {
+        const request = buildCampaignPreviewRequest({
+          subject,
+          body,
+          page,
+          pageSize: CAMPAIGN_PREVIEW_PAGE_SIZE,
+        });
+        const preview = await campaignApi(
+          `/api/lists/${encodeURIComponent(targetList.id)}/campaigns/preview`,
+          request,
+          {},
+          { signal: controller?.signal },
+        );
+        if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+        pages.push(preview);
+        totalPages = Number(preview.totalPages) || 1;
+        page++;
+      } while (page <= totalPages && page <= CAMPAIGN_PREVIEW_MAX_PAGES);
+
+      const preview = mergeCampaignPreviewPages(pages);
+      if (!preview) throw Error("Não foi possível carregar o público da campanha.");
+      if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      let reviewResult = null;
+      if (preview.eligibleCount > 0) {
+        activeUser();
+        reviewResult = await campaignApi(
+          "/api/campaigns/lifecycle",
+          buildLifecycleTransitionRequest("review", context),
+          { "Idempotency-Key": generateIdempotencyKey() },
+          { signal: controller?.signal },
+        );
+        if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      }
+      campaignReview(preview, {
+        ...context,
+        campaignId: reviewResult?.campaignId || context.campaignId,
+        versionId: reviewResult?.versionId || context.versionId,
+        list: targetList,
+        subject,
+        body,
+      }, reqId);
+    } finally {
+      if (campaignAbort === controller) campaignAbort = null;
+    }
+  }
+
+  function campaignRecipientRows(recipients, emptyMessage) {
+    if (!recipients.length) return `<p class="muted">${esc(emptyMessage)}</p>`;
+    return `<div class="review-recipient-list">${recipients
+      .map(
+        (recipient) =>
+          `<div class="review-recipient"><b>${esc(recipient.name)}</b><small>${esc(recipient.email || "Sem e-mail")}${recipient.reasonLabel ? " · " + esc(recipient.reasonLabel) : " · Elegível"}</small></div>`,
+      )
+      .join("")}</div>`;
+  }
+
+  function campaignReview(preview, context, reqId) {
+    const { eligible, blocked } = groupCampaignRecipients(preview.recipients);
+    const canConfirm = preview.eligibleCount > 0;
+
+    modal(
+      "Revisar e aprovar campanha",
+      `<p class="notice green">${preview.total} analisados · ${preview.eligibleCount} elegíveis · ${preview.blockedCount} bloqueados</p><p class="muted"><b>${esc(context.list.name)}</b>${preview.totalPages > 1 ? " · relação nominal consolidada" : ""}</p><h3>${esc(preview.subject)}</h3><div class="campaign-preview">${esc(context.body)}</div><h3 style="margin-top:22px">Elegíveis (${eligible.length})</h3>${campaignRecipientRows(eligible, "Nenhum destinatário elegível nesta lista.")}<h3 style="margin-top:22px">Bloqueados (${blocked.length})</h3>${campaignRecipientRows(blocked, "Nenhum contato bloqueado.")}<p class="notice">A aprovação registra revisão explícita, congela a relação nominal no servidor e ativa a agenda (janela mínima de 30 minutos). Alterações posteriores na lista não afetam esta versão.</p>`,
+      button("Voltar", "campaign-back") +
+        (canConfirm
+          ? button("Aprovar e congelar público", "campaign-freeze", "", "", "check")
+          : ""),
+      true,
+    );
+
+    $("[data-action=campaign-back]").onclick = (e) => {
+      e.stopPropagation();
+      if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      campaignForm(context.sourceListId, context.contactId, {
+        campaignId: context.campaignId,
+        versionId: context.versionId,
+        subject: preview.subject,
+        body: context.body,
+        schedule: context.schedule,
+      });
+    };
+
+    const freezeButton = $("[data-action=campaign-freeze]");
+    if (!freezeButton) return;
+    const activateIdempotencyKey = generateIdempotencyKey();
+    freezeButton.onclick = async (e) => {
+      e.stopPropagation();
+      if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      freezeButton.disabled = true;
+      const controller = startCampaignAbortController();
+      try {
+        activeUser();
+        const activate = await campaignApi(
+          "/api/campaigns/lifecycle",
+          buildLifecycleTransitionRequest("activate", context),
+          { "Idempotency-Key": activateIdempotencyKey },
+          { signal: controller?.signal },
+        );
+        if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+
+        const campaignId = activate.campaignId || context.campaignId;
+        const versionId = activate.versionId || context.versionId;
+        const entry = {
+          id: campaignId,
+          subject: preview.subject,
+          body: context.body,
+          contacts: eligible.map((recipient) => recipient.contactId),
+          at: new Date().toISOString(),
+          serverCampaignId: campaignId,
+          versionId,
+          listId: context.list.id,
+          listName: context.list.name,
+          status: activate.status || "ativa",
+        };
+        const existing = state.campaigns.findIndex((item) => item.id === campaignId);
+        if (existing >= 0) state.campaigns[existing] = entry;
+        else state.campaigns.unshift(entry);
+        save();
+
+        render();
+        toast(`${preview.eligibleCount} destinatário(s) congelado(s) nesta campanha.`);
+        await campaignDetail(campaignId);
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+        if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+        freezeButton.disabled = false;
+        toast(err.message, "error");
+        // Recarrega a edição quando a revisão ficou desatualizada/expirada.
+        if (err.status === 409 || err.status === 422) {
+          campaignForm(context.sourceListId, context.contactId, {
+            campaignId: context.campaignId,
+            versionId: context.versionId,
+            subject: preview.subject,
+            body: context.body,
+            schedule: context.schedule,
+          });
+        }
+      } finally {
+        if (campaignAbort === controller) campaignAbort = null;
+      }
+    };
+  }
+  async function campaignDetail(id, options = {}) {
+    const local = state.campaigns.find((campaign) => campaign.id === id);
+    if (!local) throw Error("Campanha não encontrada.");
+
+    if (!local.serverCampaignId) {
+      modal(
+        esc(local.subject),
+        `<p class="muted" style="margin-bottom:18px">${time(local.at)} · ${(local.contacts || []).length} destinatários</p><div class="campaign-preview">${esc(local.body)}</div><h3 style="margin:22px 0 10px">Destinatários</h3><p style="font-size:12px">${(local.contacts || []).map((contactId) => esc(state.contacts.find((c) => c.id === contactId)?.name || "Contato removido")).join(", ")}</p>`,
+      );
+      return;
+    }
+
+    const reqId = options.reqId ?? ++currentCampaignReqId;
+    const controller = options.signal ? null : startCampaignAbortController();
+    try {
+      const response = await fetch(`/api/campaigns/${encodeURIComponent(local.serverCampaignId)}`, {
+        cache: "no-store",
+        signal: options.signal || controller?.signal,
+      });
+      if (response.status === 401) {
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      const result = await response.json().catch(() => ({}));
+      if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      if (!response.ok || !result.campaign)
+        throw Error(result.error || "Não foi possível consultar a campanha.");
+      const campaign = result.campaign;
+      const canClone = true;
+      modal(
+        esc(campaign.subject),
+        `<p class="notice green">Campanha ${esc(campaign.status)} · ${campaign.eligibleCount} destinatário(s) congelado(s) · ${campaign.blockedCount} bloqueado(s) na revisão</p><p class="muted" style="margin-bottom:14px">Lista de origem: <b>${esc(campaign.listName || local.listName || "—")}</b>${campaign.confirmedAt ? ` · Aprovada em ${date(campaign.confirmedAt)} ${time(campaign.confirmedAt)}` : ""}</p><div class="campaign-preview">${esc(campaign.body)}</div><h3 style="margin-top:22px">Relação nominal congelada</h3><div class="review-recipient-list">${(campaign.recipients || []).map((recipient) => `<div class="review-recipient"><b>${esc(recipient.name)}</b><small>${esc(recipient.email)} · ${esc(recipient.status)}</small></div>`).join("") || `<p class="muted">Nenhum destinatário congelado.</p>`}</div><p class="notice">Esta relação foi gravada no momento da aprovação. Inclusões, remoções ou alterações de cadastro posteriores na lista não modificam esta campanha.</p>`,
+        button("Fechar", "close") +
+          (canClone ? button("Nova versão", "campaign-new-version", campaign.id, "secondary") : ""),
+        true,
+      );
+      const cloneButton = $("[data-action=campaign-new-version]");
+      if (cloneButton) {
+        cloneButton.onclick = async (e) => {
+          e.stopPropagation();
+          if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+          // Nova versão da mesma campanha: reutiliza campaignId no save do lifecycle.
+          const listController = startCampaignAbortController();
+          let lists = [];
+          try {
+            lists = await loadCampaignLists(listController?.signal);
+          } catch (err) {
+            if (err?.name === "AbortError" || !isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+            toast(err.message, "error");
+            return;
+          } finally {
+            if (campaignAbort === listController) campaignAbort = null;
+          }
+          if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+          const sourceListId = lists.some((l) => l.id === campaign.listId) ? campaign.listId : (lists[0]?.id || "");
+          if (!sourceListId) { toast("Selecione uma lista ativa para criar uma nova versão.", "error"); return; }
+          campaignForm(sourceListId, "", {
+            campaignId: campaign.id,
+            versionId: campaign.versionId || local.versionId || "",
+            subject: campaign.subject,
+            body: campaign.body,
+            schedule: defaultCampaignSchedule(),
+          });
+        };
+      }
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+      if (!isCampaignRequestCurrent(reqId, currentCampaignReqId)) return;
+      toast(err.message, "error");
+    } finally {
+      if (controller && campaignAbort === controller) campaignAbort = null;
+    }
+  }
+
   function userForm(id = "") {
     admin();
     const u = state.users.find((u) => u.id === id);
@@ -5727,12 +6667,14 @@ export function createCRMController(model) {
           emailComposeForm();
           break;
         case "email-tab":
+          invalidateCampaignRequests();
           emailTab = id;
           filters.q = "";
           filters.status = "";
           currentMessageHistoryReqId++;
           currentMessageDetailReqId++;
           currentSchedulesReqId++;
+          currentOccurrenceAuditReqId++;
           if (emailTab === "history") {
             messageHistoryPagination.page = 1;
             fetchServerMessageHistory();
@@ -5768,6 +6710,37 @@ export function createCRMController(model) {
         }
         case "message-history-detail":
           openServerMessageDetail(id);
+          break;
+        case "occurrence-audit":
+          openServerOccurrenceAudit(id, { reset: true });
+          break;
+        case "occurrence-audit-status":
+          occurrenceAuditState.filters.status = id || "";
+          occurrenceAuditState.pagination.page = 1;
+          openServerOccurrenceAudit(occurrenceAuditState.occurrenceId);
+          break;
+        case "occurrence-audit-prev":
+          if (occurrenceAuditState.pagination.page > 1) {
+            occurrenceAuditState.pagination.page--;
+            openServerOccurrenceAudit(occurrenceAuditState.occurrenceId);
+          }
+          break;
+        case "occurrence-audit-next":
+          if (
+            occurrenceAuditState.pagination.page <
+            occurrenceAuditState.pagination.totalPages
+          ) {
+            occurrenceAuditState.pagination.page++;
+            openServerOccurrenceAudit(occurrenceAuditState.occurrenceId);
+          }
+          break;
+        case "occurrence-audit-retry":
+          openServerOccurrenceAudit(occurrenceAuditState.occurrenceId);
+          break;
+        case "occurrence-audit-clear":
+          occurrenceAuditState.filters = { status: "", q: "" };
+          occurrenceAuditState.pagination.page = 1;
+          openServerOccurrenceAudit(occurrenceAuditState.occurrenceId);
           break;
         case "message-history-prev":
           if (messageHistoryPagination.page > 1) {
@@ -5834,6 +6807,7 @@ export function createCRMController(model) {
           updateEmailRecipients();
           break;
         case "contact-tab":
+          invalidateCampaignRequests();
           tab = id;
           contactPage = 1;
           serverContacts = null;
@@ -5842,6 +6816,7 @@ export function createCRMController(model) {
           render();
           break;
         case "finance-tab":
+          invalidateCampaignRequests();
           financeTab = id;
           filters.mode = "";
           filters.status = "";
@@ -5931,16 +6906,11 @@ export function createCRMController(model) {
           campaignForm(id);
           break;
         case "contact-mail":
-          campaignForm("", id);
+          contactMailForm(id);
           break;
-        case "campaign-detail": {
-          const c = state.campaigns.find((c) => c.id === id);
-          modal(
-            esc(c.subject),
-            `<p class="muted" style="margin-bottom:18px">${time(c.at)} · ${c.contacts.length} destinatários</p><div class="campaign-preview">${esc(c.body)}</div><h3 style="margin:22px 0 10px">Destinatários</h3><p style="font-size:12px">${c.contacts.map((id) => esc(state.contacts.find((c) => c.id === id)?.name || "Contato removido")).join(", ")}</p>`,
-          );
+        case "campaign-detail":
+          campaignDetail(id);
           break;
-        }
         case "remove-list-contact": {
           const [l, c] = id.split("|");
           if (!listsDemoMode) {
@@ -6345,16 +7315,26 @@ export function createCRMController(model) {
   $("#modal").on("cancel", () => {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
+    currentProfileReqId++;
+    currentContactEmailReqId++;
     currentListDetailReqId++;
+    currentListContactsReqId++;
     currentImportReportReqId++;
+    invalidateCampaignRequests();
     currentMessageDetailReqId++;
+    currentOccurrenceAuditReqId++;
   });
   $("#modal").on("close", () => {
     currentAdherenceReqId++;
     currentSuspensionReqId++;
+    currentProfileReqId++;
+    currentContactEmailReqId++;
     currentListDetailReqId++;
+    currentListContactsReqId++;
     currentImportReportReqId++;
+    invalidateCampaignRequests();
     currentMessageDetailReqId++;
+    currentOccurrenceAuditReqId++;
     if (!$("#modal").open && user && ["contacts", "donors"].includes(page))
       render();
   });

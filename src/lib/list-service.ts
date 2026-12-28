@@ -549,3 +549,33 @@ export async function unlinkContactFromList(
   const counts = await countActiveMembers(tx, [listId]);
   return toContactList(list, counts.get(listId) ?? 0);
 }
+
+/**
+ * Garante, de forma idempotente e segura sob concorrência, um único vínculo
+ * vigente do contato com a lista. Vínculos históricos encerrados são
+ * preservados. O ON CONFLICT é direcionado ao índice parcial
+ * listas_contatos_vinculos_vigente_unico.
+ */
+export async function ensureActiveContactListLink(
+  tx: Prisma.TransactionClient,
+  listId: string,
+  contactId: string,
+  addedById: string | null,
+): Promise<{ id: string; created: boolean }> {
+  const inserted = await tx.$queryRaw<{ id: string }[]>`
+    INSERT INTO listas_contatos_vinculos
+      (lista_id, contato_id, adicionado_por_id)
+    VALUES (${listId}::uuid, ${contactId}::uuid, ${addedById}::uuid)
+    ON CONFLICT (lista_id, contato_id) WHERE removido_em IS NULL
+    DO NOTHING
+    RETURNING id
+  `;
+  if (inserted.length > 0) {
+    return { id: inserted[0].id, created: true };
+  }
+  const existing = await tx.listaContatoVinculo.findFirstOrThrow({
+    where: { listaId: listId, contatoId: contactId, removidoEm: null },
+    select: { id: true },
+  });
+  return { id: existing.id, created: false };
+}

@@ -338,10 +338,11 @@ model EventoDominio {
   // UNIQUE: violação 23505 significa que o mesmo fato já foi registrado (clique concorrente).
   chaveDeduplicacao String?     @unique(map: "eventos_dominio_chave_deduplicacao_unica") @map("chave_deduplicacao") @db.VarChar(200)
   correlacaoId      String      @map("correlacao_id") @db.Uuid
-  contato           Contato?    @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  ator              Usuario?    @relation(fields: [atorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  contato           Contato?       @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  ator              Usuario?       @relation(fields: [atorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   mensagem          CaixaSaida?
   envios            Envio[]
+  trabalhos         FilaTrabalho[]
 
   @@index([agregadoTipo, agregadoId, criadoEm], map: "eventos_dominio_agregado_idx")
   @@index([contatoId, criadoEm(sort: Desc)], map: "eventos_dominio_contato_idx")
@@ -369,6 +370,44 @@ model CaixaSaida {
   evento       EventoDominio @relation(fields: [eventoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@map("caixa_saida")
+}
+
+// PB-069 (issue #92): fila durável de jobs transacionais com reserva concorrente
+// via FOR UPDATE SKIP LOCKED e recuperação automática por lease. Os índices parciais
+// de elegibilidade (fila_trabalhos_elegiveis_fila_idx, fila_trabalhos_elegiveis_global_idx),
+// lease ativo (fila_trabalhos_lease_ativo_idx) e evento_dominio_id ficam na migration.
+model FilaTrabalho {
+  id                  String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm            DateTime       @default(now()) @map("criado_em") @db.Timestamptz(6)
+  atualizadoEm        DateTime       @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  // Padrão <contexto>.<acao>, ex.: automacao.disparar, importacao.processar.
+  tipo                String         @db.VarChar(100)
+  fila                String         @default("padrao") @db.VarChar(60)
+  prioridade          Int            @default(100) @db.SmallInt
+  // pendente | processando | concluido | falhou | cancelado
+  situacao            String         @default("pendente") @db.VarChar(20)
+  payload             Json           @default("{}") @db.JsonB
+  chaveDeduplicacao   String?        @unique(map: "fila_trabalhos_chave_deduplicacao_unica") @map("chave_deduplicacao") @db.VarChar(200)
+  eventoDominioId     String?        @map("evento_dominio_id") @db.Uuid
+  correlacaoId        String         @map("correlacao_id") @db.Uuid
+  tentativas          Int            @default(0)
+  maxTentativas       Int            @default(5) @map("max_tentativas")
+  backoffBaseSegundos Int            @default(30) @map("backoff_base_segundos")
+  disponivelEm        DateTime       @default(now()) @map("disponivel_em") @db.Timestamptz(6)
+  reservadoPor        String?        @map("reservado_por") @db.VarChar(120)
+  reservadoEm         DateTime?      @map("reservado_em") @db.Timestamptz(6)
+  leaseAte            DateTime?      @map("lease_ate") @db.Timestamptz(6)
+  leaseToken          String?        @map("lease_token") @db.Uuid
+  concluidoEm         DateTime?      @map("concluido_em") @db.Timestamptz(6)
+  falhouEm            DateTime?      @map("falhou_em") @db.Timestamptz(6)
+  canceladoEm         DateTime?      @map("cancelado_em") @db.Timestamptz(6)
+  ultimoErro          String?        @map("ultimo_erro") @db.VarChar(2000)
+  resultado           Json?          @db.JsonB
+  eventoDominio       EventoDominio? @relation(fields: [eventoDominioId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "fila_trabalhos_evento_dominio_id_fkey")
+
+  @@index([tipo, situacao, criadoEm(sort: Desc)], map: "fila_trabalhos_tipo_situacao_idx")
+  @@index([correlacaoId], map: "fila_trabalhos_correlacao_idx")
+  @@map("fila_trabalhos")
 }
 
 model PlanoAdesao {

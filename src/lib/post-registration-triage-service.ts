@@ -58,15 +58,15 @@ export async function executePostRegistrationTriage(
   tx: Prisma.TransactionClient,
   input: ExecutePostRegistrationTriageInput,
 ): Promise<PostRegistrationTriageResult> {
-  const contact = await tx.contato.findUnique({
-    where: { id: input.contactId },
+  const contact = await tx.contato.findFirst({
+    where: { id: input.contactId, excluidoEm: null },
     include: {
       origem: true,
       etapaCaptacao: true,
       responsavel: { select: { id: true, ativo: true } },
     },
   });
-  if (!contact) {
+  if (!contact || contact.excluidoEm !== null) {
     throw new PostRegistrationTriageError(
       404,
       "Contato não encontrado para a triagem pós-cadastro.",

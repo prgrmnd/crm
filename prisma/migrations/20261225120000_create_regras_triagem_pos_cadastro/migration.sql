@@ -146,5 +146,55 @@ CREATE INDEX execucoes_pos_cadastro_regra_idx
 CREATE INDEX execucoes_pos_cadastro_correlacao_idx
     ON execucoes_pos_cadastro (correlacao_id);
 
+-- Proteção append-only de execucoes_pos_cadastro: proíbe DELETE/TRUNCATE e
+-- qualquer alteração após a conclusão (concluido_em IS NOT NULL) ou em campos
+-- de identidade/auditoria da execução.
+CREATE FUNCTION proteger_execucao_pos_cadastro()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF TG_OP IN ('DELETE', 'TRUNCATE') THEN
+        RAISE EXCEPTION
+            'execucoes_pos_cadastro é append-only; DELETE e TRUNCATE são proibidos.'
+            USING ERRCODE = '55000';
+    END IF;
+
+    IF OLD.concluido_em IS NOT NULL THEN
+        RAISE EXCEPTION
+            'Execução de pós-cadastro já concluída não pode ser alterada.'
+            USING ERRCODE = '55000';
+    END IF;
+
+    IF NEW.id IS DISTINCT FROM OLD.id
+       OR NEW.contato_id IS DISTINCT FROM OLD.contato_id
+       OR NEW.regra_id IS DISTINCT FROM OLD.regra_id
+       OR NEW.versao_regra IS DISTINCT FROM OLD.versao_regra
+       OR NEW.situacao IS DISTINCT FROM OLD.situacao
+       OR NEW.correlacao_id IS DISTINCT FROM OLD.correlacao_id
+       OR NEW.criado_em IS DISTINCT FROM OLD.criado_em THEN
+        RAISE EXCEPTION
+            'Identidade, regra, situação e correlação de execucoes_pos_cadastro são imutáveis.'
+            USING ERRCODE = '55000';
+    END IF;
+
+    IF NEW.concluido_em IS NULL THEN
+        RAISE EXCEPTION
+            'Atualização de execucoes_pos_cadastro deve registrar concluido_em.'
+            USING ERRCODE = '55000';
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER execucoes_pos_cadastro_sem_update_delete
+    BEFORE UPDATE OR DELETE ON execucoes_pos_cadastro
+    FOR EACH ROW
+    EXECUTE FUNCTION proteger_execucao_pos_cadastro();
+
+CREATE TRIGGER execucoes_pos_cadastro_sem_truncate
+    BEFORE TRUNCATE ON execucoes_pos_cadastro
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION proteger_execucao_pos_cadastro();
+
 COMMENT ON TABLE execucoes_pos_cadastro IS
-    'Execução única da triagem pós-cadastro por contato, com regra/versão e correlação (Issue #99).';
+    'Execução única e append-only da triagem pós-cadastro por contato, com regra/versão e correlação (Issue #99).';

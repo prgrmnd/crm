@@ -5,6 +5,10 @@ import { getActiveSession, SESSION_COOKIE } from "@/lib/auth-service.ts";
 import { getPrismaClient } from "@/lib/prisma.ts";
 import { withIdempotency } from "@/lib/idempotency-service.ts";
 import {
+  databaseNotConfigured,
+  requireSession,
+} from "@/lib/list-route-helpers.ts";
+import {
   ContactServiceError,
   createContactInDatabase,
   exportContactsToCSV,
@@ -43,6 +47,27 @@ function resolveCorrelationId(request: NextRequest): string {
   return requested && STRICT_UUID_REGEX.test(requested)
     ? requested
     : randomUUID();
+}
+
+function withCorrelationHeader(
+  response: Response,
+  correlationId: string,
+): NextResponse {
+  if (
+    response instanceof NextResponse &&
+    response.headers.get("x-correlation-id") === correlationId
+  ) {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  if (!headers.has("x-correlation-id")) {
+    headers.set("x-correlation-id", correlationId);
+  }
+  return new NextResponse(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  }) as unknown as NextResponse;
 }
 
 export async function GET(request: NextRequest) {
@@ -174,25 +199,24 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  let authenticatedUser;
-  try {
-    authenticatedUser = await getActiveSession(
-      request.cookies.get(SESSION_COOKIE)?.value,
-      true,
-    );
-  } catch (error) {
-    console.error("Falha ao validar a sessão ao cadastrar contato.", error);
+  const correlationId = resolveCorrelationId(request);
+
+  if (!request.cookies.get(SESSION_COOKIE)?.value) {
     return NextResponse.json(
-      { error: "Não foi possível validar sua sessão." },
-      { status: 500 },
+      { error: "Sua sessão expirou. Entre novamente.", correlationId },
+      { status: 401, headers: { "x-correlation-id": correlationId } },
     );
   }
 
-  if (!authenticatedUser) {
-    return NextResponse.json(
-      { error: "Sua sessão expirou. Entre novamente." },
-      { status: 401 },
-    );
+  if (!process.env.DATABASE_URL) {
+    const response = databaseNotConfigured();
+    response.headers.set("x-correlation-id", correlationId);
+    return response;
+  }
+
+  const authenticatedUser = await requireSession(request);
+  if (authenticatedUser instanceof NextResponse) {
+    return withCorrelationHeader(authenticatedUser, correlationId);
   }
 
   let body: ContactMutationInput;
@@ -200,73 +224,75 @@ export async function POST(request: NextRequest) {
     body = (await request.clone().json()) as ContactMutationInput;
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return NextResponse.json(
-        { error: "Requisição inválida." },
-        { status: 400 },
+        { error: "Requisição inválida.", correlationId },
+        { status: 400, headers: { "x-correlation-id": correlationId } },
       );
     }
   } catch {
     return NextResponse.json(
-      { error: "Requisição inválida." },
-      { status: 400 },
+      { error: "Requisição inválida.", correlationId },
+      { status: 400, headers: { "x-correlation-id": correlationId } },
     );
   }
 
-  const correlationId = resolveCorrelationId(request);
   const prisma = getPrismaClient();
 
+  // Erros de domínio/triagem são propagados para fora de withIdempotency para
+  // garantir rollback integral da transação de idempotência (sem contato parcial
+  // nem resposta 4xx cacheada como concluída).
   try {
-    return await withIdempotency(
+    const response = await withIdempotency(
       request,
       {
         userId: authenticatedUser.id,
         operation: "POST:/api/contacts",
       },
       async (transaction) => {
-        try {
-          const execute = (tx: Prisma.TransactionClient) =>
-            createContactInDatabase(tx, authenticatedUser, body, correlationId);
-          const contact = transaction
-            ? await execute(transaction)
-            : await prisma.$transaction(execute);
+        const execute = (tx: Prisma.TransactionClient) =>
+          createContactInDatabase(tx, authenticatedUser, body, correlationId);
+        const contact = transaction
+          ? await execute(transaction)
+          : await prisma.$transaction(execute);
 
-          return NextResponse.json(
-            { contact, correlationId },
-            {
-              status: 201,
-              headers: { "x-correlation-id": correlationId },
-            },
-          );
-        } catch (error) {
-          if (
-            error instanceof ContactServiceError ||
-            error instanceof PostRegistrationTriageError
-          ) {
-            return NextResponse.json(
-              { error: error.message, code: error.code },
-              {
-                status: error.status,
-                headers: { "x-correlation-id": correlationId },
-              },
-            );
-          }
-          throw error;
-        }
+        return NextResponse.json(
+          { contact, correlationId },
+          {
+            status: 201,
+            headers: { "x-correlation-id": correlationId },
+          },
+        );
       },
       prisma,
     );
+    return withCorrelationHeader(response, correlationId);
   } catch (error) {
+    if (
+      error instanceof ContactServiceError ||
+      error instanceof PostRegistrationTriageError
+    ) {
+      return NextResponse.json(
+        { error: error.message, code: error.code, correlationId },
+        {
+          status: error.status,
+          headers: { "x-correlation-id": correlationId },
+        },
+      );
+    }
     if (
       error instanceof Prisma.PrismaClientKnownRequestError &&
       error.code === "P2002"
     ) {
       return NextResponse.json(
-        { error: "Já existe um contato com este e-mail ou CPF/CNPJ." },
+        {
+          error: "Já existe um contato com este e-mail ou CPF/CNPJ.",
+          correlationId,
+        },
         { status: 409, headers: { "x-correlation-id": correlationId } },
       );
     }
     console.error("Falha ao cadastrar contato no PostgreSQL.", error);
     return NextResponse.json(
-      { error: "Não foi possível salvar o contato." },
+      { error: "Não foi possível salvar o contato.", correlationId },
       { status: 500, headers: { "x-correlation-id": correlationId } },
     );
   }

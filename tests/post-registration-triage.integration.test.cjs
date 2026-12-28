@@ -671,3 +671,114 @@ test('[Issue #99] duas execuções concorrentes geram uma única execução, tar
     });
   }
 });
+
+test('[Issue #99] contato soft-deleted (excluidoEm !== null) é rejeitado pela triagem', { skip }, async () => {
+  const deps = await load();
+  await withRollback(deps.prisma, async (tx) => {
+    const actor = await createActor(tx);
+    const origin = await createOrigin(tx);
+    await createRule(tx, {
+      originId: origin.id,
+      tarefaTexto: 'Não deve rodar em contato excluído',
+    });
+    const contact = await createManualContact(tx, { origin, actor });
+    await tx.contato.update({
+      where: { id: contact.id },
+      data: { excluidoEm: new Date() },
+    });
+
+    await assert.rejects(
+      () =>
+        deps.executePostRegistrationTriage(tx, {
+          contactId: contact.id,
+          actor,
+          correlationId: randomUUID(),
+        }),
+      (error) => {
+        assert.equal(error.status, 404);
+        assert.equal(error.code, 'TRIAGE_CONTACT_NOT_FOUND');
+        return true;
+      },
+    );
+
+    const [executions, tasks, events] = await Promise.all([
+      tx.postCadastroExecucao.count({ where: { contatoId: contact.id } }),
+      tx.tarefaOperacional.count({ where: { contatoId: contact.id } }),
+      tx.eventoDominio.count({ where: { contatoId: contact.id } }),
+    ]);
+    assert.deepEqual({ executions, tasks, events }, {
+      executions: 0,
+      tasks: 0,
+      events: 0,
+    });
+  });
+});
+
+test('[Issue #99] execucoes_pos_cadastro bloqueia DELETE físico e UPDATE após conclusão (SQLSTATE 55000)', { skip }, async () => {
+  const deps = await load();
+  await withRollback(deps.prisma, async (tx) => {
+    const actor = await createActor(tx);
+    const origin = await createOrigin(tx);
+    const contact = await deps.createContactInDatabase(
+      tx,
+      actor,
+      {
+        name: 'Pessoa Execução Imutável',
+        email: `${randomUUID()}@luz.example`,
+        origin: origin.codigo,
+        funnel: 'Outbound',
+        stage: 0,
+      },
+      randomUUID(),
+    );
+
+    const execution = await tx.postCadastroExecucao.findUniqueOrThrow({
+      where: { contatoId: contact.id },
+    });
+    assert.ok(execution.concluidoEm instanceof Date);
+
+    await tx.$executeRawUnsafe('SAVEPOINT exec_delete_guard');
+    await assert.rejects(
+      () =>
+        tx.$executeRaw`DELETE FROM execucoes_pos_cadastro WHERE id = ${execution.id}::uuid`,
+      (error) => {
+        const msg = `${error.message || ''} ${error?.meta?.message || ''}`;
+        assert.match(msg, /55000|append-only|DELETE/i);
+        return true;
+      },
+    );
+    await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT exec_delete_guard');
+
+    await tx.$executeRawUnsafe('SAVEPOINT exec_update_after_done_guard');
+    await assert.rejects(
+      () =>
+        tx.$executeRaw`
+          UPDATE execucoes_pos_cadastro
+             SET concluido_em = CURRENT_TIMESTAMP
+           WHERE id = ${execution.id}::uuid
+        `,
+      (error) => {
+        const msg = `${error.message || ''} ${error?.meta?.message || ''}`;
+        assert.match(msg, /55000|já concluída|não pode ser alterada/i);
+        return true;
+      },
+    );
+    await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT exec_update_after_done_guard');
+
+    await tx.$executeRawUnsafe('SAVEPOINT exec_update_situacao_guard');
+    await assert.rejects(
+      () =>
+        tx.$executeRaw`
+          UPDATE execucoes_pos_cadastro
+             SET situacao = 'concluida'
+           WHERE id = ${execution.id}::uuid
+        `,
+      (error) => {
+        const msg = `${error.message || ''} ${error?.meta?.message || ''}`;
+        assert.match(msg, /55000|já concluída|imutáveis/i);
+        return true;
+      },
+    );
+    await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT exec_update_situacao_guard');
+  });
+});

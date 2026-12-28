@@ -125,6 +125,7 @@ describe("Validação de backend em createContactInDatabase", () => {
       etapaCaptacaoId: "stage-1",
       responsavelId: actor.id,
       dataCadastro: new Date("2026-12-20T12:00:00.000Z"),
+      excluidoEm: null,
       versao: 1,
       origem: { nome: "Indicação" },
       etapaCaptacao: { ordem: 1, nome: "Aprendizado e descoberta", codigo: "aprendizado_descoberta" },
@@ -148,7 +149,7 @@ describe("Validação de backend em createContactInDatabase", () => {
         findFirst: async () => ({ id: actor.id, nome: actor.nome, email: actor.email, ativo: true }),
       },
       contato: {
-        findFirst: async () => null,
+        findFirst: async (args: any) => (args?.where?.id ? currentContactRow() : null),
         findUnique: async () => currentContactRow(),
         findUniqueOrThrow: async () => currentContactRow(),
         create: async ({ data }: any) => {

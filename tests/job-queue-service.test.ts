@@ -48,6 +48,52 @@ describe("[PB-069] Serviço de fila durável — regras puras e validação", ()
     assert.doesNotMatch(sanitized, /\n/);
     assert.match(sanitized, /\[redigido\]/);
 
+    // JSON / chaves entre aspas
+    const jsonSanitized = sanitizeJobError(
+      '{"api_key":"re_secret123","token":"tok_999","client_secret":"cli_abc"}',
+    );
+    assert.doesNotMatch(jsonSanitized, /re_secret123|tok_999|cli_abc/);
+    assert.equal(
+      jsonSanitized,
+      '{"api_key":"[redigido]","token":"[redigido]","client_secret":"[redigido]"}',
+    );
+
+    // Atribuição com valor entre aspas simples ou duplas
+    const quotedAssignment = sanitizeJobError(
+      `password="minhaSenha" secret='meu segredo'`,
+    );
+    assert.doesNotMatch(quotedAssignment, /minhaSenha|meu segredo/);
+    assert.equal(quotedAssignment, `password="[redigido]" secret='[redigido]'`);
+
+    // Headers com hífen e Authorization fora de Bearer/Basic
+    const headerSanitized = sanitizeJobError(
+      "Erro provedor x-api-key: sk_live_12345 Authorization: Token mysecret",
+    );
+    assert.doesNotMatch(headerSanitized, /sk_live_12345|mysecret/);
+    assert.equal(
+      headerSanitized,
+      "Erro provedor x-api-key: [redigido] Authorization: [redigido]",
+    );
+
+    // JWT solto e prefixos de chaves de provedor (Resend, Stripe, SendGrid)
+    const standaloneSecrets = sanitizeJobError(
+      "JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.assinatura chave re_prod_987 sk_test_456 SG.sendgrid_key.123",
+    );
+    assert.doesNotMatch(
+      standaloneSecrets,
+      /eyJhbGciOiJIUzI1NiJ9|assinatura|re_prod_987|sk_test_456|SG\.sendgrid_key/,
+    );
+    assert.equal(
+      standaloneSecrets,
+      "JWT [redigido] chave [redigido] [redigido] [redigido]",
+    );
+
+    // Mensagem operacional sem segredos permanece intacta
+    assert.equal(
+      sanitizeJobError("Timeout ao entregar e-mail para o provedor SMTP."),
+      "Timeout ao entregar e-mail para o provedor SMTP.",
+    );
+
     const huge = "x".repeat(2500);
     assert.equal(sanitizeJobError(huge).length, 2000);
     assert.equal(

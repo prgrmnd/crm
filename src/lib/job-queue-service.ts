@@ -142,9 +142,24 @@ const QUEUE_NAME_REGEX = /^[a-z][a-z0-9_-]*$/;
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const SENSITIVE_ASSIGNMENT_REGEX =
-  /\b(password|passwd|senha|token|secret|segredo|apikey|api_key|credential|credencial|cookie|salt)\b\s*([:=])\s*([^\s,;'"`]+)/gi;
-const BEARER_TOKEN_REGEX = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
+const SENSITIVE_KEY_SEGMENTS =
+  "(?:x-api-key|api[_-]?key|private[_-]?key|set-cookie|cookie|authorization|password|passwd|senha|credential|credencial|token|secret|segredo|salt|hash|jwt)";
+const QUOTED_SENSITIVE_VALUE_REGEX = new RegExp(
+  `(["'\`]?[A-Za-z0-9_.-]*${SENSITIVE_KEY_SEGMENTS}[A-Za-z0-9_.-]*["'\`]?\\s*[:=]\\s*)(["'\`])(?:\\\\.|(?!\\2)[^\\r\\n])*\\2`,
+  "gi",
+);
+const AUTHORIZATION_ASSIGNMENT_REGEX =
+  /\b(authorization)(\s*[:=]\s*)(?:(?:bearer|basic|token|apikey|api-key|digest|jwt)\s+)?(?:(["'`])(?:\\.|(?!\3)[^\r\n])*\3|[^\s,;'"}`\]&]+)/gi;
+const AUTH_SCHEME_TOKEN_REGEX =
+  /\b(Bearer|Basic)\s+(?:(["'`])(?:\\.|(?!\2)[^\r\n])*\2|[^\s,;'"}`\]&]+)/gi;
+const UNQUOTED_SENSITIVE_ASSIGNMENT_REGEX = new RegExp(
+  `(["'\`]?[A-Za-z0-9_.-]*${SENSITIVE_KEY_SEGMENTS}[A-Za-z0-9_.-]*["'\`]?\\s*[:=]\\s*)(?!\\[redigido\\])([^\\s,;'"\`}\\]&]+)`,
+  "gi",
+);
+const STANDALONE_JWT_REGEX =
+  /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/g;
+const PROVIDER_KEY_REGEX =
+  /(^|[^A-Za-z0-9_])(?:(?:re|RE|sk|SK)_[A-Za-z0-9_-]{3,}|SG\.[A-Za-z0-9._-]{3,})/g;
 const URL_CREDENTIALS_REGEX = /([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi;
 
 interface FilaTrabalhoRow {
@@ -320,8 +335,12 @@ export function sanitizeJobError(error: unknown): string {
 
   const redacted = raw
     .replace(URL_CREDENTIALS_REGEX, "$1[redigido]:[redigido]@")
-    .replace(BEARER_TOKEN_REGEX, "$1 [redigido]")
-    .replace(SENSITIVE_ASSIGNMENT_REGEX, "$1$2[redigido]")
+    .replace(QUOTED_SENSITIVE_VALUE_REGEX, "$1$2[redigido]$2")
+    .replace(AUTHORIZATION_ASSIGNMENT_REGEX, "$1$2[redigido]")
+    .replace(AUTH_SCHEME_TOKEN_REGEX, "$1 [redigido]")
+    .replace(UNQUOTED_SENSITIVE_ASSIGNMENT_REGEX, "$1[redigido]")
+    .replace(STANDALONE_JWT_REGEX, "[redigido]")
+    .replace(PROVIDER_KEY_REGEX, "$1[redigido]")
     .replace(/[\r\n\t]+/g, " ")
     .replace(/\s{2,}/g, " ")
     .trim();

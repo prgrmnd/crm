@@ -16,6 +16,7 @@ import {
 import {
   createStructuredLogger,
   createWorkerRuntime,
+  formatMonthlyCompetence,
   NonRetryableJobError,
   runWorkerCycle,
   scheduleMonthlyDelinquencyCheck,
@@ -396,25 +397,303 @@ describe(
       }
     });
 
-    it("executa parada limpa no PostgreSQL aguardando job em voo concluir e trata erro não-retentável", async () => {
+    it("renova lease via heartbeat, detecta leaseLost e aplica backoff exponencial até dead-letter em erro transitório", async () => {
+      const queue = uniqueQueue("retry_hb");
+      try {
+        // 1. Heartbeat renova lease_ate em job demorado no PostgreSQL real
+        const { job: hbJob } = await enqueueJob(prisma, {
+          tipo: "infra.heartbeat_pg",
+          fila: queue,
+          maxTentativas: 3,
+          backoffBaseSegundos: 5,
+        });
+
+        let initialLeaseMs = 0;
+        let renewedLeaseMs = 0;
+        const hbCycle = await runWorkerCycle(prisma, {
+          workerId: "worker-pg-hb",
+          queues: [queue],
+          batchSize: 1,
+          leaseMs: 1_000, // heartbeat a cada 500ms
+          enableOutboxRelay: false,
+          enableCampaignScheduler: false,
+          enableImportScheduler: false,
+          enableDelinquencyScheduler: false,
+          handlers: {
+            "infra.heartbeat_pg": async (ctx) => {
+              initialLeaseMs = ctx.job.leaseAte?.getTime() ?? 0;
+              await new Promise((r) => setTimeout(r, 750));
+              const current = await prisma.filaTrabalho.findUniqueOrThrow({
+                where: { id: hbJob.id },
+              });
+              renewedLeaseMs = current.leaseAte?.getTime() ?? 0;
+              return { renewed: renewedLeaseMs > initialLeaseMs };
+            },
+          },
+        });
+        assert.equal(hbCycle.queue.completed, 1);
+        assert.ok(
+          renewedLeaseMs > initialLeaseMs,
+          "heartbeat deve estender lease_ate no PostgreSQL durante execução longa",
+        );
+
+        // 2. Perda de lease (outro worker substituiu lease_token) -> leaseLost: 1
+        const { job: lostJob } = await enqueueJob(prisma, {
+          tipo: "infra.lease_lost_pg",
+          fila: queue,
+          maxTentativas: 3,
+        });
+        const lostCycle = await runWorkerCycle(prisma, {
+          workerId: "worker-pg-lost",
+          queues: [queue],
+          batchSize: 1,
+          leaseMs: 30_000,
+          enableOutboxRelay: false,
+          enableCampaignScheduler: false,
+          enableImportScheduler: false,
+          enableDelinquencyScheduler: false,
+          handlers: {
+            "infra.lease_lost_pg": async () => {
+              await prisma.$executeRaw`
+                UPDATE fila_trabalhos
+                SET lease_token = gen_random_uuid(),
+                    reservado_por = 'outro-worker'
+                WHERE id = ${lostJob.id}::uuid
+              `;
+              return { deveriaSerIgnorado: true };
+            },
+          },
+        });
+        assert.equal(lostCycle.queue.leaseLost, 1);
+        assert.equal(lostCycle.queue.completed, 0);
+
+        // 3. Erro transitório -> backoff exponencial -> dead-letter ao atingir maxTentativas
+        const t0 = new Date("2026-12-28T19:00:00.000Z");
+        const { job: transientJob } = await enqueueJob(prisma, {
+          tipo: "infra.transitorio_pg",
+          fila: queue,
+          maxTentativas: 2,
+          backoffBaseSegundos: 15,
+          disponivelEm: t0,
+        });
+
+        const cycle1 = await runWorkerCycle(prisma, {
+          workerId: "worker-pg-retry",
+          queues: [queue],
+          now: t0,
+          batchSize: 1,
+          enableOutboxRelay: false,
+          enableCampaignScheduler: false,
+          enableImportScheduler: false,
+          enableDelinquencyScheduler: false,
+          handlers: {
+            "infra.transitorio_pg": async () => {
+              throw new Error('Falha transitória {"api_key":"re_pg_secret_1"}');
+            },
+          },
+        });
+        assert.equal(cycle1.queue.retried, 1);
+        assert.equal(cycle1.queue.deadLettered, 0);
+
+        const afterRetry = await prisma.filaTrabalho.findUniqueOrThrow({
+          where: { id: transientJob.id },
+        });
+        assert.equal(afterRetry.situacao, "pendente");
+        assert.equal(afterRetry.tentativas, 1);
+        assert.equal(afterRetry.disponivelEm.getTime(), t0.getTime() + 15_000);
+        assert.doesNotMatch(afterRetry.ultimoErro ?? "", /re_pg_secret_1/);
+
+        // Tentativa 2 (última) após backoff -> dead-letter (`falhou`)
+        const t15 = new Date(t0.getTime() + 15_000);
+        const cycle2 = await runWorkerCycle(prisma, {
+          workerId: "worker-pg-retry",
+          queues: [queue],
+          now: t15,
+          batchSize: 1,
+          enableOutboxRelay: false,
+          enableCampaignScheduler: false,
+          enableImportScheduler: false,
+          enableDelinquencyScheduler: false,
+          handlers: {
+            "infra.transitorio_pg": async () => {
+              throw new Error("Falha persistente na tentativa final");
+            },
+          },
+        });
+        assert.equal(cycle2.queue.deadLettered, 1);
+        const afterDead = await prisma.filaTrabalho.findUniqueOrThrow({
+          where: { id: transientJob.id },
+        });
+        assert.equal(afterDead.situacao, "falhou");
+        assert.equal(afterDead.tentativas, 2);
+        assert.ok(afterDead.falhouEm);
+      } finally {
+        await cleanupJobsByQueue(prisma, queue);
+      }
+    });
+
+    it("agendador de importações retoma lote com lease expirado usando chave versionada por tentativa sem starvation", async () => {
+      const t0 = new Date("2026-12-28T20:00:00.000Z");
+      const senhaHash =
+        "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObGfvJpYxMzKn0";
+      const user = await prisma.usuario.create({
+        data: {
+          nome: "Operador Worker Import",
+          email: `worker-imp-${randomUUID()}@luz.example`,
+          senhaHash,
+          perfil: "operador_captacao",
+        },
+      });
+      const arquivo = await prisma.arquivoAnexo.create({
+        data: {
+          nomeOriginal: "lote-worker.csv",
+          mimeType: "text/csv",
+          tamanhoBytes: 128,
+          caminho: `importacao_contatos/${randomUUID()}.csv`,
+          hashSha256: "a".repeat(64),
+          categoria: "importacao_contatos",
+          enviadoPorId: user.id,
+        },
+      });
+      const batch = await prisma.importacaoContato.create({
+        data: {
+          arquivoId: arquivo.id,
+          criadoPorId: user.id,
+          status: "processando",
+          tentativas: 1,
+          iniciadoEm: new Date(t0.getTime() - 120_000),
+          leaseAte: new Date(t0.getTime() - 10_000),
+        },
+      });
+
+      const keyT0 = `importacao:${batch.id}:t0`;
+      const keyT1 = `importacao:${batch.id}:t1`;
+
+      try {
+        // Simula job anterior (`t0`) já finalizado/queimado na fila_trabalhos.
+        await enqueueJob(prisma, {
+          tipo: "importacao.processar",
+          fila: "importacoes",
+          chaveDeduplicacao: keyT0,
+          disponivelEm: new Date(t0.getTime() - 120_000),
+          payload: { importId: batch.id, tentativasLote: 0 },
+        });
+        await prisma.$executeRaw`
+          UPDATE fila_trabalhos
+          SET situacao = 'cancelado', cancelado_em = CURRENT_TIMESTAMP
+          WHERE chave_deduplicacao = ${keyT0}::varchar AND situacao = 'pendente'
+        `;
+
+        // Ciclo 1: agendador encontra lote em `processando` com lease expirado (tentativas = 1),
+        // gera nova chave `t1` (sem colidir com `t0`) e, se importProcessor retornar null por contenção,
+        // reagenda via failJob com backoff em vez de marcar concluido.
+        const cycle1 = await runWorkerCycle(prisma, {
+          workerId: "worker-pg-import",
+          queues: ["importacoes"],
+          now: t0,
+          batchSize: 5,
+          enableOutboxRelay: false,
+          enableCampaignScheduler: false,
+          enableImportScheduler: true,
+          enableDelinquencyScheduler: false,
+          importProcessor: async () => null,
+        });
+
+        assert.equal(cycle1.scheduler.importsEnqueued, 1);
+        assert.equal(cycle1.queue.retried, 1);
+        assert.equal(cycle1.queue.completed, 0);
+
+        const jobT1AfterRetry = await prisma.filaTrabalho.findUniqueOrThrow({
+          where: { chaveDeduplicacao: keyT1 },
+        });
+        assert.equal(jobT1AfterRetry.situacao, "pendente");
+        assert.ok(jobT1AfterRetry.disponivelEm.getTime() > t0.getTime());
+
+        // Ciclo 2 após backoff: importProcessor conclui o lote -> job `t1` concluído.
+        const cycle2 = await runWorkerCycle(prisma, {
+          workerId: "worker-pg-import",
+          queues: ["importacoes"],
+          now: jobT1AfterRetry.disponivelEm,
+          batchSize: 5,
+          enableOutboxRelay: false,
+          enableCampaignScheduler: false,
+          enableImportScheduler: true,
+          enableDelinquencyScheduler: false,
+          importProcessor: async () => {
+            await prisma.importacaoContato.update({
+              where: { id: batch.id },
+              data: {
+                status: "concluida",
+                concluidoEm: jobT1AfterRetry.disponivelEm,
+                leaseAte: null,
+              },
+            });
+            return {
+              id: batch.id,
+              listId: null,
+              listName: null,
+              fileId: arquivo.id,
+              fileName: arquivo.nomeOriginal,
+              fileSizeBytes: arquivo.tamanhoBytes,
+              status: "concluida",
+              totalLines: 1,
+              processed: 1,
+              imported: 1,
+              duplicates: 0,
+              invalid: 0,
+              attempts: 2,
+              createdAt: t0.toISOString(),
+              startedAt: t0.toISOString(),
+              finishedAt: jobT1AfterRetry.disponivelEm.toISOString(),
+              lastError: null,
+            };
+          },
+        });
+
+        assert.equal(cycle2.queue.completed, 1);
+        const jobT1Final = await prisma.filaTrabalho.findUniqueOrThrow({
+          where: { chaveDeduplicacao: keyT1 },
+        });
+        assert.equal(jobT1Final.situacao, "concluido");
+      } finally {
+        await cleanupJobByDedupKey(prisma, keyT0);
+        await cleanupJobByDedupKey(prisma, keyT1);
+        await prisma.importacaoContato.updateMany({
+          where: { id: batch.id, status: { in: ["pendente", "processando"] } },
+          data: { status: "falhou", leaseAte: null, ultimoErro: "cleanup teste" },
+        });
+      }
+    });
+
+    it("executa parada limpa no PostgreSQL propagando AbortSignal sem abandonar o 2º job em processando", async () => {
       const queue = uniqueQueue("graceful");
       const now = new Date();
       try {
         const { job: okJob } = await enqueueJob(prisma, {
           tipo: "infra.parada_limpa",
           fila: queue,
+          prioridade: 10,
+          disponivelEm: now,
+          maxTentativas: 3,
+        });
+        const { job: secondJob } = await enqueueJob(prisma, {
+          tipo: "infra.parada_limpa",
+          fila: queue,
+          prioridade: 20,
           disponivelEm: now,
           maxTentativas: 3,
         });
         const { job: fatalJob } = await enqueueJob(prisma, {
           tipo: "infra.falha_definitiva",
           fila: queue,
+          prioridade: 5,
           disponivelEm: now,
           maxTentativas: 3,
         });
 
         let started!: () => void;
         let release!: () => void;
+        let abortObserved = false;
         const waitStarted = new Promise<void>((r) => {
           started = r;
         });
@@ -437,9 +716,13 @@ describe(
             logs.push(e),
           ),
           handlers: {
-            "infra.parada_limpa": async () => {
+            "infra.parada_limpa": async (ctx) => {
+              ctx.signal.addEventListener("abort", () => {
+                abortObserved = true;
+              });
               started();
               await hold;
+              abortObserved = abortObserved || ctx.signal.aborted;
               return { concluidoComGracefulShutdown: true };
             },
             "infra.falha_definitiva": async () => {
@@ -457,11 +740,7 @@ describe(
         release();
         await Promise.all([stopPromise, runPromise]);
 
-        const okAfter = await prisma.filaTrabalho.findUniqueOrThrow({
-          where: { id: okJob.id },
-        });
-        assert.equal(okAfter.situacao, "concluido");
-        assert.equal(okAfter.leaseAte, null);
+        assert.equal(abortObserved, true, "AbortSignal deve ser propagado ao handler em execução");
 
         const fatalAfter = await prisma.filaTrabalho.findUniqueOrThrow({
           where: { id: fatalJob.id },
@@ -469,6 +748,19 @@ describe(
         assert.equal(fatalAfter.situacao, "falhou");
         assert.equal(fatalAfter.tentativas, 1);
         assert.doesNotMatch(fatalAfter.ultimoErro ?? "", /segredo_nao_vazar/);
+
+        const okAfter = await prisma.filaTrabalho.findUniqueOrThrow({
+          where: { id: okJob.id },
+        });
+        assert.equal(okAfter.situacao, "concluido");
+        assert.equal(okAfter.leaseAte, null);
+
+        // Como claimNextJob reserva 1 por vez e checa signal.aborted, secondJob fica intacto em pendente.
+        const secondAfter = await prisma.filaTrabalho.findUniqueOrThrow({
+          where: { id: secondJob.id },
+        });
+        assert.equal(secondAfter.situacao, "pendente");
+        assert.equal(secondAfter.tentativas, 0);
 
         const serializedLogs = JSON.stringify(logs);
         assert.doesNotMatch(serializedLogs, /segredo_nao_vazar/);
@@ -478,22 +770,27 @@ describe(
     });
 
     it("executa o entrypoint CLI scripts/worker.mjs --once com sucesso contra PostgreSQL", async () => {
-      const { stdout } = await execFileAsync(
-        process.execPath,
-        ["--experimental-strip-types", "scripts/worker.mjs", "--once"],
-        {
-          cwd: process.cwd(),
-          env: {
-            ...process.env,
-            DATABASE_URL: DB_URL!,
-            CRM_WORKER_ID: "worker-cli-smoke",
+      const delinquencyKey = `inadimplencia:reconciliar:${formatMonthlyCompetence(new Date())}`;
+      try {
+        const { stdout } = await execFileAsync(
+          process.execPath,
+          ["--experimental-strip-types", "scripts/worker.mjs", "--once"],
+          {
+            cwd: process.cwd(),
+            env: {
+              ...process.env,
+              DATABASE_URL: DB_URL!,
+              CRM_WORKER_ID: "worker-cli-smoke",
+            },
+            timeout: 30_000,
           },
-          timeout: 30_000,
-        },
-      );
+        );
 
-      assert.match(stdout, /"event":"worker\.once\.finished"/);
-      assert.match(stdout, /"workerId":"worker-cli-smoke"/);
+        assert.match(stdout, /"event":"worker\.once\.finished"/);
+        assert.match(stdout, /"workerId":"worker-cli-smoke"/);
+      } finally {
+        await cleanupJobByDedupKey(prisma, delinquencyKey);
+      }
     });
   },
 );

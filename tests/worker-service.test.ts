@@ -11,10 +11,16 @@ import {
   type OutboxDb,
 } from "../src/lib/outbox-relay-service.ts";
 import {
+  buildCampaignJobDedupKey,
+  buildImportJobDedupKey,
+  CAMPAIGN_JOB_TYPE,
   createEmailCampaignTransport,
   createStructuredLogger,
   createWorkerRuntime,
   formatMonthlyCompetence,
+  IMPORT_JOB_TYPE,
+  NonRetryableJobError,
+  runWorkerCycle,
   sanitizeLogData,
   type WorkerLogEntry,
 } from "../src/lib/worker-service.ts";
@@ -214,55 +220,521 @@ describe("[INFRA-03] Worker e Agendador — regras puras, sanitização e contra
     assert.match(captured[0], /c\.situacao = 'processando'/);
     assert.match(captured[1], /FOR UPDATE OF c SKIP LOCKED/);
     assert.match(captured[1], /c\.situacao = 'pendente'/);
+
+    // Fencing por tentativa em markOutboxPublished e failOutboxMessage
+    const fencedQueries: string[] = [];
+    const fencedDb = {
+      $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const flattened = strings
+          .map((part, idx) => {
+            const v = values[idx];
+            if (v && typeof v === "object" && "strings" in v) {
+              return part + (v as { strings: string[] }).strings.join("?");
+            }
+            return part;
+          })
+          .join("?");
+        fencedQueries.push(flattened);
+        return [];
+      },
+    } as unknown as OutboxDb;
+
+    await markOutboxPublished(fencedDb, {
+      messageId: randomUUID(),
+      expectedAttempt: 2,
+    });
+    await failOutboxMessage(fencedDb, {
+      messageId: randomUUID(),
+      expectedAttempt: 2,
+      error: "timeout",
+    });
+    assert.match(fencedQueries[0], /AND c\.tentativas =/);
+    assert.match(fencedQueries[1], /AND c\.tentativas =/);
   });
 
-  it("runtime executa encerramento gracioso aguardando o ciclo em andamento terminar sem iniciar outro", async () => {
-    let cycleCalls = 0;
-    let releaseJob!: () => void;
-    let jobStarted!: () => void;
+  it("runtime executa encerramento gracioso (SIGINT/SIGTERM), propaga AbortSignal e não abandona jobs reservados", async () => {
+    let claimCount = 0;
+    let releaseJob1!: () => void;
+    let job1Started!: () => void;
+    let observedSignalAborted = false;
+    let completeNowParam: unknown = "unset";
     const waitStarted = new Promise<void>((resolve) => {
-      jobStarted = resolve;
+      job1Started = resolve;
     });
-    const holdJob = new Promise<void>((resolve) => {
-      releaseJob = resolve;
+    const holdJob1 = new Promise<void>((resolve) => {
+      releaseJob1 = resolve;
     });
 
-    const jobId = randomUUID();
-    const leaseToken = randomUUID();
+    const job1Id = randomUUID();
+    const job2Id = randomUUID();
+    const leaseToken1 = randomUUID();
     const corrId = randomUUID();
-    let completedInDb = false;
+    let completedJob1 = false;
+    let job2Started = false;
+
+    const makeRow = (id: string, situacao: string, leaseToken: string | null) => {
+      const nowIso = new Date().toISOString();
+      return {
+        id,
+        criado_em: nowIso,
+        atualizado_em: nowIso,
+        tipo: "teste.longo",
+        fila: "padrao",
+        prioridade: 100,
+        situacao,
+        payload: {},
+        chave_deduplicacao: null,
+        evento_dominio_id: null,
+        correlacao_id: corrId,
+        tentativas: 1,
+        max_tentativas: 3,
+        backoff_base_segundos: 10,
+        disponivel_em: nowIso,
+        reservado_por: situacao === "processando" ? "worker-graceful" : null,
+        reservado_em: situacao === "processando" ? nowIso : null,
+        lease_ate:
+          situacao === "processando"
+            ? new Date(Date.now() + 60_000).toISOString()
+            : null,
+        lease_token: leaseToken,
+        concluido_em: situacao === "concluido" ? nowIso : null,
+        falhou_em: null,
+        cancelado_em: null,
+        ultimo_erro: null,
+        resultado: situacao === "concluido" ? { ok: true } : null,
+      };
+    };
 
     const fakePrisma = {
-      $queryRaw: async (strings: TemplateStringsArray) => {
+      $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
         const sql = strings.join("?");
         if (
           sql.includes("UPDATE fila_trabalhos") &&
           sql.includes("f.situacao = 'pendente'")
         ) {
-          cycleCalls += 1;
-          if (cycleCalls > 1) return [];
-          const nowIso = new Date().toISOString();
+          claimCount += 1;
+          if (claimCount === 1) return [makeRow(job1Id, "processando", leaseToken1)];
+          if (claimCount === 2) return [makeRow(job2Id, "processando", randomUUID())];
+          return [];
+        }
+        if (sql.includes("situacao = 'concluido'")) {
+          completedJob1 = true;
+          completeNowParam = values[0];
+          return [makeRow(job1Id, "concluido", null)];
+        }
+        return [];
+      },
+    } as unknown as Parameters<typeof createWorkerRuntime>[0];
+
+    const logs: WorkerLogEntry[] = [];
+    const runtime = createWorkerRuntime(fakePrisma, {
+      workerId: "worker-graceful",
+      batchSize: 5,
+      pollIntervalMs: 50,
+      shutdownTimeoutMs: 5_000,
+      enableOutboxRelay: false,
+      enableCampaignScheduler: false,
+      enableImportScheduler: false,
+      enableDelinquencyScheduler: false,
+      logger: createStructuredLogger("worker-graceful", (e) => logs.push(e)),
+      handlers: {
+        "teste.longo": async (ctx) => {
+          if (ctx.job.id === job2Id) {
+            job2Started = true;
+            return { ok: true };
+          }
+          ctx.signal.addEventListener("abort", () => {
+            observedSignalAborted = true;
+          });
+          job1Started();
+          await holdJob1;
+          observedSignalAborted = observedSignalAborted || ctx.signal.aborted;
+          return { ok: true };
+        },
+      },
+    });
+
+    const startPromise = runtime.start();
+    await waitStarted;
+    assert.equal(runtime.isRunning(), true);
+    assert.equal(claimCount, 1, "deve reservar 1 job por vez via claimNextJob");
+
+    const stopPromise = runtime.stop("SIGINT");
+    assert.equal(runtime.isStopping(), true);
+    assert.equal(observedSignalAborted, true, "stop() deve abortar cycleSignal imediatamente");
+    assert.equal(completedJob1, false, "stop() deve aguardar job em andamento");
+
+    releaseJob1();
+    await Promise.all([stopPromise, startPromise]);
+
+    assert.equal(completedJob1, true);
+    assert.equal(
+      completeNowParam,
+      null,
+      "em runtime real sem nowProvider, completeJob deve usar clock_timestamp() (now = null)",
+    );
+    assert.equal(claimCount, 1, "não deve reservar o 2º job após SIGINT");
+    assert.equal(job2Started, false);
+    assert.equal(runtime.isRunning(), false);
+    assert.ok(logs.some((l) => l.event === "worker.runtime.stopping"));
+    assert.ok(logs.some((l) => l.event === "worker.runtime.stopped"));
+  });
+
+  it("renova lease periodicamente via heartbeat, detecta leaseLost e diferencia erro transitório vs. definitivo", async () => {
+    const now = new Date("2026-12-28T15:00:00.000Z");
+    const corrId = randomUUID();
+
+    // 1. Heartbeat renewJobLease em execução longa + detecção de leaseLost em completeJob
+    const longJobId = randomUUID();
+    const longToken = randomUUID();
+    let renewCalls = 0;
+    let claimStep = 0;
+
+    const makeProcessingRow = (id: string, tipo: string, token: string, tentativas = 1, maxTentativas = 3) => ({
+      id,
+      criado_em: now.toISOString(),
+      atualizado_em: now.toISOString(),
+      tipo,
+      fila: "padrao",
+      prioridade: 100,
+      situacao: "processando",
+      payload: {},
+      chave_deduplicacao: null,
+      evento_dominio_id: null,
+      correlacao_id: corrId,
+      tentativas,
+      max_tentativas: maxTentativas,
+      backoff_base_segundos: 10,
+      disponivel_em: now.toISOString(),
+      reservado_por: "worker-hb",
+      reservado_em: now.toISOString(),
+      lease_ate: new Date(now.getTime() + 1_000).toISOString(),
+      lease_token: token,
+      concluido_em: null,
+      falhou_em: null,
+      cancelado_em: null,
+      ultimo_erro: null,
+      resultado: null,
+    });
+
+    const hbLogs: WorkerLogEntry[] = [];
+    const hbPrisma = {
+      $queryRaw: async (strings: TemplateStringsArray) => {
+        const sql = strings.join("?");
+        if (sql.includes("f.situacao = 'pendente'") && sql.includes("FOR UPDATE OF f SKIP LOCKED")) {
+          claimStep += 1;
+          if (claimStep === 1) return [makeProcessingRow(longJobId, "teste.heartbeat", longToken)];
+          return [];
+        }
+        if (sql.includes("lease_ate = GREATEST")) {
+          renewCalls += 1;
+          return [makeProcessingRow(longJobId, "teste.heartbeat", longToken)];
+        }
+        if (sql.includes("situacao = 'concluido'")) {
+          // Simula que outro worker retomou o lease antes do completeJob
+          return [];
+        }
+        return [];
+      },
+    } as unknown as Parameters<typeof runWorkerCycle>[0];
+
+    const hbRes = await runWorkerCycle(hbPrisma, {
+      workerId: "worker-hb",
+      leaseMs: 1_000, // heartbeat a cada 500ms
+      batchSize: 2,
+      enableOutboxRelay: false,
+      enableCampaignScheduler: false,
+      enableImportScheduler: false,
+      enableDelinquencyScheduler: false,
+      logger: createStructuredLogger("worker-hb", (e) => hbLogs.push(e)),
+      handlers: {
+        "teste.heartbeat": async () => {
+          await new Promise((r) => setTimeout(r, 650));
+          return { done: true };
+        },
+      },
+    });
+
+    assert.ok(renewCalls >= 1, `esperava ao menos 1 renovação de lease (recebeu ${renewCalls})`);
+    assert.equal(hbRes.queue.claimed, 1);
+    assert.equal(hbRes.queue.completed, 0);
+    assert.equal(hbRes.queue.leaseLost, 1);
+    assert.ok(hbLogs.some((l) => l.event === "worker.job.lease_lost_on_complete"));
+
+    // 2. Erro transitório -> retry com backoff (retried: 1); tentativa final / NonRetryable -> deadLettered: 1
+    const retryJobId = randomUUID();
+    const deadJobId = randomUUID();
+    let failStep = 0;
+    const failCalls: Array<{ retryable: unknown; errorText: unknown }> = [];
+
+    const failPrisma = {
+      $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const sql = strings.join("?");
+        if (sql.includes("f.situacao = 'pendente'") && sql.includes("FOR UPDATE OF f SKIP LOCKED")) {
+          failStep += 1;
+          if (failStep === 1) return [makeProcessingRow(retryJobId, "teste.transitorio", randomUUID(), 1, 3)];
+          if (failStep === 2) return [makeProcessingRow(deadJobId, "teste.definitivo", randomUUID(), 3, 3)];
+          return [];
+        }
+        if (sql.includes("ultimo_erro =") && sql.includes("f.lease_token =")) {
+          const isRetry = Boolean(values[1]);
+          failCalls.push({ retryable: isRetry, errorText: values[6] });
+          const nextStatus = isRetry && failStep === 1 ? "pendente" : "falhou";
+          return [
+            {
+              ...makeProcessingRow(
+                failStep === 1 ? retryJobId : deadJobId,
+                failStep === 1 ? "teste.transitorio" : "teste.definitivo",
+                null as unknown as string,
+                failStep === 1 ? 1 : 3,
+                3,
+              ),
+              situacao: nextStatus,
+              reservado_por: null,
+              reservado_em: null,
+              lease_ate: null,
+              lease_token: null,
+              disponivel_em: new Date(now.getTime() + 10_000).toISOString(),
+              falhou_em: nextStatus === "falhou" ? now.toISOString() : null,
+              ultimo_erro: String(values[7]),
+            },
+          ];
+        }
+        return [];
+      },
+    } as unknown as Parameters<typeof runWorkerCycle>[0];
+
+    const failRes = await runWorkerCycle(failPrisma, {
+      workerId: "worker-fail",
+      now,
+      batchSize: 5,
+      enableOutboxRelay: false,
+      enableCampaignScheduler: false,
+      enableImportScheduler: false,
+      enableDelinquencyScheduler: false,
+      handlers: {
+        "teste.transitorio": async () => {
+          throw new Error("Timeout temporário api_key=re_leak_999");
+        },
+        "teste.definitivo": async () => {
+          throw new NonRetryableJobError("Payload inválido");
+        },
+      },
+    });
+
+    assert.equal(failRes.queue.claimed, 2);
+    assert.equal(failRes.queue.retried, 1);
+    assert.equal(failRes.queue.deadLettered, 1);
+    assert.equal(failRes.queue.failed, 2);
+    assert.equal(failCalls[0].retryable, true);
+    assert.doesNotMatch(String(failCalls[0].errorText), /re_leak_999/);
+    assert.equal(failCalls[1].retryable, false);
+  });
+
+  it("agendadores de campanha e importação versionam chaveDeduplicacao por tentativa e reagendam retomada sem starvation", async () => {
+    const agendaId = randomUUID();
+    const importId = randomUUID();
+    const dueAt = new Date("2026-12-28T15:00:00.000Z");
+
+    assert.equal(
+      buildCampaignJobDedupKey(agendaId, dueAt, 0),
+      `campanha:${agendaId}:2026-12-28T15:00:00.000Z:t0`,
+    );
+    assert.equal(
+      buildCampaignJobDedupKey(agendaId, dueAt, 2),
+      `campanha:${agendaId}:2026-12-28T15:00:00.000Z:t2`,
+    );
+    assert.equal(
+      buildImportJobDedupKey(importId, 0),
+      `importacao:${importId}:t0`,
+    );
+    assert.equal(
+      buildImportJobDedupKey(importId, 1),
+      `importacao:${importId}:t1`,
+    );
+
+    const enqueuedKeys: string[] = [];
+    const claimedJobsQueue: Array<Record<string, unknown>> = [];
+    const jobTransitions: Array<{ tipo: string; action: string }> = [];
+
+    const fakePrisma = {
+      $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const sql = strings.join("?");
+        // 1. scheduleDueCampaigns retorna agenda com tentativas_ocorrencia = 1
+        if (sql.includes("FROM campanhas AS c") && sql.includes("tentativas_ocorrencia")) {
+          return [{ id: agendaId, proxima_execucao_em: dueAt, tentativas_ocorrencia: 1 }];
+        }
+        // 2. schedulePendingImports retorna lote com lease expirado e tentativas = 2
+        if (sql.includes("FROM importacoes_contatos AS i")) {
+          return [{ id: importId, tentativas: 2 }];
+        }
+        // 3. enqueueJob
+        if (sql.includes("INSERT INTO fila_trabalhos")) {
+          const tipo = String(values[0]);
+          const dedupKey = String(values[4]);
+          enqueuedKeys.push(dedupKey);
+          const row = {
+            id: randomUUID(),
+            criado_em: dueAt.toISOString(),
+            atualizado_em: dueAt.toISOString(),
+            tipo,
+            fila: String(values[1]),
+            prioridade: Number(values[2]),
+            situacao: "pendente",
+            payload: JSON.parse(String(values[3])),
+            chave_deduplicacao: dedupKey,
+            evento_dominio_id: null,
+            correlacao_id: String(values[6]),
+            tentativas: 0,
+            max_tentativas: 5,
+            backoff_base_segundos: 30,
+            disponivel_em: dueAt.toISOString(),
+            reservado_por: null,
+            reservado_em: null,
+            lease_ate: null,
+            lease_token: null,
+            concluido_em: null,
+            falhou_em: null,
+            cancelado_em: null,
+            ultimo_erro: null,
+            resultado: null,
+          };
+          claimedJobsQueue.push(row);
+          return [row];
+        }
+        // 4. claimNextJob
+        if (sql.includes("f.situacao = 'pendente'") && sql.includes("FOR UPDATE OF f SKIP LOCKED")) {
+          const next = claimedJobsQueue.shift();
+          if (!next) return [];
+          return [
+            {
+              ...next,
+              situacao: "processando",
+              tentativas: 1,
+              reservado_por: "worker-sched",
+              reservado_em: dueAt.toISOString(),
+              lease_ate: new Date(dueAt.getTime() + 60_000).toISOString(),
+              lease_token: randomUUID(),
+            },
+          ];
+        }
+        // 5. Re-verificação de status do lote de importação quando importProcessor retorna null
+        if (sql.includes("SELECT status") && sql.includes("FROM importacoes_contatos")) {
+          return [{ status: "processando" }];
+        }
+        // 6. failJob (retomada com backoff, NÃO concluido!)
+        if (sql.includes("ultimo_erro =") && sql.includes("f.lease_token =")) {
+          const jobId = String(values[7]);
+          jobTransitions.push({ tipo: jobId, action: "retried" });
+          return [
+            {
+              id: jobId,
+              criado_em: dueAt.toISOString(),
+              atualizado_em: dueAt.toISOString(),
+              tipo: CAMPAIGN_JOB_TYPE,
+              fila: "campanhas",
+              prioridade: 40,
+              situacao: "pendente",
+              payload: {},
+              chave_deduplicacao: null,
+              evento_dominio_id: null,
+              correlacao_id: randomUUID(),
+              tentativas: 1,
+              max_tentativas: 5,
+              backoff_base_segundos: 30,
+              disponivel_em: new Date(dueAt.getTime() + 30_000).toISOString(),
+              reservado_por: null,
+              reservado_em: null,
+              lease_ate: null,
+              lease_token: null,
+              concluido_em: null,
+              falhou_em: null,
+              cancelado_em: null,
+              ultimo_erro: String(values[7]),
+              resultado: null,
+            },
+          ];
+        }
+        return [];
+      },
+    } as unknown as Parameters<typeof runWorkerCycle>[0];
+
+    const res = await runWorkerCycle(fakePrisma, {
+      workerId: "worker-sched",
+      now: dueAt,
+      batchSize: 5,
+      enableOutboxRelay: false,
+      enableCampaignScheduler: true,
+      enableImportScheduler: true,
+      enableDelinquencyScheduler: false,
+      // Campanha retorna pending > 0 (envio transitório falhou) -> deve ir para retry (failJob), NÃO concluido!
+      campaignExecutor: async () => ({
+        agendaId,
+        occurrenceId: randomUUID(),
+        status: "processando",
+        ignored: 0,
+        pending: 2,
+        failed: 0,
+      }),
+      // Importação retorna null por contenção transitória enquanto lote ainda está 'processando' -> retry!
+      importProcessor: async () => null,
+    });
+
+    assert.deepEqual(enqueuedKeys, [
+      `campanha:${agendaId}:2026-12-28T15:00:00.000Z:t1`,
+      `importacao:${importId}:t2`,
+    ]);
+    assert.equal(res.scheduler.campaignsEnqueued, 1);
+    assert.equal(res.scheduler.importsEnqueued, 1);
+    assert.equal(res.queue.claimed, 2);
+    assert.equal(res.queue.completed, 0, "nenhum trabalho com retomada pendente deve ser queimado como concluido");
+    assert.equal(res.queue.retried, 2);
+    assert.equal(jobTransitions.length, 2);
+  });
+
+  it("modo --once (runOnce) propaga AbortSignal ao receber stop('SIGTERM') e aguarda activeCycle", async () => {
+    let started!: () => void;
+    let release!: () => void;
+    let abortedInOnce = false;
+    const waitStarted = new Promise<void>((r) => {
+      started = r;
+    });
+    const hold = new Promise<void>((r) => {
+      release = r;
+    });
+
+    const jobId = randomUUID();
+    const token = randomUUID();
+    const nowIso = new Date().toISOString();
+    let claims = 0;
+
+    const fakePrisma = {
+      $queryRaw: async (strings: TemplateStringsArray) => {
+        const sql = strings.join("?");
+        if (sql.includes("f.situacao = 'pendente'") && sql.includes("FOR UPDATE OF f SKIP LOCKED")) {
+          claims += 1;
+          if (claims > 1) return [];
           return [
             {
               id: jobId,
               criado_em: nowIso,
               atualizado_em: nowIso,
-              tipo: "teste.longo",
+              tipo: "teste.once",
               fila: "padrao",
               prioridade: 100,
               situacao: "processando",
               payload: {},
               chave_deduplicacao: null,
               evento_dominio_id: null,
-              correlacao_id: corrId,
+              correlacao_id: randomUUID(),
               tentativas: 1,
               max_tentativas: 3,
               backoff_base_segundos: 10,
               disponivel_em: nowIso,
-              reservado_por: "worker-graceful",
+              reservado_por: "worker-once",
               reservado_em: nowIso,
               lease_ate: new Date(Date.now() + 60_000).toISOString(),
-              lease_token: leaseToken,
+              lease_token: token,
               concluido_em: null,
               falhou_em: null,
               cancelado_em: null,
@@ -272,21 +744,19 @@ describe("[INFRA-03] Worker e Agendador — regras puras, sanitização e contra
           ];
         }
         if (sql.includes("situacao = 'concluido'")) {
-          completedInDb = true;
-          const nowIso = new Date().toISOString();
           return [
             {
               id: jobId,
               criado_em: nowIso,
               atualizado_em: nowIso,
-              tipo: "teste.longo",
+              tipo: "teste.once",
               fila: "padrao",
               prioridade: 100,
               situacao: "concluido",
               payload: {},
               chave_deduplicacao: null,
               evento_dominio_id: null,
-              correlacao_id: corrId,
+              correlacao_id: randomUUID(),
               tentativas: 1,
               max_tentativas: 3,
               backoff_base_segundos: 10,
@@ -307,41 +777,36 @@ describe("[INFRA-03] Worker e Agendador — regras puras, sanitização e contra
       },
     } as unknown as Parameters<typeof createWorkerRuntime>[0];
 
-    const logs: WorkerLogEntry[] = [];
     const runtime = createWorkerRuntime(fakePrisma, {
-      workerId: "worker-graceful",
-      pollIntervalMs: 50,
+      workerId: "worker-once",
+      batchSize: 5,
       shutdownTimeoutMs: 5_000,
       enableOutboxRelay: false,
       enableCampaignScheduler: false,
       enableImportScheduler: false,
       enableDelinquencyScheduler: false,
-      logger: createStructuredLogger("worker-graceful", (e) => logs.push(e)),
       handlers: {
-        "teste.longo": async () => {
-          jobStarted();
-          await holdJob;
+        "teste.once": async (ctx) => {
+          ctx.signal.addEventListener("abort", () => {
+            abortedInOnce = true;
+          });
+          started();
+          await hold;
           return { ok: true };
         },
       },
     });
 
-    const startPromise = runtime.start();
+    const oncePromise = runtime.runOnce();
     await waitStarted;
-    assert.equal(runtime.isRunning(), true);
 
     const stopPromise = runtime.stop("SIGTERM");
-    assert.equal(runtime.isStopping(), true);
-    assert.equal(completedInDb, false, "stop() deve aguardar job em andamento");
+    assert.equal(abortedInOnce, true);
 
-    releaseJob();
-    await Promise.all([stopPromise, startPromise]);
-
-    assert.equal(completedInDb, true);
-    assert.equal(cycleCalls, 1, "não deve iniciar novo ciclo após SIGTERM");
-    assert.equal(runtime.isRunning(), false);
-    assert.ok(logs.some((l) => l.event === "worker.runtime.stopping"));
-    assert.ok(logs.some((l) => l.event === "worker.runtime.stopped"));
+    release();
+    const [summary] = await Promise.all([oncePromise, stopPromise]);
+    assert.equal(summary.queue.claimed, 1);
+    assert.equal(summary.queue.completed, 1);
   });
 });
 

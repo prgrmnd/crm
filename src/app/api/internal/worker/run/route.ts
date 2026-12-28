@@ -194,6 +194,7 @@ export async function POST(request: NextRequest) {
     const result = await runWorkerCycle(prisma, {
       workerId,
       correlationId,
+      signal: request.signal,
       batchSize: batchSize ?? WORKER_DEFAULT_BATCH_SIZE,
       outboxBatchSize: outboxBatchSize ?? OUTBOX_DEFAULT_BATCH_LIMIT,
       leaseMs: leaseMs ?? WORKER_DEFAULT_LEASE_MS,

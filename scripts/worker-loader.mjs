@@ -3,23 +3,23 @@
 const srcRoot = new URL("../src/", import.meta.url);
 
 export async function resolve(specifier, context, nextResolve) {
-  if (specifier.startsWith("@/")) {
-    return nextResolve(new URL(specifier.slice(2), srcRoot).href, context);
-  }
+  const target = specifier.startsWith("@/")
+    ? new URL(specifier.slice(2), srcRoot).href
+    : specifier;
 
   try {
-    return await nextResolve(specifier, context);
+    return await nextResolve(target, context);
   } catch (err) {
     if (
       err &&
       err.code === "ERR_MODULE_NOT_FOUND" &&
-      !specifier.endsWith(".ts") &&
-      !specifier.endsWith(".js") &&
-      !specifier.endsWith(".mjs") &&
-      !specifier.endsWith(".cjs")
+      !target.endsWith(".ts") &&
+      !target.endsWith(".js") &&
+      !target.endsWith(".mjs") &&
+      !target.endsWith(".cjs")
     ) {
       try {
-        return await nextResolve(`${specifier}.ts`, context);
+        return await nextResolve(`${target}.ts`, context);
       } catch {
         // Propaga o erro original abaixo.
       }

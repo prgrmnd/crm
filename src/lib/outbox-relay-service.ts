@@ -87,6 +87,7 @@ export interface ClaimOutboxMessagesOptions {
 export interface FailOutboxMessageInput {
   messageId: string;
   error: unknown;
+  expectedAttempt?: number;
   maxAttempts?: number;
   backoffBaseSeconds?: number;
   maxBackoffSeconds?: number;
@@ -426,15 +427,29 @@ export async function claimOutboxMessages(
 
 /**
  * Conclui a publicação de uma mensagem da `caixa_saida`.
- * Retorna `null` se a mensagem já tiver sido finalizada ou liberada (sem disparar erro 55000).
+ * Quando `expectedAttempt` é informado, impede sobrescrita por worker atrasado (fencing).
+ * Retorna `null` se a mensagem já tiver sido finalizada ou retomada por outro worker (sem erro 55000).
  */
 export async function markOutboxPublished(
   db: OutboxDb,
-  input: { messageId: string; now?: Date },
+  input: { messageId: string; expectedAttempt?: number; now?: Date },
 ): Promise<OutboxMessageRecord | null> {
   const messageId = assertUuid(input.messageId, "messageId");
+  const expectedAttempt =
+    input.expectedAttempt !== undefined
+      ? assertIntegerInRange(
+          input.expectedAttempt,
+          MIN_ATTEMPTS,
+          MAX_ATTEMPTS,
+          "expectedAttempt",
+        )
+      : null;
   const now =
     input.now !== undefined ? assertValidDate(input.now, "now") : null;
+  const attemptFilter =
+    expectedAttempt !== null
+      ? Prisma.sql`AND c.tentativas = ${expectedAttempt}::integer`
+      : Prisma.empty;
 
   const rows = await db.$queryRaw<CaixaSaidaRow[]>`
     WITH referencia AS (
@@ -449,6 +464,7 @@ export async function markOutboxPublished(
     FROM referencia AS r
     WHERE c.id = ${messageId}::uuid
       AND c.situacao = 'processando'
+      ${attemptFilter}
     RETURNING c.*
   `;
 
@@ -458,12 +474,22 @@ export async function markOutboxPublished(
 /**
  * Registra falha na publicação de uma mensagem da `caixa_saida` com erro sanitizado,
  * aplicando backoff exponencial ou encerrando como `falhou` (dead-letter).
+ * Quando `expectedAttempt` é informado, impede sobrescrita por worker atrasado (fencing).
  */
 export async function failOutboxMessage(
   db: OutboxDb,
   input: FailOutboxMessageInput,
 ): Promise<OutboxMessageRecord | null> {
   const messageId = assertUuid(input.messageId, "messageId");
+  const expectedAttempt =
+    input.expectedAttempt !== undefined
+      ? assertIntegerInRange(
+          input.expectedAttempt,
+          MIN_ATTEMPTS,
+          MAX_ATTEMPTS,
+          "expectedAttempt",
+        )
+      : null;
   const maxAttempts = assertIntegerInRange(
     input.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
     MIN_ATTEMPTS,
@@ -486,6 +512,10 @@ export async function failOutboxMessage(
   const now =
     input.now !== undefined ? assertValidDate(input.now, "now") : null;
   const sanitizedError = sanitizeJobError(input.error);
+  const attemptFilter =
+    expectedAttempt !== null
+      ? Prisma.sql`AND c.tentativas = ${expectedAttempt}::integer`
+      : Prisma.empty;
 
   const rows = await db.$queryRaw<CaixaSaidaRow[]>`
     WITH referencia AS (
@@ -512,6 +542,7 @@ export async function failOutboxMessage(
     FROM referencia AS r
     WHERE c.id = ${messageId}::uuid
       AND c.situacao = 'processando'
+      ${attemptFilter}
     RETURNING c.*
   `;
 
@@ -561,28 +592,34 @@ export async function relayOutboxBatch(
           },
         });
 
-        await markOutboxPublished(tx, {
+        const marked = await markOutboxPublished(tx, {
           messageId: message.id,
+          expectedAttempt: message.tentativas,
           now: options.now,
         });
 
-        return enqueued;
+        return { enqueued, marked };
       });
 
+      if (!outcome.marked) {
+        continue;
+      }
+
       published += 1;
-      if (outcome.deduplicated) deduplicated += 1;
+      if (outcome.enqueued.deduplicated) deduplicated += 1;
       items.push({
         messageId: message.id,
         eventoId: message.eventoId,
         topico: message.topico,
         status: "publicado",
-        jobId: outcome.job.id,
-        deduplicated: outcome.deduplicated,
+        jobId: outcome.enqueued.job.id,
+        deduplicated: outcome.enqueued.deduplicated,
       });
     } catch (error) {
       failed += 1;
       const updated = await failOutboxMessage(prisma, {
         messageId: message.id,
+        expectedAttempt: message.tentativas,
         error,
         maxAttempts: options.maxAttempts,
         backoffBaseSeconds: options.backoffBaseSeconds,

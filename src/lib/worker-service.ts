@@ -13,7 +13,7 @@ import {
 import type { StorageProvider } from "@/lib/file-storage.ts";
 import { processNextPendingImport } from "@/lib/import-service.ts";
 import {
-  claimJobs,
+  claimNextJob,
   completeJob,
   DEFAULT_LEASE_MS,
   enqueueJob,
@@ -116,6 +116,15 @@ export class NonRetryableJobError extends Error {
   }
 }
 
+export class RetryableJobError extends Error {
+  readonly retryable = true;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "RetryableJobError";
+  }
+}
+
 export interface WorkerCycleOptions {
   workerId?: string;
   now?: Date;
@@ -134,8 +143,10 @@ export interface WorkerCycleOptions {
   enableImportScheduler?: boolean;
   enableDelinquencyScheduler?: boolean;
   campaignTransport?: CampaignTransport;
+  campaignExecutor?: typeof executeDueCampaign;
   emailProvider?: EmailProvider;
   storage?: StorageProvider;
+  importProcessor?: typeof processNextPendingImport;
   handlers?: Record<string, JobHandler>;
   domainEventConsumers?: Record<string, DomainEventConsumer>;
   onDelinquencyReconcile?: DelinquencyReconcileHook;
@@ -367,8 +378,8 @@ export async function scheduleMonthlyDelinquencyCheck(
   job: DurableJob;
   deduplicated: boolean;
 }> {
-  const now = options.now ?? new Date();
-  const competence = formatMonthlyCompetence(now, options.timeZone);
+  const reference = options.now ?? new Date();
+  const competence = formatMonthlyCompetence(reference, options.timeZone);
   const dedupKey = `inadimplencia:reconciliar:${competence}`;
 
   const result = await enqueueJob(prisma, {
@@ -377,10 +388,10 @@ export async function scheduleMonthlyDelinquencyCheck(
     prioridade: 80,
     chaveDeduplicacao: dedupKey,
     correlacaoId: options.correlationId,
-    disponivelEm: now,
+    disponivelEm: options.now,
     payload: {
       competencia: competence,
-      referenciaIso: now.toISOString(),
+      referenciaIso: reference.toISOString(),
     },
   });
 
@@ -391,14 +402,51 @@ export async function scheduleMonthlyDelinquencyCheck(
   };
 }
 
+/**
+ * Chave natural determinística para agendamento de campanhas por ocorrência/tentativa,
+ * permitindo retomada após falhas transitórias ou expiração de lease sem starvation.
+ */
+export function buildCampaignJobDedupKey(
+  agendaId: string,
+  dueAt: Date | string,
+  occurrenceAttempts = 0,
+): string {
+  const dueIso =
+    dueAt instanceof Date ? dueAt.toISOString() : new Date(dueAt).toISOString();
+  const safeAttempt = Math.max(0, Math.trunc(occurrenceAttempts));
+  return `campanha:${agendaId}:${dueIso}:t${safeAttempt}`;
+}
+
+/**
+ * Chave natural determinística para processamento/retomada de lotes de importação
+ * por contador de tentativas do lote.
+ */
+export function buildImportJobDedupKey(
+  importId: string,
+  batchAttempts = 0,
+): string {
+  const safeAttempt = Math.max(0, Math.trunc(batchAttempts));
+  return `importacao:${importId}:t${safeAttempt}`;
+}
+
 async function scheduleDueCampaigns(
   prisma: PrismaClient,
-  options: { now: Date; limit: number; correlationId: string },
+  options: { now?: Date; limit: number; correlationId: string },
 ): Promise<{ enqueued: number; deduplicated: number }> {
   const dueAgendas = await prisma.$queryRaw<
-    Array<{ id: string; proxima_execucao_em: Date }>
+    Array<{
+      id: string;
+      proxima_execucao_em: Date;
+      tentativas_ocorrencia: number;
+    }>
   >`
-    SELECT a.id, a.proxima_execucao_em
+    WITH referencia AS (
+      SELECT COALESCE(${options.now ?? null}::timestamptz, clock_timestamp()) AS agora
+    )
+    SELECT
+      a.id,
+      a.proxima_execucao_em,
+      COALESCE(o.tentativas, 0)::integer AS tentativas_ocorrencia
     FROM campanhas AS c
     INNER JOIN campanha_agendas AS a ON a.campanha_id = c.id
     INNER JOIN campanha_versoes AS v
@@ -410,18 +458,22 @@ async function scheduleDueCampaigns(
       AND p.hash_destinatarios = v.hash_destinatarios
       AND p.lista_id = v.lista_origem_id
       AND p.criada_por = v.congelada_por
+    LEFT JOIN campanha_ocorrencias AS o
+      ON o.agenda_id = a.id
+      AND o.agendada_para = a.proxima_execucao_em
+    CROSS JOIN referencia AS r
     WHERE c.status = 'ativa'
       AND c.confirmada_em IS NOT NULL
       AND a.status = 'ativa'
       AND v.status = 'ativa'
       AND v.congelada_em IS NOT NULL
-      AND a.proxima_execucao_em <= ${options.now}::timestamptz
+      AND a.proxima_execucao_em <= r.agora
       AND NOT EXISTS (
         SELECT 1
-        FROM campanha_ocorrencias AS o
-        WHERE o.agenda_id = a.id
-          AND o.status = 'processando'
-          AND (o.lease_ate IS NULL OR o.lease_ate > ${options.now}::timestamptz)
+        FROM campanha_ocorrencias AS o_ativo
+        WHERE o_ativo.agenda_id = a.id
+          AND o_ativo.status = 'processando'
+          AND (o_ativo.lease_ate IS NULL OR o_ativo.lease_ate > r.agora)
       )
     ORDER BY a.proxima_execucao_em ASC, a.id ASC
     LIMIT ${options.limit}::integer
@@ -434,16 +486,22 @@ async function scheduleDueCampaigns(
       agenda.proxima_execucao_em instanceof Date
         ? agenda.proxima_execucao_em.toISOString()
         : new Date(agenda.proxima_execucao_em).toISOString();
+    const occurrenceAttempts = Number(agenda.tentativas_ocorrencia ?? 0);
     const res = await enqueueJob(prisma, {
       tipo: CAMPAIGN_JOB_TYPE,
       fila: "campanhas",
       prioridade: 40,
-      chaveDeduplicacao: `campanha:${agenda.id}:${dueIso}`,
+      chaveDeduplicacao: buildCampaignJobDedupKey(
+        agenda.id,
+        dueIso,
+        occurrenceAttempts,
+      ),
       correlacaoId: options.correlationId,
       disponivelEm: options.now,
       payload: {
         agendaId: agenda.id,
         agendadaParaIso: dueIso,
+        tentativasOcorrencia: occurrenceAttempts,
       },
     });
     if (res.deduplicated) deduplicated += 1;
@@ -455,16 +513,22 @@ async function scheduleDueCampaigns(
 
 async function schedulePendingImports(
   prisma: PrismaClient,
-  options: { now: Date; limit: number; correlationId: string },
+  options: { now?: Date; limit: number; correlationId: string },
 ): Promise<{ enqueued: number; deduplicated: number }> {
-  const pendingBatches = await prisma.$queryRaw<Array<{ id: string }>>`
-    SELECT i.id
+  const pendingBatches = await prisma.$queryRaw<
+    Array<{ id: string; tentativas: number }>
+  >`
+    WITH referencia AS (
+      SELECT COALESCE(${options.now ?? null}::timestamptz, clock_timestamp()) AS agora
+    )
+    SELECT i.id, i.tentativas
     FROM importacoes_contatos AS i
+    CROSS JOIN referencia AS r
     WHERE i.status = 'pendente'
        OR (
          i.status = 'processando'
          AND i.lease_ate IS NOT NULL
-         AND i.lease_ate <= ${options.now}::timestamptz
+         AND i.lease_ate <= r.agora
        )
     ORDER BY i.criado_em ASC, i.id ASC
     LIMIT ${options.limit}::integer
@@ -473,15 +537,17 @@ async function schedulePendingImports(
   let enqueued = 0;
   let deduplicated = 0;
   for (const batch of pendingBatches) {
+    const batchAttempts = Number(batch.tentativas ?? 0);
     const res = await enqueueJob(prisma, {
       tipo: IMPORT_JOB_TYPE,
       fila: "importacoes",
       prioridade: 60,
-      chaveDeduplicacao: `importacao:${batch.id}`,
+      chaveDeduplicacao: buildImportJobDedupKey(batch.id, batchAttempts),
       correlacaoId: options.correlationId,
       disponivelEm: options.now,
       payload: {
         importId: batch.id,
+        tentativasLote: batchAttempts,
       },
     });
     if (res.deduplicated) deduplicated += 1;
@@ -571,8 +637,9 @@ function buildDefaultHandlers(
       const transport =
         options.campaignTransport ??
         createEmailCampaignTransport(options.emailProvider);
+      const executeCampaign = options.campaignExecutor ?? executeDueCampaign;
 
-      const execution = await executeDueCampaign(
+      const execution = await executeCampaign(
         ctx.prisma,
         transport,
         ctx.now,
@@ -580,10 +647,37 @@ function buildDefaultHandlers(
       );
 
       if (!execution) {
+        // Verifica se a agenda ainda está ativa e vencida (contenção transitória)
+        // antes de concluir; caso contrário, a ocorrência já foi processada/pausada.
+        if (agendaId) {
+          const rows = await ctx.prisma.$queryRaw<
+            Array<{ status: string; proxima_execucao_em: Date | null }>
+          >`
+            SELECT status, proxima_execucao_em
+            FROM campanha_agendas
+            WHERE id = ${agendaId}::uuid
+            LIMIT 1
+          `;
+          const agenda = rows[0];
+          const dueMs = agenda?.proxima_execucao_em
+            ? new Date(agenda.proxima_execucao_em).getTime()
+            : Number.POSITIVE_INFINITY;
+          if (agenda?.status === "ativa" && dueMs <= ctx.now.getTime()) {
+            throw new RetryableJobError(
+              "Agenda de campanha ainda vencida e aguardando liberação de reserva para retomada.",
+            );
+          }
+        }
         return {
           executada: false,
           agendaId: agendaId ?? null,
         };
+      }
+
+      if (execution.pending > 0 || execution.status === "processando") {
+        throw new RetryableJobError(
+          `Ocorrência de campanha possui ${execution.pending} envio(s) pendente(s) para retomada com backoff.`,
+        );
       }
 
       return {
@@ -602,8 +696,9 @@ function buildDefaultHandlers(
         typeof ctx.job.payload.importId === "string"
           ? ctx.job.payload.importId
           : undefined;
+      const runImport = options.importProcessor ?? processNextPendingImport;
 
-      const batch = await processNextPendingImport(ctx.prisma, {
+      const batch = await runImport(ctx.prisma, {
         importId,
         storage: options.storage,
         leaseMs: options.leaseMs,
@@ -611,10 +706,30 @@ function buildDefaultHandlers(
       });
 
       if (!batch) {
+        if (importId) {
+          const rows = await ctx.prisma.$queryRaw<Array<{ status: string }>>`
+            SELECT status
+            FROM importacoes_contatos
+            WHERE id = ${importId}::uuid
+            LIMIT 1
+          `;
+          const currentStatus = rows[0]?.status;
+          if (currentStatus === "pendente" || currentStatus === "processando") {
+            throw new RetryableJobError(
+              `Lote de importação ainda está em estado '${currentStatus}' e aguarda retomada.`,
+            );
+          }
+        }
         return {
           processado: false,
           importId: importId ?? null,
         };
+      }
+
+      if (batch.status === "pendente" || batch.status === "processando") {
+        throw new RetryableJobError(
+          `Lote de importação retornou em estado '${batch.status}' e requer retomada.`,
+        );
       }
 
       return {
@@ -713,7 +828,8 @@ async function executeClaimedJob(
     workerId: string;
     leaseMs: number;
     maxBackoffSeconds?: number;
-    now: Date;
+    /** Quando definido pelo chamador (ex.: testes determinísticos), fixa o relógio; em produção fica `undefined` para usar `clock_timestamp()`. */
+    explicitNow?: Date;
     signal: AbortSignal;
     logger: WorkerLogger;
   },
@@ -733,7 +849,7 @@ async function executeClaimedJob(
         `Nenhum handler registrado para o tipo de trabalho '${job.tipo}'.`,
       ),
       retryable: false,
-      now: options.now,
+      now: options.explicitNow,
     });
     options.logger.error(
       "worker.job.unhandled_type",
@@ -746,13 +862,14 @@ async function executeClaimedJob(
   const heartbeatIntervalMs = Math.max(500, Math.floor(options.leaseMs / 2));
   let heartbeatInFlight = false;
   const heartbeat = setInterval(() => {
-    if (heartbeatInFlight || options.signal.aborted) return;
+    if (heartbeatInFlight) return;
     heartbeatInFlight = true;
     renewJobLease(prisma, {
       jobId: job.id,
       workerId: options.workerId,
       leaseToken,
       leaseMs: options.leaseMs,
+      now: options.explicitNow,
     })
       .catch((err) => {
         options.logger.warn(
@@ -772,7 +889,7 @@ async function executeClaimedJob(
       prisma,
       workerId: options.workerId,
       job,
-      now: options.now,
+      now: options.explicitNow ?? new Date(),
       signal: options.signal,
       logger: options.logger,
     });
@@ -782,7 +899,7 @@ async function executeClaimedJob(
       workerId: options.workerId,
       leaseToken,
       result: result && typeof result === "object" ? result : null,
-      now: options.now,
+      now: options.explicitNow,
     });
 
     if (!completed) {
@@ -814,7 +931,7 @@ async function executeClaimedJob(
       error,
       retryable,
       maxBackoffSeconds: options.maxBackoffSeconds,
-      now: options.now,
+      now: options.explicitNow,
     });
 
     if (!updated) {
@@ -852,15 +969,16 @@ async function executeClaimedJob(
  * Executa um ciclo completo do Worker + Agendador:
  * 1. Outbox Relay (`caixa_saida` via `FOR UPDATE SKIP LOCKED` -> `fila_trabalhos`);
  * 2. Agendamento idempotente de recorrências (`PB-031`), importações (`PB-025`) e inadimplência mensal (`PB-047`);
- * 3. Consumo e execução de trabalhos da fila durável (`PB-069`) com renovação de lease e backoff.
+ * 3. Consumo sequencial 1-a-1 (`claimNextJob`) da fila durável (`PB-069`) com renovação de lease e backoff.
  */
 export async function runWorkerCycle(
   prisma: PrismaClient,
   options: WorkerCycleOptions = {},
 ): Promise<WorkerCycleResult> {
   const startedAt = new Date();
-  const now = options.now ?? startedAt;
-  const workerId = options.workerId?.trim() || `worker-${process.pid}-${randomUUID().slice(0, 8)}`;
+  const explicitNow = options.now;
+  const workerId =
+    options.workerId?.trim() || `worker-${process.pid}-${randomUUID().slice(0, 8)}`;
   const correlationId = options.correlationId ?? randomUUID();
   const signal = options.signal ?? new AbortController().signal;
   const leaseMs = options.leaseMs ?? WORKER_DEFAULT_LEASE_MS;
@@ -885,7 +1003,7 @@ export async function runWorkerCycle(
       backoffBaseSeconds: options.outboxBackoffBaseSeconds,
       maxBackoffSeconds: options.maxBackoffSeconds,
       targetQueue: OUTBOX_DEFAULT_QUEUE,
-      now,
+      now: explicitNow,
     });
   }
 
@@ -901,7 +1019,7 @@ export async function runWorkerCycle(
 
   if (options.enableCampaignScheduler !== false && !signal.aborted) {
     const campaignRes = await scheduleDueCampaigns(prisma, {
-      now,
+      now: explicitNow,
       limit: options.campaignScheduleLimit ?? 10,
       correlationId,
     });
@@ -911,7 +1029,7 @@ export async function runWorkerCycle(
 
   if (options.enableImportScheduler !== false && !signal.aborted) {
     const importRes = await schedulePendingImports(prisma, {
-      now,
+      now: explicitNow,
       limit: options.importScheduleLimit ?? 10,
       correlationId,
     });
@@ -921,7 +1039,7 @@ export async function runWorkerCycle(
 
   if (options.enableDelinquencyScheduler !== false && !signal.aborted) {
     const delinq = await scheduleMonthlyDelinquencyCheck(prisma, {
-      now,
+      now: explicitNow,
       correlationId,
     });
     scheduler.delinquencyCompetence = delinq.competence;
@@ -945,26 +1063,27 @@ export async function runWorkerCycle(
 
     let remaining = batchSize;
     for (const queueName of queuesToPoll) {
-      if (remaining <= 0 || signal.aborted) break;
-      const jobs = await claimJobs(prisma, {
-        workerId,
-        queue: queueName,
-        limit: remaining,
-        leaseMs,
-        maxBackoffSeconds: options.maxBackoffSeconds,
-        now,
-      });
+      let isFirstInQueue = true;
+      while (remaining > 0 && !signal.aborted) {
+        const job = await claimNextJob(prisma, {
+          workerId,
+          queue: queueName,
+          leaseMs,
+          maxBackoffSeconds: options.maxBackoffSeconds,
+          recoverExpired: isFirstInQueue,
+          now: explicitNow,
+        });
+        isFirstInQueue = false;
+        if (!job) break;
 
-      queueSummary.claimed += jobs.length;
-      remaining -= jobs.length;
+        queueSummary.claimed += 1;
+        remaining -= 1;
 
-      for (const job of jobs) {
-        if (signal.aborted) break;
         const outcome = await executeClaimedJob(prisma, job, handlers, {
           workerId,
           leaseMs,
           maxBackoffSeconds: options.maxBackoffSeconds,
-          now,
+          explicitNow,
           signal,
           logger,
         });
@@ -1056,12 +1175,13 @@ export function createWorkerRuntime(
   const pollIntervalMs = options.pollIntervalMs ?? WORKER_DEFAULT_POLL_MS;
   const shutdownTimeoutMs =
     options.shutdownTimeoutMs ?? WORKER_DEFAULT_SHUTDOWN_TIMEOUT_MS;
-  const nowProvider = options.nowProvider ?? (() => new Date());
+  const nowProvider = options.nowProvider;
   const logger = options.logger ?? createStructuredLogger(workerId);
 
   let running = false;
   let stopping = false;
   let sleepAbort: AbortController | null = null;
+  let cycleAbort: AbortController | null = null;
   let activeCycle: Promise<WorkerCycleResult> | null = null;
   let loopPromise: Promise<void> | null = null;
 
@@ -1069,12 +1189,16 @@ export function createWorkerRuntime(
     if (activeCycle) {
       return activeCycle;
     }
-    const cycleSignal = new AbortController().signal;
+    const controller = new AbortController();
+    if (stopping) {
+      controller.abort();
+    }
+    cycleAbort = controller;
     const promise = runWorkerCycle(prisma, {
       ...options,
       workerId,
-      now: nowProvider(),
-      signal: cycleSignal,
+      now: nowProvider ? nowProvider() : undefined,
+      signal: controller.signal,
       logger,
     });
     activeCycle = promise;
@@ -1083,6 +1207,9 @@ export function createWorkerRuntime(
     } finally {
       if (activeCycle === promise) {
         activeCycle = null;
+      }
+      if (cycleAbort === controller) {
+        cycleAbort = null;
       }
     }
   };
@@ -1124,12 +1251,14 @@ export function createWorkerRuntime(
 
   const stop = async (reason = "manual"): Promise<void> => {
     if (stopping) {
-      if (loopPromise) await loopPromise;
+      const inFlight = loopPromise ?? activeCycle;
+      if (inFlight) await inFlight;
       return;
     }
     stopping = true;
     logger.info("worker.runtime.stopping", { reason });
     sleepAbort?.abort();
+    cycleAbort?.abort();
 
     const pendingWork = loopPromise ?? activeCycle;
     if (!pendingWork) return;

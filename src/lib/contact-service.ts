@@ -689,27 +689,21 @@ export function exportContactsToCSV(
   return "\uFEFF" + [headers.join(";"), ...rows].join("\r\n");
 }
 
-export async function queryContactsFromDatabase(
-  prisma: any,
-  params: ContactQueryParams = {},
-): Promise<PaginatedContactsResult> {
-  const page = Math.max(1, Number(params.page) || 1);
-  const pageSize = Math.min(1000, Math.max(1, Number(params.pageSize) || 10));
-  const emptyPage = (): PaginatedContactsResult => ({
-    contacts: [],
-    total: 0,
-    page: 1,
-    pageSize,
-    totalPages: 1,
-  });
+export interface ContactFilterBuildResult {
+  where: any;
+  empty: boolean;
+}
 
-  const now = new Date();
+export function buildContactWhere(
+  params: ContactQueryParams = {},
+  now: Date = new Date(),
+): ContactFilterBuildResult {
   const activeSuspensionWhere = {
     inicioEm: { lte: now },
     OR: [{ fimEm: null }, { fimEm: { gt: now } }],
   };
   const positivePaymentWhere = { valorRecebido: { gt: 0 } };
-
+  const emptyResult = (): ContactFilterBuildResult => ({ where: {}, empty: true });
   const where: any = {
     excluidoEm: null,
   };
@@ -732,12 +726,12 @@ export async function queryContactsFromDatabase(
     params.donorsOnly === true;
 
   if (params.donorsOnly === true && (isCaptacao || isLeadsTab)) {
-    return emptyPage();
+    return emptyResult();
   }
 
   const normalizedMode = params.mode ? normalizeDonationMode(params.mode) : null;
   if (params.mode && !normalizedMode) {
-    return emptyPage();
+    return emptyResult();
   }
 
   const normalizedStatus = normalizeStatusFilter(params.status);
@@ -757,7 +751,7 @@ export async function queryContactsFromDatabase(
     requiresNoPayments = true;
   } else if (params.enrolled === false) {
     if (normalizedStatus === "Sócio Inscrito") {
-      return emptyPage();
+      return emptyResult();
     }
     if (requiresPlan) {
       requiresPayments = true;
@@ -773,7 +767,7 @@ export async function queryContactsFromDatabase(
 
   if (normalizedStatus) {
     if (isCaptacao && normalizedStatus !== "Potencial doador") {
-      return emptyPage();
+      return emptyResult();
     }
     if (normalizedStatus === "Potencial doador") {
       requiresNoPlan = true;
@@ -787,15 +781,15 @@ export async function queryContactsFromDatabase(
       requiresPlan = true;
       planSome.suspensoes = { some: activeSuspensionWhere };
     } else {
-      return emptyPage();
+      return emptyResult();
     }
   }
 
   if (requiresPlan && requiresNoPlan) {
-    return emptyPage();
+    return emptyResult();
   }
   if (requiresNoPayments && requiresPayments) {
-    return emptyPage();
+    return emptyResult();
   }
 
   if (isCaptacao) {
@@ -817,7 +811,7 @@ export async function queryContactsFromDatabase(
 
   if (params.ids && params.ids.length > 0) {
     const validIds = params.ids.slice(0, 1000).filter(isValidUuid);
-    if (validIds.length === 0) return emptyPage();
+    if (validIds.length === 0) return emptyResult();
     where.id = { in: validIds };
   }
 
@@ -850,20 +844,20 @@ export async function queryContactsFromDatabase(
   }
 
   if (params.owner) {
-    if (!isValidUuid(params.owner)) return emptyPage();
+    if (!isValidUuid(params.owner)) return { where, empty: true };
     where.responsavelId = params.owner;
   }
 
   if (params.funnel) {
     const funnel = normalizeFunnel(params.funnel);
-    if (!funnel) return emptyPage();
+    if (!funnel) return { where, empty: true };
     where.classificacao = { equals: funnel };
   }
 
   if (params.stage !== undefined && params.stage !== "") {
     const stageIdx = Number(params.stage);
     if (!Number.isInteger(stageIdx) || stageIdx < 0 || stageIdx > 3) {
-      return emptyPage();
+      return { where, empty: true };
     }
     where.etapaCaptacao = { is: { ordem: stageIdx + 1 } };
   }
@@ -884,6 +878,31 @@ export async function queryContactsFromDatabase(
     where.AND = andClauses;
   }
 
+  return { where, empty: false };
+}
+
+export async function queryContactsFromDatabase(
+  prisma: any,
+  params: ContactQueryParams = {},
+): Promise<PaginatedContactsResult> {
+  const page = Math.max(1, Number(params.page) || 1);
+  const pageSize = Math.min(1000, Math.max(1, Number(params.pageSize) || 10));
+  const emptyPage = (): PaginatedContactsResult => ({
+    contacts: [],
+    total: 0,
+    page: 1,
+    pageSize,
+    totalPages: 1,
+  });
+
+  const now = new Date();
+  const activeSuspensionWhere = {
+    inicioEm: { lte: now },
+    OR: [{ fimEm: null }, { fimEm: { gt: now } }],
+  };
+  const built = buildContactWhere(params, now);
+  if (built.empty) return emptyPage();
+  const where = built.where;
   const total = await prisma.contato.count({ where });
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.max(1, Math.min(page, totalPages));
@@ -955,6 +974,32 @@ export async function queryContactsFromDatabase(
     pageSize,
     totalPages,
   };
+}
+
+export async function resolveContactIdsByFilters(
+  prisma: any,
+  params: ContactQueryParams = {},
+): Promise<string[]> {
+  const built = buildContactWhere(params);
+  if (built.empty) return [];
+
+  const ids: string[] = [];
+  const pageSize = 1000;
+  let page = 1;
+  for (;;) {
+    const rows = await prisma.contato.findMany({
+      where: built.where,
+      select: { id: true },
+      orderBy: [{ dataCadastro: "desc" }, { criadoEm: "desc" }, { id: "asc" }],
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    });
+    rows.forEach((row: { id: string }) => ids.push(row.id));
+    if (rows.length < pageSize) break;
+    page += 1;
+  }
+
+  return ids;
 }
 
 /**

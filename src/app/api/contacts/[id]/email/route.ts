@@ -4,12 +4,14 @@ import { Prisma } from "@/generated/prisma/client.ts";
 import { SESSION_COOKIE } from "@/lib/auth-service.ts";
 import {
   ContactEmailError,
-  sendIndividualContactEmail,
-  type ContactEmailDb,
+  dispatchPreparedContactEmail,
+  finalizeIndividualContactEmail,
+  prepareIndividualContactEmail,
+  type ContactEmailTx,
   type IndividualEmailInput,
 } from "@/lib/contact-email-service.ts";
 import { STRICT_UUID_REGEX } from "@/lib/contact-service.ts";
-import { withIdempotency } from "@/lib/idempotency-service.ts";
+import { withPhasedIdempotency } from "@/lib/idempotency-service.ts";
 import { requireSession } from "@/lib/list-route-helpers.ts";
 import { getPrismaClient } from "@/lib/prisma.ts";
 
@@ -110,48 +112,70 @@ export async function POST(
   const prisma = getPrismaClient();
 
   try {
-    const response = await withIdempotency(
+    const response = await withPhasedIdempotency(
       request,
       {
         userId: authenticatedUser.id,
         operation: `POST:/api/contacts/${id}/email`,
       },
-      async (transaction) => {
-        // Erros de domínio e Prisma devem escapar para provocar rollback limpo
-        // da transação de idempotência (evitando estado abortado 25P02).
-        const result = await sendIndividualContactEmail({
-          db: (transaction ?? prisma) as unknown as ContactEmailDb,
-          actor: authenticatedUser,
-          contactId: id,
-          payload: body,
-          correlationId,
-          idempotencyKey,
-        });
+      {
+        // Fase 1 (Transação curta 1): reserva idempotência ('processando'),
+        // trava contatos + preferencias_comunicacao (FOR SHARE) e cria envios ('pendente').
+        prepare: (transaction) =>
+          prepareIndividualContactEmail({
+            tx: transaction as unknown as ContactEmailTx,
+            actor: authenticatedUser,
+            contactId: id,
+            payload: body,
+            correlationId,
+            idempotencyKey,
+          }),
 
-        if (!result.dispatched) {
-          return NextResponse.json(
-            {
-              error:
-                result.errorMessage ||
-                "Não foi possível enviar o e-mail pelo provedor configurado.",
-              code: result.errorCode || "EMAIL_SEND_FAILED",
-              delivery: result,
-              correlationId,
-            },
-            {
-              status: 502,
-              headers: { "x-correlation-id": correlationId },
-            },
-          );
-        }
+        // Fase 2 (fora de qualquer transação DB): executa I/O de rede no provedor.
+        execute: (prepared) => dispatchPreparedContactEmail(prepared),
 
-        return NextResponse.json(
-          { delivery: result, correlationId },
-          {
-            status: 201,
-            headers: { "x-correlation-id": correlationId },
-          },
-        );
+        // Fase 3 (Transação curta 2): grava envio_tentativas, atualiza envios,
+        // registra eventos_auditoria e conclui requisicoes_idempotentes.
+        finalize: async (prepared, outcome, transaction) => {
+          const result = await finalizeIndividualContactEmail({
+            tx: transaction as unknown as ContactEmailTx,
+            actor: authenticatedUser,
+            prepared,
+            outcome,
+            correlationId,
+          });
+
+          if (!result.dispatched) {
+            return {
+              resourceId: result.envioId,
+              response: NextResponse.json(
+                {
+                  error:
+                    result.errorMessage ||
+                    "Não foi possível enviar o e-mail pelo provedor configurado.",
+                  code: result.errorCode || "EMAIL_SEND_FAILED",
+                  delivery: result,
+                  correlationId,
+                },
+                {
+                  status: 502,
+                  headers: { "x-correlation-id": correlationId },
+                },
+              ),
+            };
+          }
+
+          return {
+            resourceId: result.envioId,
+            response: NextResponse.json(
+              { delivery: result, correlationId },
+              {
+                status: 201,
+                headers: { "x-correlation-id": correlationId },
+              },
+            ),
+          };
+        },
       },
       prisma,
     );

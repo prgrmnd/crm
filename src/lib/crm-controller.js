@@ -4142,15 +4142,17 @@ export function createCRMController(model) {
             }
             D.send(state, user, [id], subject, body);
             save();
-            closeModal();
             render();
             await profile(id);
+            if (!user || reqId !== currentContactEmailReqId) return;
+            if ($f("#modal-form")) closeModal();
             toast("E-mail individual registrado na linha do tempo.");
             return;
           }
           if (!response.ok) {
             if (response.status === 409 && result.code === "CONTACT_OPT_OUT") {
               await profile(id);
+              if (!user || reqId !== currentContactEmailReqId) return;
               toast(
                 result.error ||
                   "Envio recusado: contato descadastrado (opt-out ativo) para e-mail.",
@@ -4161,8 +4163,9 @@ export function createCRMController(model) {
             throw Error(result.error || "Não foi possível enviar o e-mail.");
           }
 
-          closeModal();
           await profile(id);
+          if (!user || reqId !== currentContactEmailReqId) return;
+          if ($f("#modal-form")) closeModal();
           toast("E-mail individual enviado e registrado na linha do tempo.");
           return;
         }

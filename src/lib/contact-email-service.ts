@@ -82,6 +82,24 @@ export interface ContactEmailDb {
   $transaction?: <T>(fn: (tx: Omit<ContactEmailDb, "$transaction">) => Promise<T>) => Promise<T>;
 }
 
+export type ContactEmailTx = Omit<ContactEmailDb, "$transaction">;
+
+export interface PreparedIndividualContactEmail {
+  envioId: string;
+  contact: { id: string; nome: string; email: string | null };
+  normalizedEmail: string;
+  assunto: string;
+  provider: EmailProvider;
+  emailMessage: EmailMessage;
+}
+
+export interface ContactEmailDispatchOutcome {
+  sent?: EmailSendResult;
+  errorCode?: string;
+  transient: boolean;
+  durationMs: number;
+}
+
 export interface IndividualEmailDispatchResult {
   dispatched: boolean;
   envioId: string;
@@ -317,20 +335,19 @@ async function validateAndLockRecipient(
 }
 
 /**
- * Envia um e-mail individual personalizado a partir da Ficha 360° (Issue #96),
- * validando a trava mandatória de opt-out (PB-058), persistindo no Hub
- * Central de Envios (PB-065) com origem_tipo = 'manual' e refletindo na linha
- * do tempo do contato via EventoAuditoria.
+ * Fase 1 (Transação curta 1): valida payload, trava contato + preferência de
+ * comunicação (`FOR SHARE`), valida configuração do provedor e cria o registro
+ * inicial em `envios` com estado `pendente`, sem qualquer I/O de rede.
  */
-export async function sendIndividualContactEmail(input: {
-  db: ContactEmailDb;
+export async function prepareIndividualContactEmail(input: {
+  tx: ContactEmailTx;
   actor: AuthenticatedUser;
   contactId: string;
   payload: IndividualEmailInput;
   correlationId: string;
   idempotencyKey?: string | null;
   provider?: EmailProvider;
-}): Promise<IndividualEmailDispatchResult> {
+}): Promise<PreparedIndividualContactEmail> {
   if (!isValidUuid(input.contactId)) {
     throw new ContactEmailError(
       404,
@@ -340,14 +357,10 @@ export async function sendIndividualContactEmail(input: {
   }
 
   const { assunto, mensagem } = normalizeIndividualEmailInput(input.payload);
-
-  const runValidation = (tx: Omit<ContactEmailDb, "$transaction">) =>
-    validateAndLockRecipient(tx, input.contactId);
-
-  const { contact, normalizedEmail } =
-    typeof input.db.$transaction === "function"
-      ? await input.db.$transaction(runValidation)
-      : await runValidation(input.db);
+  const { contact, normalizedEmail } = await validateAndLockRecipient(
+    input.tx,
+    input.contactId,
+  );
 
   let provider: EmailProvider;
   if (input.provider) {
@@ -388,13 +401,44 @@ export async function sendIndividualContactEmail(input: {
     .update(`${assunto}\n${mensagem}`)
     .digest("hex");
 
+  const envio = await input.tx.envio.create({
+    data: {
+      origemTipo: "manual",
+      canal: "email",
+      contatoId: contact.id,
+      solicitadoPorId: input.actor.id,
+      emailDestino: normalizedEmail,
+      nomeDestino: contact.nome.trim() || null,
+      assunto,
+      hashConteudo: contentDigest,
+      estado: "pendente",
+      chaveIdempotencia: hubIdempotencyKey,
+    },
+  });
+
+  return {
+    envioId: envio.id,
+    contact,
+    normalizedEmail,
+    assunto,
+    provider,
+    emailMessage,
+  };
+}
+
+/**
+ * Fase 2 (fora de qualquer transação DB): executa o envio no provedor de e-mail.
+ */
+export async function dispatchPreparedContactEmail(
+  prepared: PreparedIndividualContactEmail,
+): Promise<ContactEmailDispatchOutcome> {
   const startedAt = Date.now();
   let sent: EmailSendResult | undefined;
   let errorCode: string | undefined;
   let transient = false;
 
   try {
-    sent = await provider.send(emailMessage);
+    sent = await prepared.provider.send(prepared.emailMessage);
   } catch (error) {
     errorCode =
       error instanceof EmailProviderError ? error.code : "EMAIL_SEND_FAILED";
@@ -403,135 +447,178 @@ export async function sendIndividualContactEmail(input: {
   }
 
   const durationMs = Math.max(0, Date.now() - startedAt);
+  return { sent, errorCode, transient, durationMs };
+}
 
-  const persist = async (tx: Omit<ContactEmailDb, "$transaction">) => {
-    const envio = await tx.envio.create({
-      data: {
-        origemTipo: "manual",
-        canal: "email",
-        contatoId: contact.id,
-        solicitadoPorId: input.actor.id,
-        emailDestino: normalizedEmail,
-        nomeDestino: contact.nome.trim() || null,
-        assunto,
-        hashConteudo: contentDigest,
-        estado: "pendente",
-        chaveIdempotencia: hubIdempotencyKey,
-      },
-    });
+/**
+ * Fase 3 (Transação curta 2): registra `envio_tentativas`, atualiza `envios`
+ * (`aceito` ou `falha`) e grava `eventos_auditoria` quando aceito.
+ */
+export async function finalizeIndividualContactEmail(input: {
+  tx: ContactEmailTx;
+  actor: AuthenticatedUser;
+  prepared: PreparedIndividualContactEmail;
+  outcome: ContactEmailDispatchOutcome;
+  correlationId: string;
+}): Promise<IndividualEmailDispatchResult> {
+  const { tx, actor, prepared, outcome, correlationId } = input;
+  const { envioId, contact, normalizedEmail, assunto, provider } = prepared;
 
-    if (sent) {
-      await tx.envioTentativa.create({
-        data: {
-          envioId: envio.id,
-          numeroTentativa: 1,
-          resultado: "aceito",
-          provedor: sent.driver,
-          mensagemProvedorId: sent.providerMessageId,
-          detalhe: sent.simulated
-            ? "Envio individual simulado aceito em desenvolvimento."
-            : "Envio individual aceito pelo provedor configurado.",
-          duracaoMs: durationMs,
-          metadados: {
-            flow: "manual_contact_email",
-            simulated: sent.simulated,
-          },
-        },
-      });
-
-      await tx.envio.updateMany({
-        where: { id: envio.id, estado: "pendente" },
-        data: {
-          estado: "aceito",
-          provedor: sent.driver,
-          mensagemProvedorId: sent.providerMessageId,
-          aceitoEm: new Date(sent.acceptedAt),
-        },
-      });
-
-      await recordAuditEvent(
-        {
-          actorType: "usuario",
-          actorId: input.actor.id,
-          contactId: contact.id,
-          action: "E-mail individual enviado",
-          entityType: "envios",
-          entityId: envio.id,
-          reason: `Assunto: ${assunto} · Para ${normalizedEmail}`,
-          correlationId: input.correlationId,
-          after: {
-            envioId: envio.id,
-            origemTipo: "manual",
-            canal: "email",
-            emailDestino: normalizedEmail,
-            assunto,
-            estado: "aceito",
-            provedor: sent.driver,
-          },
-        },
-        tx as unknown as Prisma.TransactionClient,
-      );
-
-      return {
-        dispatched: true,
-        envioId: envio.id,
-        estado: "aceito" as const,
-        emailDestino: normalizedEmail,
-        assunto,
-        provedor: sent.driver,
-        providerMessageId: sent.providerMessageId,
-        acceptedAt: sent.acceptedAt,
-        simulated: sent.simulated,
-        correlationId: input.correlationId,
-      };
-    }
-
-    const safeCode = (errorCode ?? "EMAIL_SEND_FAILED").slice(0, 80);
-    const safeReason = transient
-      ? "Falha transitória ao enviar e-mail individual pelo provedor."
-      : "Falha definitiva ao enviar e-mail individual pelo provedor.";
-
+  if (outcome.sent) {
+    const sent = outcome.sent;
     await tx.envioTentativa.create({
       data: {
-        envioId: envio.id,
+        envioId,
         numeroTentativa: 1,
-        resultado: transient ? "falha_transitoria" : "falha",
-        provedor: provider.driver,
-        codigoErro: safeCode,
-        detalhe: safeReason,
-        duracaoMs: durationMs,
+        resultado: "aceito",
+        provedor: sent.driver,
+        mensagemProvedorId: sent.providerMessageId,
+        detalhe: sent.simulated
+          ? "Envio individual simulado aceito em desenvolvimento."
+          : "Envio individual aceito pelo provedor configurado.",
+        duracaoMs: outcome.durationMs,
         metadados: {
           flow: "manual_contact_email",
-          transient,
+          simulated: sent.simulated,
         },
       },
     });
 
     await tx.envio.updateMany({
-      where: { id: envio.id, estado: "pendente" },
+      where: { id: envioId, estado: "pendente" },
       data: {
-        estado: "falha",
-        falhouEm: new Date(),
-        motivoFalha: safeReason,
-        codigoErroProvedor: safeCode,
+        estado: "aceito",
+        provedor: sent.driver,
+        mensagemProvedorId: sent.providerMessageId,
+        aceitoEm: new Date(sent.acceptedAt),
       },
     });
 
+    await recordAuditEvent(
+      {
+        actorType: "usuario",
+        actorId: actor.id,
+        contactId: contact.id,
+        action: "E-mail individual enviado",
+        entityType: "envios",
+        entityId: envioId,
+        reason: `Assunto: ${assunto} · Para ${normalizedEmail}`,
+        correlationId,
+        after: {
+          envioId,
+          origemTipo: "manual",
+          canal: "email",
+          emailDestino: normalizedEmail,
+          assunto,
+          estado: "aceito",
+          provedor: sent.driver,
+        },
+      },
+      tx as unknown as Prisma.TransactionClient,
+    );
+
     return {
-      dispatched: false,
-      envioId: envio.id,
-      estado: "falha" as const,
+      dispatched: true,
+      envioId,
+      estado: "aceito" as const,
       emailDestino: normalizedEmail,
       assunto,
-      provedor: provider.driver,
-      errorCode: safeCode,
-      errorMessage: "Não foi possível enviar o e-mail pelo provedor configurado.",
-      correlationId: input.correlationId,
+      provedor: sent.driver,
+      providerMessageId: sent.providerMessageId,
+      acceptedAt: sent.acceptedAt,
+      simulated: sent.simulated,
+      correlationId,
     };
+  }
+
+  const safeCode = (outcome.errorCode ?? "EMAIL_SEND_FAILED").slice(0, 80);
+  const safeReason = outcome.transient
+    ? "Falha transitória ao enviar e-mail individual pelo provedor."
+    : "Falha definitiva ao enviar e-mail individual pelo provedor.";
+
+  await tx.envioTentativa.create({
+    data: {
+      envioId,
+      numeroTentativa: 1,
+      resultado: outcome.transient ? "falha_transitoria" : "falha",
+      provedor: provider.driver,
+      codigoErro: safeCode,
+      detalhe: safeReason,
+      duracaoMs: outcome.durationMs,
+      metadados: {
+        flow: "manual_contact_email",
+        transient: outcome.transient,
+      },
+    },
+  });
+
+  await tx.envio.updateMany({
+    where: { id: envioId, estado: "pendente" },
+    data: {
+      estado: "falha",
+      falhouEm: new Date(),
+      motivoFalha: safeReason,
+      codigoErroProvedor: safeCode,
+    },
+  });
+
+  return {
+    dispatched: false,
+    envioId,
+    estado: "falha" as const,
+    emailDestino: normalizedEmail,
+    assunto,
+    provedor: provider.driver,
+    errorCode: safeCode,
+    errorMessage: "Não foi possível enviar o e-mail pelo provedor configurado.",
+    correlationId,
   };
+}
+
+/**
+ * Envia um e-mail individual personalizado a partir da Ficha 360° (Issue #96),
+ * validando a trava mandatória de opt-out (PB-058), persistindo no Hub
+ * Central de Envios (PB-065) com origem_tipo = 'manual' e refletindo na linha
+ * do tempo do contato via EventoAuditoria em 3 fases sem I/O dentro de transação.
+ */
+export async function sendIndividualContactEmail(input: {
+  db: ContactEmailDb;
+  actor: AuthenticatedUser;
+  contactId: string;
+  payload: IndividualEmailInput;
+  correlationId: string;
+  idempotencyKey?: string | null;
+  provider?: EmailProvider;
+}): Promise<IndividualEmailDispatchResult> {
+  const runPrepare = (tx: ContactEmailTx) =>
+    prepareIndividualContactEmail({
+      tx,
+      actor: input.actor,
+      contactId: input.contactId,
+      payload: input.payload,
+      correlationId: input.correlationId,
+      idempotencyKey: input.idempotencyKey,
+      provider: input.provider,
+    });
+
+  const prepared =
+    typeof input.db.$transaction === "function"
+      ? await input.db.$transaction(runPrepare)
+      : await runPrepare(input.db);
+
+  const outcome = await dispatchPreparedContactEmail(prepared);
+
+  const runFinalize = (tx: ContactEmailTx) =>
+    finalizeIndividualContactEmail({
+      tx,
+      actor: input.actor,
+      prepared,
+      outcome,
+      correlationId: input.correlationId,
+    });
 
   if (typeof input.db.$transaction === "function") {
-    return input.db.$transaction(persist);
+    return input.db.$transaction(runFinalize);
   }
-  return persist(input.db);
+  return runFinalize(input.db);
 }

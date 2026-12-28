@@ -575,5 +575,302 @@ describe(
         await client.end();
       }
     });
+
+    it("desacopla provider.send de $transaction (3 fases): libera locks FOR SHARE durante I/O e preserva idempotência", async () => {
+      const client = new Client({ connectionString: DB_URL });
+      const lockProbeClient = new Client({ connectionString: DB_URL });
+      await client.connect();
+      await lockProbeClient.connect();
+
+      const originalDatabaseUrl = process.env.DATABASE_URL;
+      const originalEmailDriver = process.env.CRM_EMAIL_DRIVER;
+      const originalApiUrl = process.env.CRM_EMAIL_API_URL;
+      const originalApiKey = process.env.CRM_EMAIL_API_KEY;
+      const originalMaxRetries = process.env.CRM_EMAIL_MAX_RETRIES;
+      const originalFetch = globalThis.fetch;
+
+      try {
+        process.env.DATABASE_URL = DB_URL;
+        process.env.CRM_EMAIL_DRIVER = "api";
+        process.env.CRM_EMAIL_API_URL = "https://mail-gateway.example.test/send";
+        process.env.CRM_EMAIL_API_KEY = "test-api-key";
+        process.env.CRM_EMAIL_MAX_RETRIES = "0";
+
+        const {
+          rows: [usuario],
+        } = await client.query(
+          `INSERT INTO usuarios (nome, email, senha_hash, perfil)
+           VALUES ('Operador 3 Fases', $1, $2, 'operador_captacao')
+           RETURNING id`,
+          [`${randomUUID()}@luz.example`, SENHA_HASH],
+        );
+
+        const sessionToken = randomBytes(32).toString("base64url");
+        const tokenHash = createHash("sha256")
+          .update(sessionToken)
+          .digest("hex");
+        await client.query(
+          `INSERT INTO sessoes (usuario_id, token_hash, expira_em)
+           VALUES ($1, $2, NOW() + INTERVAL '30 minutes')`,
+          [usuario.id, tokenHash],
+        );
+        const sessionCookie = `${SESSION_COOKIE}=${sessionToken}`;
+
+        const createContact = async () => {
+          const {
+            rows: [row],
+          } = await client.query(
+            `INSERT INTO contatos
+               (tipo_pessoa, nome, email, origem_id, classificacao, etapa_captacao_id,
+                responsavel_id, data_cadastro, criado_por)
+             VALUES ('PF', 'Contato 3 Fases', $1,
+               (SELECT id FROM origens WHERE codigo = 'site'), 'inbound',
+               (SELECT id FROM etapas_captacao WHERE ordem = 1), $2, CURRENT_TIMESTAMP, $2)
+             RETURNING id`,
+            [`${randomUUID()}@luz.example`, usuario.id],
+          );
+          return row.id as string;
+        };
+
+        const contactSuccessId = await createContact();
+        const contactFailureId = await createContact();
+
+        let providerCalls = 0;
+        let markProviderStarted!: () => void;
+        const providerStarted = new Promise<void>((resolve) => {
+          markProviderStarted = resolve;
+        });
+        let resolveProviderFetch!: (value: Response) => void;
+        const providerGate = new Promise<Response>((resolve) => {
+          resolveProviderFetch = resolve;
+        });
+
+        globalThis.fetch = (async () => {
+          providerCalls += 1;
+          markProviderStarted();
+          return providerGate;
+        }) as unknown as typeof fetch;
+
+        const idempotencyKey = randomUUID();
+        const correlationId = randomUUID();
+        const payload = JSON.stringify({
+          assunto: "Teste 3 fases",
+          mensagem: "Provedor lento fora da transação",
+        });
+
+        const inFlightPromise = postContactEmail(
+          new NextRequest(
+            `http://localhost/api/contacts/${contactSuccessId}/email`,
+            {
+              method: "POST",
+              headers: {
+                cookie: sessionCookie,
+                "content-type": "application/json",
+                "x-correlation-id": correlationId,
+                "idempotency-key": idempotencyKey,
+              },
+              body: payload,
+            },
+          ),
+          { params: Promise.resolve({ id: contactSuccessId }) },
+        );
+
+        await providerStarted;
+
+        // Fase 1 já foi comitada antes do I/O do provedor:
+        // 1) requisicoes_idempotentes em 'processando'
+        const { rows: idempDuring } = await client.query(
+          `SELECT estado, resposta FROM requisicoes_idempotentes
+            WHERE usuario_id = $1 AND chave = $2`,
+          [usuario.id, idempotencyKey],
+        );
+        assert.equal(idempDuring.length, 1);
+        assert.equal(idempDuring[0].estado, "processando");
+        assert.equal(idempDuring[0].resposta, null);
+
+        // 2) envios em 'pendente'
+        const { rows: enviosDuring } = await client.query(
+          `SELECT id, estado FROM envios WHERE contato_id = $1`,
+          [contactSuccessId],
+        );
+        assert.equal(enviosDuring.length, 1);
+        assert.equal(enviosDuring[0].estado, "pendente");
+
+        // 3) Nenhum lock FOR SHARE permanece aberto: FOR UPDATE NOWAIT em contatos e
+        //    preferencias_comunicacao (e descadastro concorrente) concluem sem bloquear!
+        await lockProbeClient.query("BEGIN");
+        const { rows: lockedContact } = await lockProbeClient.query(
+          `SELECT id FROM contatos WHERE id = $1 FOR UPDATE NOWAIT`,
+          [contactSuccessId],
+        );
+        assert.equal(lockedContact.length, 1);
+        const { rows: lockedPrefs } = await lockProbeClient.query(
+          `SELECT id FROM preferencias_comunicacao
+            WHERE contato_id = $1 AND canal = 'email'
+            FOR UPDATE NOWAIT`,
+          [contactSuccessId],
+        );
+        assert.ok(lockedPrefs.length >= 1);
+        await lockProbeClient.query(
+          `INSERT INTO respostas_contato (contato_id, autor_id, classificacao, conteudo)
+           VALUES ($1, $2, 'descadastro', 'Opt-out concorrente durante I/O')`,
+          [contactSuccessId, usuario.id],
+        );
+        await lockProbeClient.query("COMMIT");
+
+        // 4) Requisição concorrente com a mesma Idempotency-Key recebe 409 Retry-After: 1
+        //    e não aciona o provedor novamente.
+        const concurrentCorr = randomUUID();
+        const duplicateInFlightRes = await postContactEmail(
+          new NextRequest(
+            `http://localhost/api/contacts/${contactSuccessId}/email`,
+            {
+              method: "POST",
+              headers: {
+                cookie: sessionCookie,
+                "content-type": "application/json",
+                "x-correlation-id": concurrentCorr,
+                "idempotency-key": idempotencyKey,
+              },
+              body: payload,
+            },
+          ),
+          { params: Promise.resolve({ id: contactSuccessId }) },
+        );
+        assert.equal(duplicateInFlightRes.status, 409);
+        assert.equal(duplicateInFlightRes.headers.get("retry-after"), "1");
+        assert.equal(
+          duplicateInFlightRes.headers.get("x-correlation-id"),
+          concurrentCorr,
+        );
+        assert.equal(providerCalls, 1);
+
+        // Libera o provedor (Fase 2 conclui -> Fase 3 grava resultado)
+        resolveProviderFetch(
+          new Response(JSON.stringify({ id: `api-msg-${randomUUID()}` }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+
+        const finalRes = await inFlightPromise;
+        assert.equal(finalRes.status, 201);
+        assert.equal(finalRes.headers.get("x-correlation-id"), correlationId);
+        const finalJson = await finalRes.json();
+        assert.equal(finalJson.delivery.envioId, enviosDuring[0].id);
+        assert.equal(finalJson.delivery.estado, "aceito");
+
+        // Fase 3 comitada: envio_tentativas, envios ('aceito'), eventos_auditoria e
+        // requisicoes_idempotentes ('concluida')
+        const { rows: enviosAfter } = await client.query(
+          `SELECT estado, total_tentativas, provedor FROM envios WHERE id = $1`,
+          [finalJson.delivery.envioId],
+        );
+        assert.equal(enviosAfter[0].estado, "aceito");
+        assert.equal(enviosAfter[0].total_tentativas, 1);
+        assert.equal(enviosAfter[0].provedor, "api");
+
+        const { rows: idempAfter } = await client.query(
+          `SELECT estado, recurso_id FROM requisicoes_idempotentes
+            WHERE usuario_id = $1 AND chave = $2`,
+          [usuario.id, idempotencyKey],
+        );
+        assert.equal(idempAfter[0].estado, "concluida");
+        assert.equal(idempAfter[0].recurso_id, finalJson.delivery.envioId);
+
+        const { rows: auditsAfter } = await client.query(
+          `SELECT id FROM eventos_auditoria
+            WHERE entidade_tipo = 'envios' AND entidade_id = $1`,
+          [finalJson.delivery.envioId],
+        );
+        assert.equal(auditsAfter.length, 1);
+
+        // Replay após conclusão devolve resposta cacheada sem chamar o provedor
+        const replayRes = await postContactEmail(
+          new NextRequest(
+            `http://localhost/api/contacts/${contactSuccessId}/email`,
+            {
+              method: "POST",
+              headers: {
+                cookie: sessionCookie,
+                "content-type": "application/json",
+                "x-correlation-id": randomUUID(),
+                "idempotency-key": idempotencyKey,
+              },
+              body: payload,
+            },
+          ),
+          { params: Promise.resolve({ id: contactSuccessId }) },
+        );
+        assert.equal(replayRes.status, 201);
+        assert.equal(replayRes.headers.get("x-correlation-id"), correlationId);
+        assert.equal(providerCalls, 1);
+
+        // 5) Falha no provedor na Fase 2: Fase 3 marca envios='falha', grava
+        //    envio_tentativas='falha_transitoria' e requisicoes_idempotentes='falha'.
+        globalThis.fetch = (async () =>
+          new Response(JSON.stringify({ error: "Upstream unavailable" }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          })) as unknown as typeof fetch;
+
+        const failIdempKey = randomUUID();
+        const failCorr = randomUUID();
+        const failRes = await postContactEmail(
+          new NextRequest(
+            `http://localhost/api/contacts/${contactFailureId}/email`,
+            {
+              method: "POST",
+              headers: {
+                cookie: sessionCookie,
+                "content-type": "application/json",
+                "x-correlation-id": failCorr,
+                "idempotency-key": failIdempKey,
+              },
+              body: JSON.stringify({
+                assunto: "Teste falha 3 fases",
+                mensagem: "Provedor retorna 503",
+              }),
+            },
+          ),
+          { params: Promise.resolve({ id: contactFailureId }) },
+        );
+        assert.equal(failRes.status, 502);
+        assert.equal(failRes.headers.get("x-correlation-id"), failCorr);
+        const failJson = await failRes.json();
+        assert.equal(failJson.delivery.estado, "falha");
+
+        const { rows: failEnvio } = await client.query(
+          `SELECT estado, total_tentativas, codigo_erro_provedor FROM envios WHERE id = $1`,
+          [failJson.delivery.envioId],
+        );
+        assert.equal(failEnvio[0].estado, "falha");
+        assert.equal(failEnvio[0].total_tentativas, 1);
+        assert.equal(failEnvio[0].codigo_erro_provedor, "EMAIL_TRANSIENT_FAILURE");
+
+        const { rows: failIdemp } = await client.query(
+          `SELECT estado, recurso_id FROM requisicoes_idempotentes
+            WHERE usuario_id = $1 AND chave = $2`,
+          [usuario.id, failIdempKey],
+        );
+        assert.equal(failIdemp[0].estado, "falha");
+        assert.equal(failIdemp[0].recurso_id, failJson.delivery.envioId);
+      } finally {
+        globalThis.fetch = originalFetch;
+        if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+        else process.env.DATABASE_URL = originalDatabaseUrl;
+        if (originalEmailDriver === undefined) delete process.env.CRM_EMAIL_DRIVER;
+        else process.env.CRM_EMAIL_DRIVER = originalEmailDriver;
+        if (originalApiUrl === undefined) delete process.env.CRM_EMAIL_API_URL;
+        else process.env.CRM_EMAIL_API_URL = originalApiUrl;
+        if (originalApiKey === undefined) delete process.env.CRM_EMAIL_API_KEY;
+        else process.env.CRM_EMAIL_API_KEY = originalApiKey;
+        if (originalMaxRetries === undefined) delete process.env.CRM_EMAIL_MAX_RETRIES;
+        else process.env.CRM_EMAIL_MAX_RETRIES = originalMaxRetries;
+        await lockProbeClient.query("ROLLBACK").catch(() => {});
+        await lockProbeClient.end();
+        await client.end();
+      }
+    });
   },
 );

@@ -1,6 +1,7 @@
 import { test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { NextResponse } from "next/server.js";
 import {
   ContactEmailError,
   buildIndividualContactEmail,
@@ -9,6 +10,7 @@ import {
   type ContactEmailDb,
 } from "../src/lib/contact-email-service.ts";
 import { EmailProviderError, type EmailProvider } from "../src/lib/email-provider.ts";
+import { withPhasedIdempotency } from "../src/lib/idempotency-service.ts";
 import { createViewState } from "../src/lib/view-state.js";
 import { createCRMController } from "../src/lib/crm-controller.js";
 import D from "./fixtures/seed.cjs";
@@ -338,6 +340,66 @@ describe("Issue #96 [WBS 8.5]: Serviço de envio individual na Ficha 360°", () 
       if (prevKey === undefined) delete process.env.CRM_EMAIL_API_KEY;
       else process.env.CRM_EMAIL_API_KEY = prevKey;
     }
+  });
+
+  test("separa fluxo em 3 fases e executa provider.send fora de qualquer $transaction", async () => {
+    const contactId = randomUUID();
+    const mock = createMockDb({
+      contact: { id: contactId, nome: "Paulo Henrique", email: "paulo@example.com" },
+      preference: { id: randomUUID(), situacao: "permitido" },
+    });
+
+    let activeTransactions = 0;
+    let txCount = 0;
+    let txActiveDuringSend = true;
+    let enviosBeforeSend = 0;
+    let attemptsBeforeSend = 0;
+
+    mock.db.$transaction = async (fn) => {
+      txCount += 1;
+      activeTransactions += 1;
+      try {
+        return await fn(mock.db);
+      } finally {
+        activeTransactions -= 1;
+      }
+    };
+
+    const provider: EmailProvider = {
+      driver: "api",
+      send: async () => {
+        txActiveDuringSend = activeTransactions > 0;
+        enviosBeforeSend = mock.createdEnvios.length;
+        attemptsBeforeSend = mock.createdAttempts.length;
+        return {
+          driver: "api",
+          providerMessageId: "api-msg-3phases",
+          acceptedAt: "2026-12-28T12:00:00.000Z",
+          simulated: false,
+        };
+      },
+    };
+
+    const result = await sendIndividualContactEmail({
+      db: mock.db,
+      actor,
+      contactId,
+      payload: { assunto: "Fluxo em 3 fases", mensagem: "Sem I/O em transação" },
+      correlationId: randomUUID(),
+      provider,
+    });
+
+    assert.equal(result.dispatched, true);
+    assert.equal(txCount, 2);
+    assert.equal(activeTransactions, 0);
+    assert.equal(txActiveDuringSend, false);
+    assert.equal(enviosBeforeSend, 1);
+    assert.equal(mock.createdEnvios[0].estado, "pendente");
+    assert.equal(attemptsBeforeSend, 0);
+    assert.equal(mock.createdAttempts.length, 1);
+    assert.equal(mock.updatedEnvios.length, 1);
+    assert.equal(mock.updatedEnvios[0].data.estado, "aceito");
+    assert.equal(mock.createdAudits.length, 1);
   });
 });
 
@@ -1035,5 +1097,412 @@ describe("Issue #96 [WBS 8.5]: UI Ficha 360° — envio individual e trava de op
     model.dispatch(model.view.find("#modal form"), "submit");
     await wait(80);
     assert.match(String(model.toasts?.markup ?? ""), /E-mail individual registrado na linha do tempo\./);
+  });
+
+  test("revalida reqId após await profile(id) e suprime toast se o modal for fechado durante o recarregamento", async () => {
+    const contactId = randomUUID();
+    let profileCalls = 0;
+    let resolveReloadProfile!: (value: any) => void;
+
+    const model = createControllerWithFetch(async (url, init) => {
+      if (url === `/api/contacts/${contactId}/email` && init?.method === "POST") {
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            delivery: {
+              dispatched: true,
+              envioId: randomUUID(),
+              estado: "aceito",
+            },
+          }),
+        };
+      }
+      if (url.includes(`/api/contacts/${contactId}`)) {
+        profileCalls += 1;
+        if (profileCalls === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              contact: {
+                id: contactId,
+                name: "Renata",
+                type: "PF",
+                email: "renata@example.com",
+                origin: "Site",
+                funnel: "Inbound",
+                stage: 0,
+                owner: "user-1",
+                ownerName: "Marina Costa",
+                created: "2026-12-01T10:00:00.000Z",
+                optOut: false,
+                history: [],
+                payments: [],
+              },
+            }),
+          };
+        }
+        return new Promise((resolve) => {
+          resolveReloadProfile = resolve;
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          contacts: [
+            {
+              id: contactId,
+              name: "Renata",
+              type: "PF",
+              email: "renata@example.com",
+              origin: "Site",
+              funnel: "Inbound",
+              stage: 0,
+              owner: "user-1",
+              ownerName: "Marina Costa",
+              created: "2026-12-01T10:00:00.000Z",
+              optOut: false,
+            },
+          ],
+          total: 1,
+        }),
+      };
+    });
+
+    await goToContacts(model);
+    model.dispatch(model.view.find(`[data-action="profile"][data-id="${contactId}"]`), "click");
+    await wait(60);
+    model.dispatch(model.view.find(`[data-action="contact-mail"][data-id="${contactId}"]`), "click");
+    await wait(40);
+
+    model.view.find('#modal [name="subject"]').value = "Assunto";
+    model.view.find('#modal [name="body"]').value = "Mensagem";
+    model.dispatch(model.view.find("#modal form"), "submit");
+    await wait(40);
+
+    // POST concluiu e await profile(id) está em voo; usuário fecha o modal antes de concluir
+    model.dispatch(model.view.find('#modal [data-action="close"]'), "click");
+    resolveReloadProfile({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        contact: {
+          id: contactId,
+          name: "Renata",
+          type: "PF",
+          email: "renata@example.com",
+          origin: "Site",
+          funnel: "Inbound",
+          stage: 0,
+          owner: "user-1",
+          ownerName: "Marina Costa",
+          created: "2026-12-01T10:00:00.000Z",
+          optOut: false,
+          history: [],
+          payments: [],
+        },
+      }),
+    });
+    await wait(60);
+
+    assert.equal(profileCalls, 2);
+    assert.equal(String(model.modal?.markup ?? ""), "");
+    assert.doesNotMatch(String(model.toasts?.markup ?? ""), /E-mail individual enviado/);
+  });
+});
+
+describe("Issue #96 [WBS 8.5]: withPhasedIdempotency (3 fases sem I/O em $transaction)", () => {
+  function createInMemoryIdempotencyPrisma() {
+    const committed = new Map<string, any>();
+    let activeTransactions = 0;
+    let transactionCount = 0;
+
+    const makeKey = (u: { usuarioId: string; operacao: string; chave: string }) =>
+      `${u.usuarioId}:${u.operacao}:${u.chave}`;
+
+    const buildRepo = (store: Map<string, any>) => ({
+      findUnique: async ({ where }: any) => {
+        const k = makeKey(where.usuarioId_operacao_chave);
+        const row = store.get(k);
+        return row ? { ...row } : null;
+      },
+      deleteMany: async ({ where }: any) => {
+        let count = 0;
+        for (const [k, v] of store.entries()) {
+          if (v.id === where.id && v.expiraEm <= where.expiraEm.lte) {
+            store.delete(k);
+            count += 1;
+          }
+        }
+        return { count };
+      },
+      create: async ({ data }: any) => {
+        const k = makeKey(data);
+        if (store.has(k)) {
+          const err: any = new Error("Unique constraint failed");
+          err.code = "P2002";
+          throw err;
+        }
+        const row = { id: randomUUID(), ...data, resposta: null, recursoId: null };
+        store.set(k, row);
+        return { ...row };
+      },
+      update: async ({ where, data }: any) => {
+        for (const [k, v] of store.entries()) {
+          if (v.id === where.id) {
+            const updated = { ...v, ...data };
+            store.set(k, updated);
+            return { ...updated };
+          }
+        }
+        throw new Error("Record not found");
+      },
+    });
+
+    const prisma: any = {
+      requisicaoIdempotente: buildRepo(committed),
+      $transaction: async (fn: (tx: any) => Promise<any>) => {
+        transactionCount += 1;
+        activeTransactions += 1;
+        const staging = new Map<string, any>();
+        for (const [k, v] of committed.entries()) {
+          staging.set(k, { ...v });
+        }
+        const tx = {
+          requisicaoIdempotente: buildRepo(staging),
+        };
+        try {
+          const result = await fn(tx);
+          committed.clear();
+          for (const [k, v] of staging.entries()) {
+            committed.set(k, v);
+          }
+          return result;
+        } finally {
+          activeTransactions -= 1;
+        }
+      },
+    };
+
+    return {
+      prisma,
+      committed,
+      getActiveTransactions: () => activeTransactions,
+      getTransactionCount: () => transactionCount,
+    };
+  }
+
+  test("comita Fase 1 antes do I/O, bloqueia duplicata em voo (409 Retry-After: 1), conclui na Fase 3 e faz replay", async () => {
+    const store = createInMemoryIdempotencyPrisma();
+    const userId = randomUUID();
+    const key = randomUUID();
+    const correlationId = randomUUID();
+    const resourceId = randomUUID();
+    const operation = "POST:/api/contacts/test/email";
+    const body = JSON.stringify({ assunto: "Oi", mensagem: "Corpo" });
+
+    let executeCalls = 0;
+    let txActiveInExecute = true;
+    let markStarted!: () => void;
+    const started = new Promise<void>((r) => {
+      markStarted = r;
+    });
+    let releaseExecute!: (val: { ok: boolean }) => void;
+    const gate = new Promise<{ ok: boolean }>((r) => {
+      releaseExecute = r;
+    });
+
+    const makeReq = (payload = body, idempKey: string | null = key) =>
+      new Request("http://localhost/api/contacts/test/email", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(idempKey ? { "idempotency-key": idempKey } : {}),
+        },
+        body: payload,
+      });
+
+    const inFlight = withPhasedIdempotency(
+      makeReq(),
+      { userId, operation },
+      {
+        prepare: async () => ({ envioId: resourceId }),
+        execute: async () => {
+          executeCalls += 1;
+          txActiveInExecute = store.getActiveTransactions() > 0;
+          markStarted();
+          return gate;
+        },
+        finalize: async (prepared, ext) => ({
+          resourceId: prepared.envioId,
+          response: NextResponse.json(
+            { delivery: { envioId: prepared.envioId, ok: ext.ok } },
+            { status: 201, headers: { "x-correlation-id": correlationId } },
+          ),
+        }),
+      },
+      store.prisma,
+    );
+
+    await started;
+    assert.equal(txActiveInExecute, false);
+    assert.equal(store.getTransactionCount(), 1);
+    assert.equal(store.committed.get(`${userId}:${operation}:${key}`).estado, "processando");
+
+    // Requisição concorrente com mesma chave recebe 409 Retry-After: 1
+    const dupRes = await withPhasedIdempotency(
+      makeReq(),
+      { userId, operation },
+      {
+        prepare: async () => {
+          throw new Error("não deve preparar durante processando");
+        },
+        execute: async () => {
+          executeCalls += 1;
+          return { ok: true };
+        },
+        finalize: async () => {
+          throw new Error("não deve finalizar durante processando");
+        },
+      },
+      store.prisma,
+    );
+    assert.equal(dupRes.status, 409);
+    assert.equal(dupRes.headers.get("retry-after"), "1");
+    assert.equal(executeCalls, 1);
+
+    releaseExecute({ ok: true });
+    const res = await inFlight;
+    assert.equal(res.status, 201);
+    assert.equal(res.headers.get("x-correlation-id"), correlationId);
+    assert.equal(store.getTransactionCount(), 3); // 1 (Phase 1) + 1 (dup check) + 1 (Phase 3)
+    const saved = store.committed.get(`${userId}:${operation}:${key}`);
+    assert.equal(saved.estado, "concluida");
+    assert.equal(saved.recursoId, resourceId);
+
+    // Replay
+    const replay = await withPhasedIdempotency(
+      makeReq(),
+      { userId, operation },
+      {
+        prepare: async () => {
+          throw new Error("não deve preparar no replay");
+        },
+        execute: async () => {
+          throw new Error("não deve executar no replay");
+        },
+        finalize: async () => {
+          throw new Error("não deve finalizar no replay");
+        },
+      },
+      store.prisma,
+    );
+    assert.equal(replay.status, 201);
+    assert.equal(replay.headers.get("x-correlation-id"), correlationId);
+    assert.equal((await replay.json()).delivery.envioId, resourceId);
+
+    // Conflito de payload
+    const conflictRes = await withPhasedIdempotency(
+      makeReq(JSON.stringify({ assunto: "Outro", mensagem: "Corpo" })),
+      { userId, operation },
+      {
+        prepare: async () => ({ envioId: "x" }),
+        execute: async () => ({ ok: true }),
+        finalize: async () => ({ response: NextResponse.json({}) }),
+      },
+      store.prisma,
+    );
+    assert.equal(conflictRes.status, 409);
+  });
+
+  test("faz rollback limpo da Fase 1 em erro, grava estado 'falha' em 502 e suporta chamadas sem chave", async () => {
+    const store = createInMemoryIdempotencyPrisma();
+    const userId = randomUUID();
+    const operation = "POST:/api/contacts/test/email";
+
+    // 1) Erro em prepare -> rollback limpo de requisicoes_idempotentes
+    const errKey = randomUUID();
+    let executedOnErr = false;
+    await assert.rejects(
+      () =>
+        withPhasedIdempotency(
+          new Request("http://localhost/api/contacts/test/email", {
+            method: "POST",
+            headers: { "idempotency-key": errKey },
+            body: JSON.stringify({ assunto: "A", mensagem: "B" }),
+          }),
+          { userId, operation },
+          {
+            prepare: async () => {
+              throw new ContactEmailError(409, "Opt-out", "CONTACT_OPT_OUT");
+            },
+            execute: async () => {
+              executedOnErr = true;
+              return null;
+            },
+            finalize: async () => ({ response: NextResponse.json({}) }),
+          },
+          store.prisma,
+        ),
+      (err: any) => err instanceof ContactEmailError && err.code === "CONTACT_OPT_OUT",
+    );
+    assert.equal(executedOnErr, false);
+    assert.equal(store.committed.size, 0);
+
+    // 2) Resposta 502 na Fase 3 grava requisicoes_idempotentes.estado = 'falha'
+    const failKey = randomUUID();
+    const failEnvioId = randomUUID();
+    const failRes = await withPhasedIdempotency(
+      new Request("http://localhost/api/contacts/test/email", {
+        method: "POST",
+        headers: { "idempotency-key": failKey },
+        body: JSON.stringify({ assunto: "Falha", mensagem: "Corpo" }),
+      }),
+      { userId, operation },
+      {
+        prepare: async () => ({ envioId: failEnvioId }),
+        execute: async () => ({ ok: false }),
+        finalize: async (prepared) => ({
+          resourceId: prepared.envioId,
+          response: NextResponse.json(
+            { error: "Erro no provedor", code: "EMAIL_SEND_FAILED" },
+            { status: 502 },
+          ),
+        }),
+      },
+      store.prisma,
+    );
+    assert.equal(failRes.status, 502);
+    assert.equal(
+      store.committed.get(`${userId}:${operation}:${failKey}`).estado,
+      "falha",
+    );
+
+    // 3) Sem Idempotency-Key: ainda usa 2 transações curtas com execute fora de $transaction
+    let txActiveWithoutKey = true;
+    const txBefore = store.getTransactionCount();
+    const noKeyRes = await withPhasedIdempotency(
+      new Request("http://localhost/api/contacts/test/email", {
+        method: "POST",
+        body: JSON.stringify({ assunto: "Sem chave", mensagem: "Corpo" }),
+      }),
+      { userId, operation },
+      {
+        prepare: async () => ({ id: "p1" }),
+        execute: async () => {
+          txActiveWithoutKey = store.getActiveTransactions() > 0;
+          return { sent: true };
+        },
+        finalize: async () => ({
+          response: NextResponse.json({ ok: true }, { status: 201 }),
+        }),
+      },
+      store.prisma,
+    );
+    assert.equal(noKeyRes.status, 201);
+    assert.equal(txActiveWithoutKey, false);
+    assert.equal(store.getTransactionCount(), txBefore + 2);
   });
 });

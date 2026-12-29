@@ -2,7 +2,9 @@
 
 ## Publicação
 
-Pacote preparado para anexar à [issue #101](https://github.com/prgrmnd/crm/issues/101). **Upload ainda pendente de sessão autenticada acessível; não há URL de anexo confirmada.** Imagens e logs permanecem fora do Git. Atualizar este parágrafo com a URL efetiva antes de considerar a publicação concluída.
+Evidências publicadas pela conta Promenis na [issue #101 — comentário da entrega parcial](https://github.com/prgrmnd/crm/issues/101#issuecomment-8190561978). [Baixar pacote completo com 92 capturas, relatório, registro, massas e log sanitizado](https://github.com/user-attachments/files/36972559/QA101-evidencias-2026-12-29.zip). Imagens e logs permanecem fora do Git.
+
+ZIP: 10.796.120 bytes; SHA-256 `cfe68245ff7f94483c046b80d943ce4cee606eb20b5c5f267e56ecfa24dc74e9`. O manifesto interno confere os arquivos preservados no momento do empacotamento. As atualizações posteriores de links de publicação ficam neste índice, sem substituir silenciosamente o anexo original.
 
 O relatório principal está em [README.md](README.md); checkpoints em [REGISTRO.md](REGISTRO.md); minutas de triagem em [ACHADOS.md](ACHADOS.md).
 

@@ -2,6 +2,8 @@
 
 Responsável: João Victor (Promenis). Rodadas em 24 e 29/12/2026. Referência: [issue #101](https://github.com/prgrmnd/crm/issues/101), CT-07.01, CT-07.02 e CT-07.03 do caderno de homologação.
 
+[Evidências publicadas e manifesto](EVIDENCIAS.md) · [Registro dos checkpoints](REGISTRO.md) · [Achados para triagem](ACHADOS.md).
+
 ## Parecer
 
 **Entrega documental parcial, sem aprovação integral dos três casos e sem encerramento da issue.** Reúne evidências manuais online e locais, análise do código e testes oficiais selecionados. Execução com abas do CRM fechadas e bloqueio por opt-out após aprovação foram comprovados localmente. A homologação online equivalente depende da ativação do cron informada por Josué.

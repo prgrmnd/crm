@@ -334,22 +334,22 @@ Submeter planilha mista (válidos, inválidos e duplicados) e validar importaç�
 Incluir novo contato na lista após aprovação da mensagem e confirmar que ele não entra no disparo congelado.
 - [ ] **PASSOU**
 - [ ] **FALHOU**
-- [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- [x] **BLOQUEADO**
+- **Observação / Issue:** #101 — entrega parcial em 29/12/2026. Aprovação/congelamento observados online e localmente; inclusão posterior de C online manteve a contagem, sem comprovação nominal no envio. Integrações locais cobrem imutabilidade, novo membro e ativação. Falta confirmar ponta a ponta no deploy e nova versão pela UI. [Relatório e evidências](qa/issue-101/README.md#ct-0701--congelamento-e-ativação-explícita).
 
 #### `CT-07.02` — Calendário IANA, Atrasos sem Rajada e Bloqueio Opt-out (`PB-027`, `PB-029`, `PB-031`)
 Validar disparo com navegador fechado, cálculo de meses curtos (`America/Sao_Paulo`), processamento de no máximo 1 atrasada e bloqueio de descadastrados.
 - [ ] **PASSOU**
 - [ ] **FALHOU**
-- [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- [x] **BLOQUEADO**
+- **Observação / Issue:** #101 — execução LOCAL às 11h08 durante fechamento relatado das abas, com opt-out de B posterior à aprovação bloqueado na execução. Calendário 13/13 e integrações de atrasos aprovados localmente. Cron online inativo confirmado por Josué; falta reteste no deploy. Não equivale a entrega externa. [Relatório e evidências](qa/issue-101/README.md#ct-0702--iana-navegador-fechado-e-opt-out).
 
 #### `CT-07.03` — Histórico Consolidado e Auditoria por Destinatário (`PB-032`, `PB-033`)
 Confirmar ausência de e-mails de recuperação de senha no histórico operacional e detalhamento de estados individuais.
 - [ ] **PASSOU**
 - [ ] **FALHOU**
-- [ ] **BLOQUEADO**
-- **Observação / Issue:** `—`
+- [x] **BLOQUEADO**
+- **Observação / Issue:** #101 — filtros, detalhes, motivos e persistência locais conferidos para Bloqueado/Falha; exclusão PB-002 passou em integração PostgreSQL. Faltam Aceito/Entregue, origens/paginação e confirmação no deploy. Seleção automatizada total 85/87, com duas falhas de fixtures preservadas (auditoria/importação), sem suíte integral verde. [Relatório e evidências](qa/issue-101/README.md#ct-0703--histórico-privacidade-e-auditoria).
 
 ---
 

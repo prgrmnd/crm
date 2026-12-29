@@ -1,0 +1,272 @@
+const endpoint = "/api/post-registration-rules";
+
+function retryTime(value) {
+  if (!value) return 0;
+  return /^\d+$/.test(value)
+    ? Date.now() + Number(value) * 1000
+    : Date.parse(value) || 0;
+}
+
+function classification(group) {
+  return (
+    (group.classification === "inbound" ? "Inbound" : "Outbound") +
+    (group.fixedClassification ? " (fixa)" : "")
+  );
+}
+
+// Instância por sessão. Nem o catálogo nem o comando pendente entram no estado local do CRM.
+export function createRulesPanel({
+  admin,
+  refresh,
+  expire,
+  modal,
+  closeModal,
+  button,
+  badge,
+  esc,
+  empty,
+  request = fetch,
+}) {
+  let groups = null,
+    loading = false,
+    sending = false,
+    error = "",
+    notice = "",
+    pending = null,
+    reviewed = null;
+  let generation = 0,
+    disposed = false,
+    visible = false,
+    retryAt = 0,
+    timer;
+
+  function draw() {
+    if (visible && !disposed) refresh();
+  }
+  function expireSession() {
+    dispose();
+    expire();
+  }
+  function dispose() {
+    disposed = true;
+    generation++;
+    clearTimeout(timer);
+    pending = null;
+    reviewed = null;
+  }
+  function show(open) {
+    if (visible === open || disposed) return;
+    visible = open;
+    if (!open) {
+      generation++;
+      loading = false;
+      reviewed = null;
+    } else if (!sending) void load();
+  }
+  async function load() {
+    if (disposed || sending || loading) return;
+    const ticket = ++generation;
+    loading = true;
+    reviewed = null;
+    error = "";
+    draw();
+    try {
+      const response = await request(endpoint, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(15000),
+      });
+      if (ticket !== generation) return;
+      if (response.status === 401) return expireSession();
+      if (response.status === 403) {
+        groups = null;
+        error = "Você não tem acesso a estas regras.";
+        return;
+      }
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      if (ticket !== generation) return;
+      if (
+        !Array.isArray(data.groups) ||
+        !data.groups.every(
+          (g) => Array.isArray(g.rules) && g.rules.every((r) => r.summary),
+        )
+      )
+        throw Error();
+      groups = data.groups;
+    } catch {
+      if (ticket === generation)
+        error =
+          "Não foi possível atualizar as regras. " +
+          (groups?.length
+            ? "A lista mostra a última consulta confirmada."
+            : "Tente novamente.");
+    } finally {
+      if (ticket === generation) {
+        loading = false;
+        draw();
+      }
+    }
+  }
+
+  function allowed(rule) {
+    return (
+      admin &&
+      rule.canToggle === true &&
+      !rule.active &&
+      !pending &&
+      !sending &&
+      !loading &&
+      !error
+    );
+  }
+  function review(id) {
+    reviewed = null;
+    for (const group of groups ?? []) {
+      const rule = group.rules.find((r) => r.id === id);
+      if (!rule) continue;
+      const { summary } = rule;
+      const fields = [
+        ["Regra", rule.name],
+        ["Origem", group.originName],
+        ["Classificação", classification(group)],
+        ["Versão", rule.version],
+        ["Estado", rule.active ? "Ativa" : "Pausada"],
+        ["Etapa", summary.stage ?? "Manter cadastro"],
+        ["Lista", summary.list ?? "Nenhuma"],
+        [
+          "Prazo",
+          summary.days == null ? "Sem prazo" : summary.days + " dia(s)",
+        ],
+      ];
+      const confirm = allowed(rule);
+      if (confirm) reviewed = rule;
+      modal(
+        "Revisar regra pós-cadastro",
+        '<dl class="details">' +
+          fields
+            .map(
+              ([label, value]) =>
+                `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`,
+            )
+            .join("") +
+          '</dl><p class="notice">A ativação vale para novos cadastros. Este resumo não inclui o responsável nem o texto da tarefa.</p>',
+        button("Fechar", "close") +
+          (confirm
+            ? button("Ativar regra", "rule-confirm", id, "primary")
+            : ""),
+      );
+      return;
+    }
+  }
+
+  function confirm(id) {
+    if (!reviewed || reviewed.id !== id || !allowed(reviewed)) return;
+    pending = {
+      id,
+      key: crypto.randomUUID(),
+      body: JSON.stringify({ active: true, expectedVersion: reviewed.version }),
+    };
+    reviewed = null;
+    closeModal();
+    return send();
+  }
+
+  async function send() {
+    if (!pending || sending || loading || disposed || Date.now() < retryAt)
+      return;
+    const replay = !!notice;
+    sending = true;
+    notice = "";
+    draw();
+    try {
+      const response = await request(
+        endpoint + "/" + encodeURIComponent(pending.id) + "/status",
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": pending.key,
+          },
+          body: pending.body,
+          signal: AbortSignal.timeout(15000),
+        },
+      );
+      if (disposed) return;
+      if (response.status === 401) return expireSession();
+      const data = await response.json().catch(() => null);
+      if (disposed) return;
+      retryAt = retryTime(response.headers.get("Retry-After"));
+      if (
+        response.status >= 500 ||
+        [408, 429].includes(response.status) ||
+        (response.status === 409 && retryAt)
+      )
+        throw Error();
+      if (response.ok) {
+        if (
+          data?.rule?.id !== pending.id ||
+          data.rule.active !== true ||
+          typeof data.changed !== "boolean"
+        )
+          throw Error();
+        notice = replay
+          ? "Resposta recuperada. Confira o estado na consulta atualizada."
+          : data.changed
+            ? "Ativação confirmada."
+            : "A regra já estava ativa.";
+      } else if (response.status === 403)
+        notice = "Você não tem permissão para ativar esta regra.";
+      else
+        notice =
+          data?.error || "O servidor recusou a ativação. Revise a regra.";
+      pending = null;
+    } catch {
+      if (disposed) return;
+      notice =
+        "Resultado não confirmado. Recupere a resposta da mesma operação.";
+      if (retryAt > Date.now())
+        timer = setTimeout(draw, retryAt - Date.now() + 10);
+    } finally {
+      sending = false;
+      if (visible && !disposed) await load();
+    }
+  }
+
+  function html() {
+    const busy = loading || sending;
+    const retry =
+      pending && !busy
+        ? Date.now() < retryAt
+          ? "Aguarde para recuperar."
+          : button("Recuperar resposta", "rule-replay", "", "secondary small")
+        : "";
+    const status = sending
+      ? "Aguarde a confirmação da ativação…"
+      : loading
+        ? "Consultando regras…"
+        : "";
+    const rows = (groups ?? [])
+      .map((group) => {
+        const active = group.rules.some((r) => r.active);
+        return `<section data-id="${esc(group.originId)}:${esc(group.classification)}"><div class="panel-header"><h3>${esc(group.originName)} · ${classification(group)}</h3>${badge(active ? "Com regra ativa" : "Sem regra ativa", active ? "" : "gray")}</div>
+ ${group.rules
+   .map((rule) => {
+     const reason = !admin
+       ? "Somente consulta"
+       : rule.active
+         ? "Pausa indisponível no momento"
+         : active
+           ? "Já existe uma regra ativa"
+           : !rule.canToggle
+             ? "Ativação indisponível no momento"
+             : "";
+     return `<article class="list-row"><div><h3>${esc(rule.name)} ${badge(rule.active ? "Ativa" : "Pausada", rule.active ? "" : "gray")}</h3><small>Versão ${esc(rule.version)}${reason ? " · " + reason : ""}</small></div>${busy ? "" : button(allowed(rule) ? "Revisar e ativar" : "Ver resumo", "rule-review", rule.id, "secondary small")}</article>`;
+   })
+   .join("")}</section>`;
+      })
+      .join("");
+    return `<section class="panel intake-rules"><div class="panel-header"><div><h2>Tratamento pós-cadastro</h2><p>Regras por origem e classificação. Criação e edição ainda indisponíveis.</p></div>${busy ? "" : button(error ? "Tentar novamente" : "Atualizar", "rule-refresh", "", "secondary small")}</div>
+ <div class="panel-body"><div role="status">${status}${notice ? `<p class="notice">${esc(notice)} ${retry}</p>` : ""}</div>${error ? `<p class="notice red" role="alert">${esc(error)}</p>` : ""}${rows || (!busy && !error && groups ? empty("Nenhuma regra pós-cadastro encontrada.") : "")}</div></section>`;
+  }
+  return { show, html, load, review, confirm, send, dispose };
+}

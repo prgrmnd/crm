@@ -95,7 +95,7 @@ AUD-01, WRK-01 e UI-01 têm minutas de triagem na entrega. Até publicação, n�
 
 ## Evidências e preservação
 
-Registro detalhado e capturas originais no pacote para anexar à #101. Nomes distinguem R1/R2 online e L1 local; manifesto SHA-256 confere integridade. Binários, logs brutos, bancos e .env não entram no Git. O pacote não inclui captura com token, credenciais ou banco. Links de anexos só serão declarados publicados após confirmação no GitHub.
+Registro detalhado e capturas originais no pacote para anexar à #101. Nomes distinguem R1/R2 online e L1 local; manifesto SHA-256 confere integridade. Binários, logs brutos, bancos e .env não entram no Git. O pacote não inclui captura com token, credenciais ou banco. Links publicados dos anexos constam em [EVIDENCIAS.md](EVIDENCIAS.md).
 
 - Online: lista QA101-R1 com A/B/C, opt-out de A preservado. R2 cancelada/persistida; rascunhos R1 não aprovados nesta rodada.
 - Local: lista QA101-L1 com A/B, opt-out de B preservado; agenda encerrada sem próxima execução; auditoria mantida.

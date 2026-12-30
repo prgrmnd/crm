@@ -1,6 +1,6 @@
 # Registro de execução — QA #101
 
-> Registro histórico de checkpoints, com correções ao longo das rodadas. Para o parecer final da entrega parcial, consultar [Entrega_parcial_QA_101.md](README.md). Pendências antigas já cobertas localmente não prevalecem sobre esse parecer; o bloqueio online permanece separado.
+> Registro histórico de checkpoints, com correções ao longo das rodadas. Para o parecer final da entrega parcial, consultar [README.md](README.md). Pendências antigas já cobertas localmente não prevalecem sobre esse parecer; o bloqueio online permanece separado.
 
 ## Rodada QA101-R1
 

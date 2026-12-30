@@ -1,3 +1,4 @@
+import { createRuleEditor } from "./post-registration-editor.js";
 import { createRulesPanel } from "./post-registration-panel.js";
 import D from "./domain.cjs";
 import { lossCivilDate, nextLossCivilDate } from "./loss-dates.mjs";
@@ -1286,6 +1287,8 @@ export function createCRMController(model) {
     lastActivity = Date.now();
   }
   function logout(message) {
+    ruleEditor?.dispose();
+    ruleEditor = null;
     rulesPanel?.dispose();
     rulesPanel = null;
     const hadSession = Boolean(user);
@@ -1392,6 +1395,7 @@ export function createCRMController(model) {
     }
   }
   function navigate(next) {
+    ruleEditor?.cancel();
     if (next === "automations") next = "emails";
     if (["dashboard", "reports", "users", "audit"].includes(next)) admin();
     currentImportReportReqId++;
@@ -3466,6 +3470,7 @@ export function createCRMController(model) {
     currentMessageDetailReqId++;
     currentOccurrenceAuditReqId++;
     rulesPanel?.clearReview();
+    ruleEditor?.cancel();
     const m = $("#modal");
     if (m.open) m.close();
     m.markup = "";
@@ -4928,7 +4933,8 @@ export function createCRMController(model) {
     if (!run) return "";
     return `<section class="intake-summary"><h3>Resultado do pós-cadastro</h3><small>${run.rule ? esc(run.rule.name) + " · versão " + run.rule.version + " · Configurada por " + esc(run.rule.updatedByName) : "Nenhuma ação operacional configurada."}</small>${run.actions.map((x) => `<p>${badge(x.status, x.status === "falha" || x.status === "bloqueada" ? "red" : "")} ${esc(x.type)} · ${esc(x.detail)}<small class="automation-meta">${time(x.at)} · Sistema</small></p>`).join("")}${run.actions.some((x) => x.status === "falha") ? button("Recuperar ações com falha", "intake-retry", run.id, "secondary small") : ""}<p><small>Mensagens e respectivos resultados constam no histórico de automações e na linha do tempo.</small></p></section>`;
   }
-  let rulesPanel = null;
+  let rulesPanel = null,
+    ruleEditor = null;
   function demoIntakeRulesHTML() {
     D.ensureExtensions(state);
     return `<section class="panel intake-rules"><div class="panel-header"><div><h2>Tratamento pós-cadastro</h2><p>Modo demonstração local (banco de dados não configurado).</p></div>${button("Nova regra pós-cadastro", "intake-new", "", "secondary small", "plus")}</div><div class="panel-body">${state.intakeRules.map((r) => `<article class="list-row"><div><h3>${esc(r.name)} ${badge(r.active ? "Ativa" : "Pausada", r.active ? "" : "gray")}</h3><p>${esc(r.origin)} · ${esc(r.direction)}</p><small>Versão ${esc(r.version)} · ${esc(r.updatedByName)}</small></div><div class="flex">${button("Editar", "intake-edit", r.id, "quiet small")}${r.active ? button("Pausar", "intake-pause", r.id, "secondary small") : button("Revisar e ativar", "intake-review", r.id, "secondary small")}</div></article>`).join("") || "<p>Nenhuma regra operacional configurada. As mensagens continuam nas regras de e-mail abaixo.</p>"}</div></section>`;
@@ -4946,9 +4952,26 @@ export function createCRMController(model) {
       empty,
       fallbackHtml: demoIntakeRulesHTML,
     });
-    return rulesPanel.html();
+    ruleEditor ??= createRuleEditor({
+      admin: user.role === "Administrador",
+      formModal,
+      modal,
+      closeModal,
+      canStart: () => rulesPanel.isReady(),
+      field,
+      selectField,
+      esc,
+      button,
+      find: $,
+      refresh: render,
+      reload: () => rulesPanel.load(),
+      expire: () => logout("Sua sessão expirou. Entre novamente."),
+    });
+    return (
+      rulesPanel.html() + (rulesPanel.isDemoMode() ? "" : ruleEditor.html())
+    );
   }
-  // Editor local legado. Não conectar à lista persistida antes da #98.
+  // Editor local reservado à demonstração explícita sem banco configurado.
   function intakeForm(id = "", draft = null) {
     D.ensureExtensions(state);
     const r = draft ||
@@ -6550,8 +6573,23 @@ export function createCRMController(model) {
         case "report-pdf":
           reportPrint();
           break;
+        case "rule-new":
+          ruleEditor?.open();
+          break;
+        case "rule-edit":
+          ruleEditor?.open(id);
+          break;
+        case "rule-save":
+          ruleEditor?.confirm();
+          break;
+        case "rule-save-replay":
+          ruleEditor?.send();
+          break;
         case "rule-refresh":
           rulesPanel?.load();
+          break;
+        case "rule-replace":
+          rulesPanel?.review(id, true);
           break;
         case "rule-review":
           rulesPanel?.review(id);
@@ -6708,6 +6746,7 @@ export function createCRMController(model) {
           emailComposeForm();
           break;
         case "email-tab":
+          ruleEditor?.cancel();
           invalidateCampaignRequests();
           emailTab = id;
           filters.q = "";
@@ -7366,6 +7405,7 @@ export function createCRMController(model) {
     currentMessageDetailReqId++;
     currentOccurrenceAuditReqId++;
     rulesPanel?.clearReview();
+    ruleEditor?.cancel();
   });
   $("#modal").on("close", () => {
     currentAdherenceReqId++;
@@ -7379,6 +7419,7 @@ export function createCRMController(model) {
     currentMessageDetailReqId++;
     currentOccurrenceAuditReqId++;
     rulesPanel?.clearReview();
+    ruleEditor?.cancel();
     if (!$("#modal").open && user && ["contacts", "donors"].includes(page))
       render();
   });

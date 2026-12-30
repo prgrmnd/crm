@@ -240,11 +240,9 @@ test("fallback de demonstração ativa exclusivamente em 503 DATABASE_NOT_CONFIG
     () => Response.json({ code: "DATABASE_NOT_CONFIGURED" }, { status: 503 }),
     () => result(group("a")),
   ];
-  const ui = setup(
-    async () => responses[step++](),
-    true,
-    { fallbackHtml: () => "<section>DEMO_LOCAL_SEM_BANCO</section>" },
-  );
+  const ui = setup(async () => responses[step++](), true, {
+    fallbackHtml: () => "<section>DEMO_LOCAL_SEM_BANCO</section>",
+  });
 
   // 503 sem código -> erro, sem fallback
   await ui.load();
@@ -266,4 +264,50 @@ test("fallback de demonstração ativa exclusivamente em 503 DATABASE_NOT_CONFIG
   await ui.load();
   assert.equal(ui.isDemoMode(), false);
   assert.match(ui.html(), /a:inbound/);
+});
+
+test("pausa exige revisão e envia estado absoluto falso", async () => {
+  let body;
+  const g = group("a");
+  g.rules[0].active = true;
+  const ui = setup(async (url, opts) =>
+    opts.method
+      ? ((body = JSON.parse(opts.body)),
+        Response.json({ rule: { id: "a", active: false }, changed: true }))
+      : result(g),
+  );
+  await ui.load();
+  ui.review("a");
+  assert.match(ui.dialog, /Pausar regra/);
+  await ui.confirm("a");
+  assert.deepEqual(body, { active: false, expectedVersion: 3 });
+});
+test("substituição exige intenção explícita e versões das duas regras", async () => {
+  let body;
+  const g = group("a");
+  g.rules[0].active = true;
+  g.rules.push({
+    ...g.rules[0],
+    id: "b",
+    name: "Nova",
+    active: false,
+    canToggle: false,
+  });
+  const ui = setup(async (url, opts) =>
+    opts.method
+      ? ((body = JSON.parse(opts.body)),
+        Response.json({ rule: { id: "b", active: true }, changed: true }))
+      : result(g),
+  );
+  await ui.load();
+  ui.review("b");
+  assert.doesNotMatch(ui.dialog, /rule-confirm/);
+  ui.review("b", true);
+  assert.match(ui.dialog, /Substituir regra ativa/);
+  await ui.confirm("b");
+  assert.deepEqual(body, {
+    active: true,
+    expectedVersion: 3,
+    replaceActive: { id: "a", expectedVersion: 3 },
+  });
 });

@@ -134,7 +134,7 @@ try {
   await shot(p, "review", p.locator("#modal"));
   await confirm(p);
   await ready(p);
-  assert.match(await panel(p).innerText(), /Ativação confirmada/);
+  assert.match(await panel(p).innerText(), /Alteração de estado confirmada/);
   await shot(p, "success");
   await confirm(q);
   await ready(q);

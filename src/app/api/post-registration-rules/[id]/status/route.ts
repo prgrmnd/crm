@@ -69,16 +69,33 @@ export async function PATCH(
   if (body instanceof NextResponse) {
     return withSecurityHeaders(body, correlationId);
   }
-  const { active, expectedVersion } = body;
+  const { active, expectedVersion, replaceActive } = body;
+  const replacement = replaceActive as
+    { id: string; expectedVersion: number } | undefined;
   if (
-    Object.keys(body).length !== 2 ||
+    Object.keys(body).some(
+      (k) => !["active", "expectedVersion", "replaceActive"].includes(k),
+    ) ||
+    (replaceActive !== undefined &&
+      (!active ||
+        !replacement ||
+        typeof replacement !== "object" ||
+        Array.isArray(replacement) ||
+        Object.keys(replacement).some(
+          (k) => !["id", "expectedVersion"].includes(k),
+        ) ||
+        typeof replacement.id !== "string" ||
+        !STRICT_UUID_REGEX.test(replacement.id) ||
+        !Number.isInteger(replacement.expectedVersion) ||
+        replacement.expectedVersion < 1 ||
+        replacement.expectedVersion > 2147483647)) ||
     typeof active !== "boolean" ||
     typeof expectedVersion !== "number" ||
     !Number.isInteger(expectedVersion) ||
     expectedVersion < 1 ||
     expectedVersion > 2147483647
   )
-    return fail(400, "Informe apenas active e expectedVersion válidos.");
+    return fail(400, "Informe active, expectedVersion e substituição válidos.");
   try {
     const response = await withIdempotency(
       request,
@@ -96,6 +113,9 @@ export async function PATCH(
             active,
             expectedVersion,
             correlationId,
+            replacement
+              ? { ...replacement, id: replacement.id.toLowerCase() }
+              : undefined,
           ),
           { headers },
         );

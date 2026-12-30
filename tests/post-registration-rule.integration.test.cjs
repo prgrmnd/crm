@@ -214,7 +214,7 @@ testWithDatabase("PB-038 • gerenciamento de regras", async (client, t) => {
       assert.deepEqual(
         g.rules.map((r) => [r.active, r.canToggle]),
         [
-          [true, false],
+          [true, true],
           [false, false],
         ],
       );
@@ -227,12 +227,13 @@ testWithDatabase("PB-038 • gerenciamento de regras", async (client, t) => {
     },
   );
   await t.test(
-    "T04,T05 • sem pausa da última ativa, troca ou prazo zero",
+    "T04,T05 • pausa explícita e rejeição de duplicidade ou prazo zero",
     async () => {
       assert.equal(
         (await patch(first.id, { body: { ...input, active: false } })).status,
-        409,
+        200,
       );
+      assert.equal((await patch(first.id)).status, 200);
       const result = await patch(second.id);
       assert.equal(result.status, 409);
       assert.match(result.error, /Já existe/);
@@ -241,7 +242,7 @@ testWithDatabase("PB-038 • gerenciamento de regras", async (client, t) => {
         tarefaTexto: "Ligar",
         tarefaPrazoDias: 0,
       });
-      assert.match((await patch(zero.id)).error, /prazo zero/);
+      assert.match((await patch(zero.id)).error, /prazo.*positivo/);
       assert.equal(
         (await patch(zero.id, { body: { ...input, active: false } })).changed,
         false,

@@ -32,14 +32,13 @@ const duplicate = "Já existe uma regra ativa para esta origem e classificação
 
 // Política temporária do Gate 1. O índice parcial permite no máximo uma ativa.
 export function transitionBlock(rule: PolicyInput, hasActive: boolean) {
-  if (rule.ativa)
-    return "A última regra ativa da combinação não pode ser pausada.";
+  if (rule.ativa) return null;
   const required = fixed(rule.origem);
   if (required && required !== rule.classificacao)
     return "Classificação incompatível com a origem.";
   if (hasActive) return duplicate;
   if (rule.tarefaPrazoDias === 0)
-    return "Ativação com prazo zero pendente de homologação.";
+    return "Ativação exige prazo de tarefa positivo.";
   return null;
 }
 
@@ -106,6 +105,7 @@ export async function listRules(
   });
 }
 
+export type Replacement = { id: string; expectedVersion: number };
 export async function setRuleStatus(
   tx: Db,
   user: AuthenticatedUser,
@@ -113,58 +113,102 @@ export async function setRuleStatus(
   active: boolean,
   expectedVersion: number,
   correlationId: string,
+  replaceActive?: Replacement,
 ) {
   if (!canManage(user)) throw new RuleError(403, "Acesso negado.");
-  const [locked] = await tx.$queryRaw<
-    { origem_id: string }[]
-  >`SELECT origem_id FROM regras_pos_cadastro WHERE id=${id}::uuid FOR UPDATE`;
-  if (!locked) throw new RuleError(404, "Regra não encontrada.");
-  // Impede mudança da classificação fixa até o commit sem serializar leitores.
-  await tx.$queryRaw`SELECT id FROM origens WHERE id=${locked.origem_id}::uuid FOR SHARE`;
-  const current = await tx.postCadastroRegra.findUnique({
+  if (replaceActive && (!active || replaceActive.id === id))
+    throw new RuleError(400, "Substituição inválida.");
+  const ids = [id, ...(replaceActive ? [replaceActive.id] : [])].sort();
+  for (const lockedId of ids)
+    await tx.$queryRaw`SELECT id FROM regras_pos_cadastro WHERE id=${lockedId}::uuid FOR UPDATE`;
+  let current = await tx.postCadastroRegra.findUnique({
     where: { id },
     select: policyFields,
   });
   if (!current) throw new RuleError(404, "Regra não encontrada.");
+  await tx.$queryRaw`SELECT id FROM origens WHERE id=${current.origemId}::uuid FOR SHARE`;
+  current = await tx.postCadastroRegra.findUnique({
+    where: { id },
+    select: policyFields,
+  });
+  if (!current) throw new RuleError(404, "Regra não encontrada.");
+
   if (current.versao !== expectedVersion)
     throw new RuleError(409, "Versão desatualizada. Recarregue as regras.");
+  let previous: null | typeof current = null;
+  if (replaceActive) {
+    previous = await tx.postCadastroRegra.findUnique({
+      where: { id: replaceActive.id },
+      select: policyFields,
+    });
+    if (
+      !previous ||
+      previous.origemId !== current.origemId ||
+      previous.classificacao !== current.classificacao
+    )
+      throw new RuleError(
+        409,
+        "A regra substituída deve pertencer à mesma combinação.",
+      );
+    if (previous.versao !== replaceActive.expectedVersion)
+      throw new RuleError(409, "Versão da regra vigente desatualizada.");
+  }
   const rule = { id, active, version: current.versao };
   if (current.ativa === active) return { rule, changed: false };
-  const existing = await tx.postCadastroRegra.findFirst({
-    where: {
-      origemId: current.origemId,
-      classificacao: current.classificacao,
-      ativa: true,
-    },
-    select: { id: true },
-  });
-  const block = transitionBlock(current, !!existing);
-  if (block) throw new RuleError(409, block);
-  try {
-    await tx.postCadastroRegra.update({
-      where: { id },
-      data: { ativa: active, atualizadoEm: new Date() },
+  if (active) {
+    const existing = await tx.postCadastroRegra.findFirst({
+      where: {
+        origemId: current.origemId,
+        classificacao: current.classificacao,
+        ativa: true,
+      },
       select: { id: true },
     });
+    const block = transitionBlock(
+      current,
+      !!existing && existing.id !== replaceActive?.id,
+    );
+    if (block) throw new RuleError(409, block);
+    if (previous && !previous.ativa)
+      throw new RuleError(
+        409,
+        "A regra vigente não está mais ativa. Atualize a consulta.",
+      );
+  }
+  const write = async (
+    ruleId: string,
+    before: boolean,
+    next: boolean,
+    version: number,
+  ) => {
+    await tx.postCadastroRegra.update({
+      where: { id: ruleId },
+      data: { ativa: next, atualizadoEm: new Date() },
+      select: { id: true },
+    });
+    await recordAuditEvent(
+      {
+        actorType: "usuario",
+        actorId: user.id,
+        action: next
+          ? "regra_pos_cadastro.ativada"
+          : "regra_pos_cadastro.pausada",
+        entityType: "regra_pos_cadastro",
+        entityId: ruleId,
+        correlationId,
+        before: { active: before, version },
+        after: { active: next, version },
+      },
+      tx,
+    );
+  };
+  try {
+    if (previous) await write(replaceActive!.id, true, false, previous.versao);
+    await write(id, current.ativa, active, current.versao);
   } catch (error) {
     if (isActiveConflict(error)) throw new RuleError(409, duplicate);
     throw error;
   }
-  await recordAuditEvent(
-    {
-      actorType: "usuario",
-      actorId: user.id,
-      action: active
-        ? "regra_pos_cadastro.ativada"
-        : "regra_pos_cadastro.pausada",
-      entityType: "regra_pos_cadastro",
-      entityId: id,
-      correlationId,
-      before: { active: current.ativa, version: current.versao },
-      after: { active, version: current.versao },
-    },
-    tx,
-  );
   return { rule, changed: true };
 }
 

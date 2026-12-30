@@ -1,22 +1,47 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getActiveSession, SESSION_COOKIE } from "@/lib/auth-service.ts";
-import { databaseNotConfigured } from "@/lib/list-route-helpers.ts";
+import { SESSION_COOKIE } from "@/lib/auth-service.ts";
+import {
+  databaseNotConfigured,
+  requireSession,
+  resolveCorrelationId,
+} from "@/lib/list-route-helpers.ts";
 import { STRICT_UUID_REGEX } from "@/lib/contact-service.ts";
 import { getPrismaClient } from "@/lib/prisma.ts";
 import { listRules } from "@/lib/post-registration-rule-service.ts";
 
+function withSecurityHeaders(
+  response: NextResponse,
+  correlationId: string,
+): NextResponse {
+  response.headers.set("cache-control", "private, no-store");
+  response.headers.set("x-correlation-id", correlationId);
+  return response;
+}
+
 export async function GET(request: NextRequest) {
-  if (!process.env.DATABASE_URL) return databaseNotConfigured();
-  try {
-    const user = await getActiveSession(
-      request.cookies.get(SESSION_COOKIE)?.value,
-      false,
+  const correlationId = resolveCorrelationId(request);
+  const headers = {
+    "cache-control": "private, no-store",
+    "x-correlation-id": correlationId,
+  };
+
+  if (!request.cookies.get(SESSION_COOKIE)?.value) {
+    return NextResponse.json(
+      { error: "Sua sessão expirou. Entre novamente.", correlationId },
+      { status: 401, headers },
     );
-    if (!user)
-      return NextResponse.json(
-        { error: "Sua sessão expirou. Entre novamente." },
-        { status: 401 },
-      );
+  }
+
+  if (!process.env.DATABASE_URL) {
+    return withSecurityHeaders(databaseNotConfigured(), correlationId);
+  }
+
+  const user = await requireSession(request);
+  if (user instanceof NextResponse) {
+    return withSecurityHeaders(user, correlationId);
+  }
+
+  try {
     const params = request.nextUrl.searchParams;
     const origin = params.get("originId") ?? undefined;
     const classification = params.get("classification") ?? undefined;
@@ -31,8 +56,8 @@ export async function GET(request: NextRequest) {
         !["inbound", "outbound"].includes(classification))
     )
       return NextResponse.json(
-        { error: "Filtros inválidos." },
-        { status: 400 },
+        { error: "Filtros inválidos.", correlationId },
+        { status: 400, headers },
       );
     const groups = await listRules(
       getPrismaClient(),
@@ -40,14 +65,11 @@ export async function GET(request: NextRequest) {
       origin,
       classification,
     );
-    return NextResponse.json(
-      { groups },
-      { headers: { "Cache-Control": "private, no-store" } },
-    );
+    return NextResponse.json({ groups }, { headers });
   } catch {
     return NextResponse.json(
-      { error: "Não foi possível consultar as regras." },
-      { status: 500 },
+      { error: "Não foi possível consultar as regras.", correlationId },
+      { status: 500, headers },
     );
   }
 }

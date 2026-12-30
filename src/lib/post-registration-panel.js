@@ -25,9 +25,11 @@ export function createRulesPanel({
   badge,
   esc,
   empty,
+  fallbackHtml = null,
   request = fetch,
 }) {
   let groups = null,
+    demoMode = false,
     loading = false,
     sending = false,
     error = "",
@@ -49,9 +51,13 @@ export function createRulesPanel({
   }
   function dispose() {
     disposed = true;
+    demoMode = false;
     generation++;
     clearTimeout(timer);
     pending = null;
+    reviewed = null;
+  }
+  function clearReview() {
     reviewed = null;
   }
   function show(open) {
@@ -78,9 +84,24 @@ export function createRulesPanel({
       if (ticket !== generation) return;
       if (response.status === 401) return expireSession();
       if (response.status === 403) {
+        demoMode = false;
         groups = null;
         error = "Você não tem acesso a estas regras.";
         return;
+      }
+      if (response.status === 503) {
+        const data = await response.json().catch(() => null);
+        if (ticket !== generation) return;
+        if (
+          data?.code === "DATABASE_NOT_CONFIGURED" &&
+          typeof fallbackHtml === "function"
+        ) {
+          demoMode = true;
+          groups = null;
+          error = "";
+          return;
+        }
+        throw Error();
       }
       if (!response.ok) throw Error();
       const data = await response.json();
@@ -92,14 +113,17 @@ export function createRulesPanel({
         )
       )
         throw Error();
+      demoMode = false;
       groups = data.groups;
     } catch {
-      if (ticket === generation)
+      if (ticket === generation) {
+        demoMode = false;
         error =
           "Não foi possível atualizar as regras. " +
           (groups?.length
             ? "A lista mostra a última consulta confirmada."
             : "Tente novamente.");
+      }
     } finally {
       if (ticket === generation) {
         loading = false;
@@ -233,6 +257,7 @@ export function createRulesPanel({
   }
 
   function html() {
+    if (demoMode && typeof fallbackHtml === "function") return fallbackHtml();
     const busy = loading || sending;
     const retry =
       pending && !busy
@@ -268,5 +293,15 @@ export function createRulesPanel({
     return `<section class="panel intake-rules"><div class="panel-header"><div><h2>Tratamento pós-cadastro</h2><p>Regras por origem e classificação. Criação e edição ainda indisponíveis.</p></div>${busy ? "" : button(error ? "Tentar novamente" : "Atualizar", "rule-refresh", "", "secondary small")}</div>
  <div class="panel-body"><div role="status">${status}${notice ? `<p class="notice">${esc(notice)} ${retry}</p>` : ""}</div>${error ? `<p class="notice red" role="alert">${esc(error)}</p>` : ""}${rows || (!busy && !error && groups ? empty("Nenhuma regra pós-cadastro encontrada.") : "")}</div></section>`;
   }
-  return { show, html, load, review, confirm, send, dispose };
+  return {
+    show,
+    html,
+    load,
+    review,
+    clearReview,
+    confirm,
+    send,
+    dispose,
+    isDemoMode: () => demoMode,
+  };
 }

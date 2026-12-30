@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { SESSION_COOKIE } from "@/lib/auth-service.ts";
 import {
   requireSession,
   readJsonObject,
@@ -13,17 +14,47 @@ import {
   setRuleStatus,
 } from "@/lib/post-registration-rule-service.ts";
 
+function withSecurityHeaders(
+  response: Response,
+  correlationId: string,
+): NextResponse {
+  const headers = new Headers(response.headers);
+  headers.set("cache-control", "no-store");
+  if (!headers.has("x-correlation-id")) {
+    headers.set("x-correlation-id", correlationId);
+  }
+  return new NextResponse(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export async function PATCH(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
-  const user = await requireSession(request);
-  if (user instanceof NextResponse) return user;
-  if (!process.env.DATABASE_URL) return databaseNotConfigured();
   const correlationId = resolveCorrelationId(request);
-  const headers = { "x-correlation-id": correlationId };
+  const headers = {
+    "cache-control": "no-store",
+    "x-correlation-id": correlationId,
+  };
   const fail = (status: number, error: string) =>
     NextResponse.json({ error, correlationId }, { status, headers });
+
+  if (!request.cookies.get(SESSION_COOKIE)?.value) {
+    return fail(401, "Sua sessão expirou. Entre novamente.");
+  }
+
+  if (!process.env.DATABASE_URL) {
+    return withSecurityHeaders(databaseNotConfigured(), correlationId);
+  }
+
+  const user = await requireSession(request);
+  if (user instanceof NextResponse) {
+    return withSecurityHeaders(user, correlationId);
+  }
+
   if (!canManage(user)) return fail(403, "Acesso negado.");
   const id = (await params).id.toLowerCase();
   if (!STRICT_UUID_REGEX.test(id)) return fail(400, "Identificador inválido.");
@@ -35,7 +66,9 @@ export async function PATCH(
   if (!request.headers.get("idempotency-key"))
     return fail(400, "Informe Idempotency-Key.");
   const body = await readJsonObject(request);
-  if (body instanceof NextResponse) return body;
+  if (body instanceof NextResponse) {
+    return withSecurityHeaders(body, correlationId);
+  }
   const { active, expectedVersion } = body;
   if (
     Object.keys(body).length !== 2 ||
@@ -47,7 +80,7 @@ export async function PATCH(
   )
     return fail(400, "Informe apenas active e expectedVersion válidos.");
   try {
-    return await withIdempotency(
+    const response = await withIdempotency(
       request,
       {
         userId: user.id,
@@ -68,6 +101,7 @@ export async function PATCH(
         );
       },
     );
+    return withSecurityHeaders(response, correlationId);
   } catch (error) {
     if (error instanceof RuleError) return fail(error.status, error.message);
     return fail(500, "Não foi possível alterar o estado da regra.");

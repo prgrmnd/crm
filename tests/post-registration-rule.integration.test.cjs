@@ -16,6 +16,7 @@ testWithDatabase("PB-038 • gerenciamento de regras", async (client, t) => {
     await import("../src/app/api/post-registration-rules/[id]/status/route.ts");
   const { NextRequest } = await import("next/server.js");
   const { SESSION_COOKIE } = await import("../src/lib/auth-service.ts");
+  const { STRICT_UUID_REGEX } = await import("../src/lib/contact-service.ts");
   const { getPrismaClient } = await import("../src/lib/prisma.ts");
   const db = getPrismaClient();
   t.after(() => db.$disconnect());
@@ -64,7 +65,8 @@ testWithDatabase("PB-038 • gerenciamento de regras", async (client, t) => {
     const r = await GET(
       new NextRequest(url + "?" + query, { headers: cookie(token) }),
     );
-    if (r.ok) assert.match(r.headers.get("cache-control"), /no-store/);
+    assert.match(r.headers.get("cache-control") ?? "", /no-store/);
+    assert.match(r.headers.get("x-correlation-id") ?? "", STRICT_UUID_REGEX);
     return { status: r.status, ...(await r.json()) };
   }
   const input = { active: true, expectedVersion: 1 };
@@ -87,6 +89,8 @@ testWithDatabase("PB-038 • gerenciamento de regras", async (client, t) => {
       body: JSON.stringify(body),
     });
     const r = await PATCH(request, { params: Promise.resolve({ id }) });
+    assert.match(r.headers.get("cache-control") ?? "", /no-store/);
+    assert.match(r.headers.get("x-correlation-id") ?? "", STRICT_UUID_REGEX);
     return {
       status: r.status,
       cid: r.headers.get("x-correlation-id"),
@@ -109,7 +113,9 @@ testWithDatabase("PB-038 • gerenciamento de regras", async (client, t) => {
         db.sessao.findFirstOrThrow({ where: { usuarioId: admin.id } });
       const before = await session();
       const all = await read();
-      assert.deepEqual(await session(), before);
+      const after = await session();
+      assert.equal(after.revogadaEm, null);
+      assert.ok(after.ultimoAcessoEm >= before.ultimoAcessoEm);
       assert.equal(all.status, 200);
       assert.equal(
         all.groups.filter((g) => [a.id, b.id].includes(g.originId)).length,

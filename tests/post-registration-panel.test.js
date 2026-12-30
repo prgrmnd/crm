@@ -21,7 +21,7 @@ function group(id, name = "Pausada") {
   };
 }
 const result = (...groups) => Response.json({ groups });
-function setup(request, admin = true) {
+function setup(request, admin = true, extra = {}) {
   const ui = { expired: false, dialog: "" };
   const panel = createRulesPanel({
     admin,
@@ -40,6 +40,7 @@ function setup(request, admin = true) {
     badge: (x) => x,
     esc: (x) => String(x).replaceAll("<", "&lt;"),
     empty: (x) => x,
+    ...extra,
   });
   return Object.assign(ui, panel);
 }
@@ -212,4 +213,57 @@ test("o replay histórico não substitui a consulta atual", async () => {
   await ui.confirm("a");
   await ui.send();
   assert.match(ui.html(), /Resposta recuperada.*Estado mais recente.*Pausada/s);
+});
+
+test("fechamento ou cancelamento do modal limpa revisão ativa e impede confirmação tardia", async () => {
+  let writes = 0;
+  const ui = setup(async (_, opts) => {
+    if (!opts.method) return result(group("a"));
+    writes++;
+    return Response.json({
+      rule: { id: "a", active: true, version: 3 },
+      changed: true,
+    });
+  });
+  await ui.load();
+  ui.review("a");
+  ui.clearReview();
+  await ui.confirm("a");
+  assert.equal(writes, 0);
+});
+
+test("fallback de demonstração ativa exclusivamente em 503 DATABASE_NOT_CONFIGURED", async () => {
+  let step = 0;
+  const responses = [
+    () => Response.json({ error: "Indisponível" }, { status: 503 }),
+    () => Response.json({ code: "OTHER" }, { status: 503 }),
+    () => Response.json({ code: "DATABASE_NOT_CONFIGURED" }, { status: 503 }),
+    () => result(group("a")),
+  ];
+  const ui = setup(
+    async () => responses[step++](),
+    true,
+    { fallbackHtml: () => "<section>DEMO_LOCAL_SEM_BANCO</section>" },
+  );
+
+  // 503 sem código -> erro, sem fallback
+  await ui.load();
+  assert.equal(ui.isDemoMode(), false);
+  assert.match(ui.html(), /Tentar novamente/);
+  assert.doesNotMatch(ui.html(), /DEMO_LOCAL_SEM_BANCO/);
+
+  // 503 com outro código -> erro, sem fallback
+  await ui.load();
+  assert.equal(ui.isDemoMode(), false);
+  assert.match(ui.html(), /Tentar novamente/);
+
+  // 503 DATABASE_NOT_CONFIGURED -> único caso que ativa fallback
+  await ui.load();
+  assert.equal(ui.isDemoMode(), true);
+  assert.match(ui.html(), /DEMO_LOCAL_SEM_BANCO/);
+
+  // Retorno normal 200 desativa fallback
+  await ui.load();
+  assert.equal(ui.isDemoMode(), false);
+  assert.match(ui.html(), /a:inbound/);
 });

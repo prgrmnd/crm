@@ -17,6 +17,7 @@ model Origem {
   ativo             Boolean   @default(true)
   contatos          Contato[]
   regrasPosCadastro PostCadastroRegra[]
+  regrasAutomacao   RegraAutomacao[]
 
   @@map("origens")
 }
@@ -32,6 +33,7 @@ model EtapaCaptacao {
   contatosEtapasAtuais     ContatoEtapa[]       @relation("ContatoEtapaAtual")
   episodiosPerdaSaida      EpisodioPerda[]      @relation("EpisodioPerdaSaida")
   regrasPosCadastro        PostCadastroRegra[]  @relation("RegraPosCadastroEtapa")
+  regrasAutomacao          RegraAutomacao[]     @relation("RegraAutomacaoEtapa")
 
   @@map("etapas_captacao")
 }
@@ -145,6 +147,9 @@ model Usuario {
   regrasPosCadastroResponsavel PostCadastroRegra[] @relation("RegraPosCadastroResponsavel")
   regrasPosCadastroCriadas     PostCadastroRegra[] @relation("RegraPosCadastroCriada")
   regrasPosCadastroAtualizadas PostCadastroRegra[] @relation("RegraPosCadastroAtualizada")
+  regrasAutomacaoCriadas       RegraAutomacao[]    @relation("RegraAutomacaoCriadaPor")
+  regrasAutomacaoAtualizadas   RegraAutomacao[]    @relation("RegraAutomacaoAtualizadaPor")
+  regrasAutomacaoAtivadas      RegraAutomacao[]    @relation("RegraAutomacaoAtivadaPor")
 
   @@index([criadoPorId], map: "usuarios_criado_por_idx")
   @@map("usuarios")
@@ -257,6 +262,7 @@ model Contato {
   envios                  Envio[]
   tarefasOperacionais     TarefaOperacional[] @relation("TarefaOperacionalContato")
   execucaoPosCadastro     PostCadastroExecucao?
+  automacaoExecucoes      AutomacaoExecucao[]
 
   @@index([responsavelId, dataCadastro], map: "contatos_responsavel_data_cadastro_idx")
   @@index([origemId, classificacao], map: "contatos_origem_classificacao_idx")
@@ -343,6 +349,9 @@ model EventoDominio {
   mensagem          CaixaSaida?
   envios            Envio[]
   trabalhos         FilaTrabalho[]
+  automacaoExecucoes           AutomacaoExecucao[]          @relation("AutomacaoExecucaoEvento")
+  automacaoExecucoesCanceladas AutomacaoExecucao[]          @relation("AutomacaoExecucaoCanceladaPorEvento")
+  automacaoTransicoesGatilho   AutomacaoExecucaoTransicao[] @relation("AutomacaoTransicaoEventoGatilho")
 
   @@index([agregadoTipo, agregadoId, criadoEm], map: "eventos_dominio_agregado_idx")
   @@index([contatoId, criadoEm(sort: Desc)], map: "eventos_dominio_contato_idx")
@@ -937,6 +946,7 @@ model Envio {
   solicitadoPor          Usuario?              @relation(fields: [solicitadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "envios_solicitado_por_fkey")
   tentativas             EnvioTentativa[]
   webhooks               EnvioWebhook[]
+  automacaoExecucao      AutomacaoExecucao?
 
   @@index([criadoEm(sort: Desc), id(sort: Desc)], map: "envios_historico_consolidado_idx")
   @@index([estado, criadoEm(sort: Desc)], map: "envios_estado_criado_em_idx")
@@ -1088,4 +1098,102 @@ model PostCadastroExecucao {
   @@index([regraId], map: "execucoes_pos_cadastro_regra_idx")
   @@index([correlacaoId], map: "execucoes_pos_cadastro_correlacao_idx")
   @@map("execucoes_pos_cadastro")
+}
+
+// PB-064 (Issue #89): regras de automação de e-mail por evento de domínio.
+// O índice parcial regras_automacao_ativas_evento_idx (WHERE status = 'ativa')
+// e o trigger de compatibilidade com origens.classificacao_fixa ficam na migration.
+model RegraAutomacao {
+  id              String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm        DateTime            @default(now()) @map("criado_em") @db.Timestamptz(6)
+  atualizadoEm    DateTime            @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  nome            String              @db.VarChar(180)
+  // cadastro | entrada_etapa | contribuicao
+  tipoEvento      String              @map("tipo_evento") @db.VarChar(30)
+  origemId        String?             @map("origem_id") @db.Uuid
+  // inbound | outbound (nulo = ambas)
+  classificacao   String?             @db.VarChar(10)
+  etapaCaptacaoId String?             @map("etapa_captacao_id") @db.Uuid
+  atrasoMinutos   Int                 @default(0) @map("atraso_minutos")
+  assunto         String              @db.VarChar(180)
+  corpo           String              @db.Text
+  // rascunho | ativa | pausada
+  status          String              @default("rascunho") @db.VarChar(15)
+  ativadaEm       DateTime?           @map("ativada_em") @db.Timestamptz(6)
+  pausadaEm       DateTime?           @map("pausada_em") @db.Timestamptz(6)
+  versao          Int                 @default(1)
+  criadoPorId     String?             @map("criado_por_id") @db.Uuid
+  atualizadoPorId String?             @map("atualizado_por_id") @db.Uuid
+  ativadaPorId    String?             @map("ativada_por_id") @db.Uuid
+  origem          Origem?             @relation(fields: [origemId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "regras_automacao_origem_id_fkey")
+  etapaCaptacao   EtapaCaptacao?      @relation("RegraAutomacaoEtapa", fields: [etapaCaptacaoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "regras_automacao_etapa_captacao_id_fkey")
+  criadoPor       Usuario?            @relation("RegraAutomacaoCriadaPor", fields: [criadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "regras_automacao_criado_por_id_fkey")
+  atualizadoPor   Usuario?            @relation("RegraAutomacaoAtualizadaPor", fields: [atualizadoPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "regras_automacao_atualizado_por_id_fkey")
+  ativadaPor      Usuario?            @relation("RegraAutomacaoAtivadaPor", fields: [ativadaPorId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "regras_automacao_ativada_por_id_fkey")
+  execucoes       AutomacaoExecucao[]
+
+  @@index([tipoEvento, status], map: "regras_automacao_evento_status_idx")
+  @@index([origemId], map: "regras_automacao_origem_idx")
+  @@index([etapaCaptacaoId], map: "regras_automacao_etapa_captacao_idx")
+  @@index([criadoPorId], map: "regras_automacao_criado_por_idx")
+  @@index([atualizadoPorId], map: "regras_automacao_atualizado_por_idx")
+  @@index([ativadaPorId], map: "regras_automacao_ativada_por_idx")
+  @@map("regras_automacao")
+}
+
+// PB-064 (Issue #89): execuções de automação com unicidade absoluta em
+// (regra_id, evento_id, contato_id). Índices parciais para pendências agendadas
+// e triggers de máquina de estados/trilha ficam na migration.
+model AutomacaoExecucao {
+  id                   String                       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm             DateTime                     @default(now()) @map("criado_em") @db.Timestamptz(6)
+  atualizadoEm         DateTime                     @default(now()) @map("atualizado_em") @db.Timestamptz(6)
+  regraId              String                       @map("regra_id") @db.Uuid
+  versaoRegra          Int                          @map("versao_regra")
+  eventoId             String                       @map("evento_id") @db.Uuid
+  contatoId            String                       @map("contato_id") @db.Uuid
+  envioId              String?                      @unique(map: "automacao_execucoes_envio_unico") @map("envio_id") @db.Uuid
+  correlacaoId         String                       @map("correlacao_id") @db.Uuid
+  agendadoPara         DateTime                     @map("agendado_para") @db.Timestamptz(6)
+  // agendada | processando | enviada | bloqueada | cancelada | falha
+  status               String                       @default("agendada") @db.VarChar(20)
+  motivoStatus         String?                      @map("motivo_status") @db.VarChar(500)
+  executadaEm          DateTime?                    @map("executada_em") @db.Timestamptz(6)
+  bloqueadaEm          DateTime?                    @map("bloqueada_em") @db.Timestamptz(6)
+  canceladaEm          DateTime?                    @map("cancelada_em") @db.Timestamptz(6)
+  falhouEm             DateTime?                    @map("falhou_em") @db.Timestamptz(6)
+  canceladaPorEventoId String?                      @map("cancelada_por_evento_id") @db.Uuid
+  regra                RegraAutomacao               @relation(fields: [regraId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "automacao_execucoes_regra_id_fkey")
+  evento               EventoDominio                @relation("AutomacaoExecucaoEvento", fields: [eventoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "automacao_execucoes_evento_id_fkey")
+  contato              Contato                      @relation(fields: [contatoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "automacao_execucoes_contato_id_fkey")
+  envio                Envio?                       @relation(fields: [envioId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "automacao_execucoes_envio_id_fkey")
+  canceladaPorEvento   EventoDominio?               @relation("AutomacaoExecucaoCanceladaPorEvento", fields: [canceladaPorEventoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "automacao_execucoes_cancelada_por_evento_id_fkey")
+  transicoes           AutomacaoExecucaoTransicao[]
+
+  @@unique([regraId, eventoId, contatoId], map: "automacao_execucoes_regra_evento_contato_unico")
+  @@index([regraId, criadoEm(sort: Desc)], map: "automacao_execucoes_regra_criado_em_idx")
+  @@index([contatoId, criadoEm(sort: Desc)], map: "automacao_execucoes_contato_criado_em_idx")
+  @@index([eventoId], map: "automacao_execucoes_evento_idx")
+  @@index([correlacaoId], map: "automacao_execucoes_correlacao_idx")
+  @@index([canceladaPorEventoId], map: "automacao_execucoes_cancelada_por_evento_idx")
+  @@map("automacao_execucoes")
+}
+
+// PB-064 (Issue #89): trilha append-only de transições de estado de automacao_execucoes.
+model AutomacaoExecucaoTransicao {
+  id              String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  criadoEm        DateTime          @default(now()) @map("criado_em") @db.Timestamptz(6)
+  execucaoId      String            @map("execucao_id") @db.Uuid
+  statusAnterior  String?           @map("status_anterior") @db.VarChar(20)
+  statusNovo      String            @map("status_novo") @db.VarChar(20)
+  motivo          String?           @db.VarChar(500)
+  eventoGatilhoId String?           @map("evento_gatilho_id") @db.Uuid
+  correlacaoId    String            @map("correlacao_id") @db.Uuid
+  execucao        AutomacaoExecucao @relation(fields: [execucaoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "automacao_execucao_transicoes_execucao_id_fkey")
+  eventoGatilho   EventoDominio?    @relation("AutomacaoTransicaoEventoGatilho", fields: [eventoGatilhoId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "automacao_execucao_transicoes_evento_gatilho_id_fkey")
+
+  @@index([execucaoId, criadoEm(sort: Asc), id(sort: Asc)], map: "automacao_execucao_transicoes_execucao_timeline_idx")
+  @@index([eventoGatilhoId], map: "automacao_execucao_transicoes_evento_gatilho_idx")
+  @@index([correlacaoId], map: "automacao_execucao_transicoes_correlacao_idx")
+  @@map("automacao_execucao_transicoes")
 }

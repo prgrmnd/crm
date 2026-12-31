@@ -6,7 +6,7 @@ import type {
 } from "@/generated/prisma/client.ts";
 import type { AuthenticatedUser } from "./auth-service.ts";
 import { recordAuditEvent } from "./audit-service.ts";
-import { isValidUuid } from "./contact-service.ts";
+import { STRICT_UUID_REGEX } from "./contact-service.ts";
 
 type Db = PrismaClient | Prisma.TransactionClient;
 type Tx = Prisma.TransactionClient;
@@ -54,6 +54,11 @@ export class AutomationRuleError extends Error {
 const invalid = (message: string, code = "INVALID_RULE") =>
   new AutomationRuleError(400, message, code);
 
+/** UUID estrito (versão e variante), como nas demais rotas homologadas. */
+export function isStrictUuid(value: unknown): value is string {
+  return typeof value === "string" && STRICT_UUID_REGEX.test(value);
+}
+
 function isEvent(value: unknown): value is AutomationEvent {
   return typeof value === "string" && Object.hasOwn(AUTOMATION_EVENTS, value);
 }
@@ -79,7 +84,7 @@ function text(value: unknown, label: string, max: number) {
 
 function optionalUuid(value: unknown, code: string) {
   if (value === undefined || value === null || value === "") return null;
-  if (!isValidUuid(value)) throw invalid("Identificador inválido.", code);
+  if (!isStrictUuid(value)) throw invalid("Identificador inválido.", code);
   return value;
 }
 
@@ -284,7 +289,7 @@ export async function listAutomationRules(
 }
 
 function assertRuleId(id: unknown): asserts id is string {
-  if (!isValidUuid(id))
+  if (!isStrictUuid(id))
     throw invalid("Identificador de regra inválido.", "INVALID_RULE_ID");
 }
 

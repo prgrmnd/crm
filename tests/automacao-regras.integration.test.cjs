@@ -20,7 +20,6 @@ testWithDatabase('[PB-034] catálogo de regras de automação por evento', async
   const member = await import('../src/app/api/automation-rules/[id]/route.ts');
   const options = await import('../src/app/api/automation-rules/options/route.ts');
   const db = getPrismaClient();
-  t.after(() => db.$disconnect());
   const sql = async (q, ...args) => (await client.query(q, args)).rows;
 
   const [actor] = await sql(
@@ -35,6 +34,22 @@ testWithDatabase('[PB-034] catálogo de regras de automação por evento', async
     actor.id,
     createHash('sha256').update(token).digest('hex'),
   );
+  const createdContacts = [];
+  // Limpeza do que foi confirmado com COMMIT: sessões, chaves de idempotência,
+  // usuário, contatos (exclusão lógica) e regras sem execução deste teste.
+  t.after(async () => {
+    await db.regraAutomacao.deleteMany({
+      where: { criadoPorId: actor.id, execucoes: { none: {} } },
+    });
+    await db.requisicaoIdempotente.deleteMany({ where: { usuarioId: actor.id } });
+    await db.sessao.deleteMany({ where: { usuarioId: actor.id } });
+    await db.contato.updateMany({
+      where: { id: { in: createdContacts } },
+      data: { excluidoEm: new Date() },
+    });
+    await db.usuario.update({ where: { id: actor.id }, data: { ativo: false } });
+    await db.$disconnect();
+  });
   const [site] = await sql("SELECT id FROM origens WHERE codigo='site'");
   const [manual] = await sql('SELECT id FROM origens WHERE classificacao_fixa IS NULL AND ativo ORDER BY nome LIMIT 1');
   const [stage] = await sql('SELECT id,nome FROM etapas_captacao ORDER BY ordem LIMIT 1 OFFSET 1');
@@ -64,6 +79,7 @@ testWithDatabase('[PB-034] catálogo de regras de automação por evento', async
       actor.id,
       tag,
     );
+    createdContacts.push(c.id);
     const [e] = await sql(
       `INSERT INTO eventos_dominio(tipo,agregado_tipo,agregado_id,contato_id,ator_tipo,ator_id,payload,correlacao_id)
        VALUES ('contato.cadastrado','contato',$1,$1,'usuario',$2,'{}'::jsonb,$3) RETURNING id`,
@@ -242,6 +258,173 @@ testWithDatabase('[PB-034] catálogo de regras de automação por evento', async
     await tx((t) => service.deleteAutomationRule(t, actor, draft.id));
     await assert.rejects(service.getAutomationRule(db, draft.id), { status: 404 });
     await assert.rejects(service.getAutomationRule(db, 'nao-e-uuid'), { status: 400, code: 'INVALID_RULE_ID' });
+  });
+
+  await t.test('exclusão de regra ativa ou pausada retorna 409 RULE_NOT_DRAFT', async () => {
+    const rule = await create(base({ name: `Ativa ${tag}` }));
+    for (const status of ['ativa', 'pausada']) {
+      await sql(
+        `UPDATE regras_automacao SET status=$2::text, ativada_em=now(), ativada_por_id=$3,
+         pausada_em=CASE WHEN $2::text='pausada' THEN now() END WHERE id=$1`,
+        rule.id,
+        status,
+        actor.id,
+      );
+      await sql('COMMIT');
+      await assert.rejects(
+        tx((t) => service.deleteAutomationRule(t, actor, rule.id)),
+        {
+          status: 409,
+          code: 'RULE_NOT_DRAFT',
+        },
+      );
+    }
+  });
+
+  await t.test('rotas: ordem 401 → 503 → sessão e cabeçalhos em todas as respostas', async () => {
+    const reqOf = (url, { method = 'GET', body, auth = true, key } = {}) => {
+      const headers = { 'x-correlation-id': randomUUID() };
+      if (auth) headers.cookie = `${SESSION_COOKIE}=${token}`;
+      if (key) headers['idempotency-key'] = key;
+      if (body) headers['content-type'] = 'application/json';
+      return new NextRequest('http://localhost' + url, {
+        method,
+        headers,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+    };
+    const headersOk = (res, req) => {
+      assert.equal(res.headers.get('cache-control'), 'private, no-store');
+      assert.equal(res.headers.get('x-correlation-id'), req.headers.get('x-correlation-id'));
+    };
+    const id = randomUUID();
+    const params = { params: Promise.resolve({ id }) };
+    const url = process.env.DATABASE_URL;
+    try {
+      delete process.env.DATABASE_URL;
+      for (const [label, run] of [
+        ['GET lista', (r) => collection.GET(r)],
+        ['POST', (r) => collection.POST(r)],
+        ['opções', (r) => options.GET(r)],
+        ['GET id', (r) => member.GET(r, params)],
+        ['PATCH', (r) => member.PATCH(r, params)],
+        ['DELETE', (r) => member.DELETE(r, params)],
+      ]) {
+        const anon = reqOf('/api/automation-rules', { auth: false, method: 'POST', body: {} });
+        const r401 = await run(anon);
+        assert.equal(r401.status, 401, label);
+        headersOk(r401, anon);
+        const authed = reqOf('/api/automation-rules', { method: 'POST', body: {} });
+        const r503 = await run(authed);
+        assert.equal(r503.status, 503, label);
+        assert.equal((await r503.json()).code, 'DATABASE_NOT_CONFIGURED');
+        headersOk(r503, authed);
+      }
+    } finally {
+      process.env.DATABASE_URL = url;
+    }
+
+    // Com banco: sessão inválida responde 401 com cabeçalhos.
+    const bad = new NextRequest('http://localhost/api/automation-rules', {
+      headers: { cookie: `${SESSION_COOKIE}=invalido`, 'x-correlation-id': randomUUID() },
+    });
+    const rBad = await collection.GET(bad);
+    assert.equal(rBad.status, 401);
+    headersOk(rBad, bad);
+
+    const body = base({ name: `Cabeçalhos ${tag}`, event: 'contribuicao', classification: null });
+    const post = reqOf('/api/automation-rules', { method: 'POST', body, key: randomUUID() });
+    const created = await collection.POST(post);
+    assert.equal(created.status, 201);
+    headersOk(created, post);
+    const ruleId = (await created.json()).rule.id;
+    const p = (rid) => ({ params: Promise.resolve({ id: rid }) });
+
+    for (const [method, run] of [
+      ['GET', (r) => member.GET(r, p(ruleId))],
+      ['PATCH', (r) => member.PATCH(r, p(ruleId))],
+    ]) {
+      const ok = reqOf('/api/automation-rules/' + ruleId, {
+        method,
+        body: method === 'PATCH' ? { ...body, expectedVersion: 1 } : undefined,
+      });
+      const res = await run(ok);
+      assert.equal(res.status, 200, method);
+      headersOk(res, ok);
+    }
+    const err = reqOf('/api/automation-rules', { method: 'POST', body: { ...body, delayMinutes: -1 } });
+    const rErr = await collection.POST(err);
+    assert.equal(rErr.status, 400);
+    headersOk(rErr, err);
+
+    // UUID estrito: versão/variante inválidas retornam 400 antes da idempotência.
+    for (const invalid of ['00000000-0000-0000-0000-000000000000', 'nao-e-uuid', ruleId + ' ']) {
+      const key = randomUUID();
+      const r = reqOf('/api/automation-rules/' + invalid, { method: 'PATCH', body: { expectedVersion: 1 }, key });
+      const res = await member.PATCH(r, p(invalid));
+      assert.equal(res.status, 400, invalid);
+      assert.equal((await res.json()).code, 'INVALID_RULE_ID');
+      headersOk(res, r);
+      assert.equal(await db.requisicaoIdempotente.count({ where: { chave: key } }), 0);
+    }
+    for (const field of ['originId', 'stageId']) {
+      await assert.rejects(create(base({ event: 'entrada_etapa', [field]: '00000000-0000-0000-0000-000000000000' })), {
+        status: 400,
+      });
+    }
+    const del = reqOf('/api/automation-rules/' + ruleId, { method: 'DELETE' });
+    const rDel = await member.DELETE(del, p(ruleId));
+    assert.equal(rDel.status, 200);
+    headersOk(rDel, del);
+  });
+
+  await t.test('PATCH idempotente: replay, conflito, isolamento por :id e rollback', async () => {
+    const a = await create(base({ name: `Idem A ${tag}` }));
+    const b = await create(base({ name: `Idem B ${tag}` }));
+    const patch = (id, body, key) =>
+      member.PATCH(
+        new NextRequest('http://localhost/api/automation-rules/' + id, {
+          method: 'PATCH',
+          headers: {
+            cookie: `${SESSION_COOKIE}=${token}`,
+            'content-type': 'application/json',
+            'idempotency-key': key,
+          },
+          body: JSON.stringify(body),
+        }),
+        { params: Promise.resolve({ id }) },
+      );
+    const version = async (id) => (await sql('SELECT versao FROM regras_automacao WHERE id=$1', id))[0].versao;
+
+    const key = randomUUID();
+    const body = { ...base({ name: `Idem A ${tag} v2` }), expectedVersion: 1 };
+    const first = await patch(a.id, body, key);
+    assert.equal(first.status, 200);
+    const firstData = await first.json();
+    const replay = await patch(a.id, body, key);
+    assert.equal(replay.status, 200);
+    assert.deepEqual(await replay.json(), firstData);
+    assert.equal(await version(a.id), 2);
+
+    const conflict = await patch(a.id, { ...body, name: 'Outro conteúdo' }, key);
+    assert.equal(conflict.status, 409);
+    assert.equal(await version(a.id), 2);
+
+    // Mesma chave em outra regra não reaproveita a resposta da regra A.
+    const other = await patch(b.id, { ...base({ name: `Idem B ${tag} v2` }), expectedVersion: 1 }, key);
+    assert.equal(other.status, 200);
+    assert.equal((await other.json()).rule.id, b.id);
+    assert.equal(await version(b.id), 2);
+
+    // Erro de regra desfaz a transação, inclusive o registro da chave.
+    const rollbackKey = randomUUID();
+    const failed = await patch(a.id, { ...body, delayMinutes: -1, expectedVersion: 2 }, rollbackKey);
+    assert.equal(failed.status, 400);
+    assert.equal(await db.requisicaoIdempotente.count({ where: { chave: rollbackKey } }), 0);
+    assert.equal(await version(a.id), 2);
+    const retried = await patch(a.id, { ...body, expectedVersion: 2 }, rollbackKey);
+    assert.equal(retried.status, 200);
+    assert.equal(await version(a.id), 3);
   });
 
   await t.test('rotas: sessão, opções, idempotência, erros e 404', async () => {

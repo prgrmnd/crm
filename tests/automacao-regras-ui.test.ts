@@ -1,6 +1,7 @@
 import { test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createViewState } from "../src/lib/view-state.js";
 import { createCRMController } from "../src/lib/crm-controller.js";
 import D from "./fixtures/seed.cjs";
@@ -84,7 +85,11 @@ describe("Issue #93 [PB-034]: catálogo de regras por evento", () => {
 
   function server(
     initial: any[],
-    opts: { listStatus?: number; saveError?: any } = {},
+    opts: {
+      listStatus?: number;
+      saveError?: any;
+      hold?: Promise<void> | null;
+    } = {},
   ) {
     const srv = {
       rules: initial,
@@ -108,6 +113,14 @@ describe("Issue #93 [PB-034]: catálogo de regras por evento", () => {
         };
       if (url.includes("/api/users"))
         return { ok: true, status: 200, json: async () => ({ users: [] }) };
+      if (
+        opts.hold &&
+        url.startsWith("/api/automation-rules") &&
+        (method !== "GET" ||
+          (url !== "/api/automation-rules" &&
+            !url.startsWith("/api/automation-rules?")))
+      )
+        await opts.hold;
       if (url.startsWith("/api/automation-rules/options"))
         return {
           ok: true,
@@ -465,5 +478,163 @@ describe("Issue #93 [PB-034]: catálogo de regras por evento", () => {
     assert.match(text, /Os envios são simulados/);
     assert.equal(model.view.find('select[name="automationEvent"]'), null);
     assert.ok(model.view.find('[data-action="automation-new"]'));
+  });
+  function deferred() {
+    let release!: () => void;
+    const promise = new Promise<void>((r) => (release = r));
+    return { promise, release };
+  }
+
+  test("origem com classificação fixa envia a classificação mesmo com o select desabilitado", async () => {
+    const srv = server([]);
+    const model = await openTab();
+    model.dispatch(
+      model.view.find('[data-action="automation-rule-new"]'),
+      "click",
+    );
+    await wait();
+    const form = model.view.find("#modal-form");
+    form.find('[name="name"]').value = "Boas-vindas do site";
+    form.find('[name="originId"]').value = site.id;
+    model.dispatch(form.find('[name="originId"]'), "change");
+    form.find('[name="subject"]').value = "Olá, {{nome}}";
+    form.find('[name="body"]').value = "Obrigado!";
+    model.dispatch(form, "submit");
+    await wait();
+    assert.equal(srv.writes[0].body.originId, site.id);
+    assert.equal(srv.writes[0].body.classification, "inbound");
+  });
+
+  test("respostas tardias não abrem modal nem toast após navegar, fechar ou sair", async () => {
+    const active = rule();
+    const gate = deferred();
+    const opts: any = { hold: gate.promise };
+    const srv = server([active], opts);
+    const model = await openTab();
+    const modalOpen = () => model.view.find("#modal").open;
+
+    // Histórico pendente + navegação para outra página.
+    model.dispatch(
+      model.view.find(
+        `[data-action="automation-rule-detail"][data-id="${active.id}"]`,
+      ),
+      "click",
+    );
+    await wait();
+    model.dispatch(
+      model.view.find('[data-action="nav"][data-id="dashboard"]'),
+      "click",
+    );
+    gate.release();
+    await wait();
+    assert.equal(modalOpen(), false);
+
+    // Opções do formulário pendentes + troca de aba.
+    const gate2 = deferred();
+    opts.hold = gate2.promise;
+    model.dispatch(
+      model.view.find('[data-action="nav"][data-id="emails"]'),
+      "click",
+    );
+    await wait();
+    model.dispatch(
+      model.view.find('[data-action="email-tab"][data-id="automations"]'),
+      "click",
+    );
+    await wait();
+    model.dispatch(
+      model.view.find('[data-action="automation-rule-new"]'),
+      "click",
+    );
+    await wait();
+    model.dispatch(
+      model.view.find('[data-action="email-tab"][data-id="messages"]'),
+      "click",
+    );
+    gate2.release();
+    await wait();
+    assert.equal(modalOpen(), false);
+
+    // Exclusão pendente + logout: sem toast nem nova sessão afetada.
+    const gate3 = deferred();
+    opts.hold = gate3.promise;
+    model.dispatch(
+      model.view.find('[data-action="email-tab"][data-id="automations"]'),
+      "click",
+    );
+    await wait();
+    model.dispatch(
+      model.view.find(
+        `[data-action="automation-rule-delete"][data-id="${active.id}"]`,
+      ),
+      "click",
+    );
+    await wait();
+    opts.hold = gate3.promise;
+    model.dispatch(
+      model.view.find('#modal [data-action="automation-rule-delete-confirm"]'),
+      "click",
+    );
+    await wait();
+    const toastsBefore = model.view.find("#toasts")?.textContent || "";
+    model.dispatch(model.view.find('[data-action="logout"]'), "click");
+    gate3.release();
+    await wait();
+    assert.equal(modalOpen(), false);
+    assert.doesNotMatch(
+      (model.view.find("#toasts")?.textContent || "").replace(toastsBefore, ""),
+      /Regra excluída/,
+    );
+    assert.equal(srv.writes.at(-1)!.method, "DELETE");
+  });
+
+  test("histórico pendente é descartado quando o modal é fechado", async () => {
+    const draft = rule();
+    const gate = deferred();
+    server([draft], { hold: gate.promise });
+    const model = await openTab();
+    // Abre e fecha um modal qualquer antes da resposta chegar.
+    model.dispatch(
+      model.view.find(
+        `[data-action="automation-rule-detail"][data-id="${draft.id}"]`,
+      ),
+      "click",
+    );
+    await wait();
+    model.dispatch(
+      model.view.find(
+        `[data-action="automation-rule-delete"][data-id="${draft.id}"]`,
+      ),
+      "click",
+    );
+    await wait();
+    model.dispatch(model.view.find('#modal [data-action="close"]'), "click");
+    gate.release();
+    await wait();
+    assert.equal(model.view.find("#modal").open, false);
+  });
+
+  test("convive com o painel pós-cadastro e o editor das regras (#97/#98)", async () => {
+    server([rule()]);
+    const model = await openTab();
+    const text = main(model);
+    assert.match(text, /Tratamento pós-cadastro/);
+    assert.match(text, /Boas-vindas/);
+    const source = readFileSync(
+      new URL("../src/lib/crm-controller.js", import.meta.url),
+      "utf8",
+    );
+    assert.match(
+      source,
+      /import \{ createRuleEditor \} from "\.\/post-registration-editor\.js"/,
+    );
+    for (const action of [
+      "rule-new",
+      "rule-edit",
+      "rule-save",
+      "rule-save-replay",
+      "rule-replace",
+    ])
+      assert.ok(source.includes(`case "${action}":`), action);
   });
 });

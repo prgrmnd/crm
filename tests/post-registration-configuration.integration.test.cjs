@@ -170,7 +170,7 @@ testWithDatabase("PB-039 configuração persistida", async (client, t) => {
     assert.equal((await call("GET", null, randomUUID())).status, 404);
   });
   await t.test(
-    "autenticação e política administrativa provisória",
+    "autenticação e restrição administrativa",
     async () => {
       for (const token of ["", randomUUID()]) {
         assert.equal(
@@ -292,7 +292,7 @@ testWithDatabase("PB-039 configuração persistida", async (client, t) => {
     },
   );
   await t.test(
-    "registro antigo prazo zero bloqueado sem alteração automática",
+    "registro antigo prazo zero exige correção para prazo positivo ao editar",
     async () => {
       const r = await db.postCadastroRegra.create({
         data: {
@@ -303,15 +303,30 @@ testWithDatabase("PB-039 configuração persistida", async (client, t) => {
           tarefaPrazoDias: 0,
         },
       });
+      assert.equal((await call("GET", null, r.id)).rule.task.days, 0);
       assert.equal(
-        (await call("PATCH", { ...base, expectedVersion: 1 }, r.id)).status,
-        409,
+        (
+          await call(
+            "PATCH",
+            { ...base, task: { text: "X", days: 0 }, expectedVersion: 1 },
+            r.id,
+          )
+        ).status,
+        400,
       );
       assert.deepEqual(
         await db.postCadastroRegra.findUniqueOrThrow({ where: { id: r.id } }),
         r,
       );
-      assert.equal((await call("GET", null, r.id)).rule.task.days, 0);
+      const fixed = await call(
+        "PATCH",
+        { ...base, task: { text: "X", days: 2 }, expectedVersion: 1 },
+        r.id,
+      );
+      assert.equal(fixed.status, 200);
+      assert.equal(fixed.changed, true);
+      assert.equal(fixed.rule.version, 2);
+      assert.equal(fixed.rule.task.days, 2);
     },
   );
   await t.test("duas edições concorrentes da mesma versão", async () => {

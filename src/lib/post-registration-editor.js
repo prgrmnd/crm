@@ -86,10 +86,8 @@ export function createRuleEditor({
       if (disposed || ticket !== generation) return;
       options = catalog;
       const rule = data.rule;
-      if (rule.active || rule.task?.days === 0) {
-        message = rule.active
-          ? "Edição de regra ativa aguarda homologação."
-          : "Edição com prazo zero legado aguarda decisão. Os dados foram preservados.";
+      if (rule.active) {
+        message = "Pause a regra antes de editar a configuração.";
         modal(
           "Configuração indisponível",
           '<p class="notice">' + esc(message) + "</p>",
@@ -168,6 +166,9 @@ export function createRuleEditor({
           "number",
           'min="1" max="365" step="1"',
         ) +
+        (rule.task?.days === 0
+          ? '<p class="notice">Esta regra possui prazo legado 0. Informe um prazo entre 1 e 365 dias ou remova a tarefa para salvar.</p>'
+          : "") +
         '<p class="notice">Salvar mantém a regra inativa. Se fechar ou recarregar durante o envio, consulte as regras antes de tentar novamente.</p>',
       (values) => {
         if (disposed || pending) return;
@@ -347,7 +348,7 @@ export function createRuleEditor({
               "secondary small",
             )
         : "") +
-      "<p><small>Configuração restrita temporariamente a administradores, para regras inativas e sem prazo zero legado.</small></p></div></section>"
+      "<p><small>Configuração restrita a administradores para regras inativas.</small></p></div></section>"
     );
   }
   return { open, confirm, send, html, dispose, cancel };

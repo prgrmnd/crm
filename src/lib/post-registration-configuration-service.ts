@@ -11,7 +11,7 @@ export class ConfigurationError extends Error {
     this.status = status;
   }
 }
-// Política provisória da #98. Não inferir permissão a partir da autoria.
+// Somente administradores configuram regras de triagem pós-cadastro. Não inferir permissão pela autoria.
 export function requireConfigurationAdmin(actor: AuthenticatedUser) {
   if (actor.profile !== "administrador")
     throw new ConfigurationError(403, "Acesso restrito a administradores.");
@@ -211,17 +211,12 @@ export async function saveConfiguration(
     if (before.ativa)
       throw new ConfigurationError(
         409,
-        "Edição de regra ativa aguarda homologação.",
+        "Pause a regra antes de editar a configuração.",
       );
     if (before.versao !== expectedVersion)
       throw new ConfigurationError(
         409,
         "Versão desatualizada. Recarregue a configuração.",
-      );
-    if (before.tarefaPrazoDias === 0)
-      throw new ConfigurationError(
-        409,
-        "Edição de regra com prazo zero aguarda homologação.",
       );
   }
   await validateReferences(tx, data);

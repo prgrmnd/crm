@@ -30,7 +30,7 @@ function fixed(origin: PolicyInput["origem"]) {
 
 const duplicate = "Já existe uma regra ativa para esta origem e classificação.";
 
-// Política temporária do Gate 1. O índice parcial permite no máximo uma ativa.
+// O índice parcial permite no máximo uma regra ativa por origem e classificação.
 export function transitionBlock(rule: PolicyInput, hasActive: boolean) {
   if (rule.ativa) return null;
   const required = fixed(rule.origem);

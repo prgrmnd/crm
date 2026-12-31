@@ -130,20 +130,34 @@ test("sessão expirada e acesso negado não abrem formulário", async () => {
     assert.equal(ui.expired, status === 401);
   }
 });
-test("ativas e prazo zero legado não editam; operador e consulta pendente não iniciam", async () => {
-  for (const extra of [
-    { active: true },
-    { task: { text: "Antiga", days: 0 } },
-  ]) {
-    const ui = rig(async (url) =>
-      Response.json(
-        url.endsWith("/options") ? options : { rule: { ...rule, ...extra } },
-      ),
-    );
-    await ui.open("rule");
-    assert.equal(ui.forms.length, 0);
-    assert.match(ui.dialogs[0], /aguarda/);
-  }
+test("ativas exigem pausa; prazo zero legado abre para correção; operador e consulta pendente não iniciam", async () => {
+  const activeUi = rig(async (url) =>
+    Response.json(
+      url.endsWith("/options") ? options : { rule: { ...rule, active: true } },
+    ),
+  );
+  await activeUi.open("rule");
+  assert.equal(activeUi.forms.length, 0);
+  assert.match(activeUi.dialogs[0], /Pause a regra/);
+
+  const zeroUi = rig(async (url) =>
+    Response.json(
+      url.endsWith("/options")
+        ? options
+        : { rule: { ...rule, task: { text: "Antiga", days: 0 } } },
+    ),
+  );
+  await zeroUi.open("rule");
+  assert.equal(zeroUi.forms.length, 1);
+  assert.match(zeroUi.forms[0].html, /days=0/);
+  assert.match(zeroUi.forms[0].html, /prazo legado 0/);
+  assert.throws(
+    () => zeroUi.forms[0].submit({ ...values, days: "0" }),
+    /Prazo deve ser inteiro entre 1 e 365 dias/,
+  );
+  zeroUi.forms[0].submit({ ...values, days: "2" });
+  assert.match(zeroUi.dialogs[0], /Revisar configuração/);
+
   for (const extra of [{ admin: false }, { canStart: () => false }]) {
     let calls = 0;
     const ui = rig(async () => {

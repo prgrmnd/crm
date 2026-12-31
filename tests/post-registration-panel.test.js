@@ -311,3 +311,21 @@ test("substituição exige intenção explícita e versões das duas regras", as
     replaceActive: { id: "a", expectedVersion: 3 },
   });
 });
+
+test("regra inativa com prazo legado zero permite editar para correção, mas não substituir ativa", async () => {
+  const g = group("a");
+  g.rules[0].active = true;
+  g.rules.push({
+    ...g.rules[0],
+    id: "zero",
+    name: "Legada",
+    active: false,
+    canToggle: false,
+    summary: { days: 0 },
+  });
+  const ui = setup(async () => result(g));
+  await ui.load();
+  const markup = ui.html();
+  assert.match(markup, /rule-edit zero/);
+  assert.doesNotMatch(markup, /rule-replace zero/);
+});

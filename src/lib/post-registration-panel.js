@@ -337,7 +337,7 @@ export function createRulesPanel({
            : !rule.canToggle
              ? "Ativação indisponível no momento"
              : "";
-     return `<article class="list-row"><div><h3>${esc(rule.name)} ${badge(rule.active ? "Ativa" : "Pausada", rule.active ? "" : "gray")}</h3><small>Versão ${esc(rule.version)}${reason ? " · " + reason : ""}</small></div>${busy ? "" : button(allowed(rule) ? (rule.active ? "Revisar pausa" : "Revisar e ativar") : "Ver resumo", "rule-review", rule.id, "secondary small")}${admin && !busy && !rule.active && rule.summary.days !== 0 ? button("Editar configuração", "rule-edit", rule.id, "quiet small") : ""}${admin && active && !rule.active && rule.summary.days !== 0 && !busy && !pending && !error ? button("Substituir ativa", "rule-replace", rule.id, "secondary small") : ""}</article>`;
+     return `<article class="list-row"><div><h3>${esc(rule.name)} ${badge(rule.active ? "Ativa" : "Pausada", rule.active ? "" : "gray")}</h3><small>Versão ${esc(rule.version)}${reason ? " · " + reason : ""}</small></div>${busy ? "" : button(allowed(rule) ? (rule.active ? "Revisar pausa" : "Revisar e ativar") : "Ver resumo", "rule-review", rule.id, "secondary small")}${admin && !busy && !rule.active ? button("Editar configuração", "rule-edit", rule.id, "quiet small") : ""}${admin && active && !rule.active && rule.summary.days !== 0 && !busy && !pending && !error ? button("Substituir ativa", "rule-replace", rule.id, "secondary small") : ""}</article>`;
    })
    .join("")}</section>`;
       })

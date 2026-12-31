@@ -136,14 +136,13 @@ export function createRulesPanel({
     return (
       admin &&
       rule.canToggle === true &&
-      !rule.active &&
       !pending &&
       !sending &&
       !loading &&
       !error
     );
   }
-  function review(id) {
+  function review(id, replace = false) {
     reviewed = null;
     for (const group of groups ?? []) {
       const rule = group.rules.find((r) => r.id === id);
@@ -162,8 +161,31 @@ export function createRulesPanel({
           summary.days == null ? "Sem prazo" : summary.days + " dia(s)",
         ],
       ];
-      const confirm = allowed(rule);
-      if (confirm) reviewed = rule;
+      const previous = replace
+        ? group.rules.find((r) => r.active && r.id !== id)
+        : null;
+      const canReplace =
+        admin &&
+        previous &&
+        !rule.active &&
+        rule.summary.days !== 0 &&
+        !pending &&
+        !sending &&
+        !loading &&
+        !error;
+      const confirm = replace ? canReplace : allowed(rule);
+      if (confirm)
+        reviewed = {
+          ...rule,
+          ...(previous
+            ? {
+                replaceActive: {
+                  id: previous.id,
+                  expectedVersion: previous.version,
+                },
+              }
+            : {}),
+        };
       modal(
         "Revisar regra pós-cadastro",
         '<dl class="details">' +
@@ -173,10 +195,27 @@ export function createRulesPanel({
                 `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`,
             )
             .join("") +
-          '</dl><p class="notice">A ativação vale para novos cadastros. Este resumo não inclui o responsável nem o texto da tarefa.</p>',
+          '</dl><p class="notice">' +
+          (previous
+            ? "Substituir " +
+              esc(previous.name) +
+              " de forma atômica. A regra atual será pausada. "
+            : rule.active
+              ? "Pausar esta regra para novos cadastros. "
+              : "A ativação vale para novos cadastros. ") +
+          "Este resumo não inclui o responsável nem o texto da tarefa.</p>",
         button("Fechar", "close") +
           (confirm
-            ? button("Ativar regra", "rule-confirm", id, "primary")
+            ? button(
+                previous
+                  ? "Substituir regra ativa"
+                  : rule.active
+                    ? "Pausar regra"
+                    : "Ativar regra",
+                "rule-confirm",
+                id,
+                "primary",
+              )
             : ""),
       );
       return;
@@ -184,11 +223,24 @@ export function createRulesPanel({
   }
 
   function confirm(id) {
-    if (!reviewed || reviewed.id !== id || !allowed(reviewed)) return;
+    if (
+      !reviewed ||
+      reviewed.id !== id ||
+      !(reviewed.replaceActive
+        ? admin && !pending && !sending && !loading && !error
+        : allowed(reviewed))
+    )
+      return;
     pending = {
       id,
       key: crypto.randomUUID(),
-      body: JSON.stringify({ active: true, expectedVersion: reviewed.version }),
+      body: JSON.stringify({
+        active: !reviewed.active,
+        expectedVersion: reviewed.version,
+        ...(reviewed.replaceActive
+          ? { replaceActive: reviewed.replaceActive }
+          : {}),
+      }),
     };
     reviewed = null;
     closeModal();
@@ -229,15 +281,15 @@ export function createRulesPanel({
       if (response.ok) {
         if (
           data?.rule?.id !== pending.id ||
-          data.rule.active !== true ||
+          data.rule.active !== JSON.parse(pending.body).active ||
           typeof data.changed !== "boolean"
         )
           throw Error();
         notice = replay
           ? "Resposta recuperada. Confira o estado na consulta atualizada."
           : data.changed
-            ? "Ativação confirmada."
-            : "A regra já estava ativa.";
+            ? "Alteração de estado confirmada."
+            : "O estado já estava confirmado.";
       } else if (response.status === 403)
         notice = "Você não tem permissão para ativar esta regra.";
       else
@@ -279,18 +331,18 @@ export function createRulesPanel({
      const reason = !admin
        ? "Somente consulta"
        : rule.active
-         ? "Pausa indisponível no momento"
+         ? "Pausa disponível mediante revisão"
          : active
            ? "Já existe uma regra ativa"
            : !rule.canToggle
              ? "Ativação indisponível no momento"
              : "";
-     return `<article class="list-row"><div><h3>${esc(rule.name)} ${badge(rule.active ? "Ativa" : "Pausada", rule.active ? "" : "gray")}</h3><small>Versão ${esc(rule.version)}${reason ? " · " + reason : ""}</small></div>${busy ? "" : button(allowed(rule) ? "Revisar e ativar" : "Ver resumo", "rule-review", rule.id, "secondary small")}</article>`;
+     return `<article class="list-row"><div><h3>${esc(rule.name)} ${badge(rule.active ? "Ativa" : "Pausada", rule.active ? "" : "gray")}</h3><small>Versão ${esc(rule.version)}${reason ? " · " + reason : ""}</small></div>${busy ? "" : button(allowed(rule) ? (rule.active ? "Revisar pausa" : "Revisar e ativar") : "Ver resumo", "rule-review", rule.id, "secondary small")}${admin && !busy && !rule.active ? button("Editar configuração", "rule-edit", rule.id, "quiet small") : ""}${admin && active && !rule.active && rule.summary.days !== 0 && !busy && !pending && !error ? button("Substituir ativa", "rule-replace", rule.id, "secondary small") : ""}</article>`;
    })
    .join("")}</section>`;
       })
       .join("");
-    return `<section class="panel intake-rules"><div class="panel-header"><div><h2>Tratamento pós-cadastro</h2><p>Regras por origem e classificação. Criação e edição ainda indisponíveis.</p></div>${busy ? "" : button(error ? "Tentar novamente" : "Atualizar", "rule-refresh", "", "secondary small")}</div>
+    return `<section class="panel intake-rules"><div class="panel-header"><div><h2>Tratamento pós-cadastro</h2><p>Regras por origem e classificação. Configuração disponível a administradores para regras inativas.</p></div>${busy ? "" : button(error ? "Tentar novamente" : "Atualizar", "rule-refresh", "", "secondary small")}</div>
  <div class="panel-body"><div role="status">${status}${notice ? `<p class="notice">${esc(notice)} ${retry}</p>` : ""}</div>${error ? `<p class="notice red" role="alert">${esc(error)}</p>` : ""}${rows || (!busy && !error && groups ? empty("Nenhuma regra pós-cadastro encontrada.") : "")}</div></section>`;
   }
   return {
@@ -303,5 +355,13 @@ export function createRulesPanel({
     send,
     dispose,
     isDemoMode: () => demoMode,
+    isReady: () =>
+      visible &&
+      !demoMode &&
+      groups !== null &&
+      !loading &&
+      !error &&
+      !pending &&
+      !sending,
   };
 }

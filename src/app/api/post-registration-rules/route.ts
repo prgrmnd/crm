@@ -73,3 +73,8 @@ export async function GET(request: NextRequest) {
     );
   }
 }
+
+import { configurationRequest } from "@/lib/post-registration-configuration-route.ts";
+export async function POST(request: NextRequest) {
+  return configurationRequest(request);
+}

@@ -308,6 +308,15 @@ export function createCRMController(model) {
     },
     messageHistoryDemoMode = false,
     messageHistoryLoading = false,
+    serverAutomationRules = null,
+    automationRulesDemoMode = false,
+    automationRulesLoading = false,
+    automationRulesError = null,
+    automationRuleFilters = { event: "", status: "" },
+    automationRuleOptionsCache = null,
+    currentAutomationRulesReqId = 0,
+    automationRuleViewSeq = 0,
+    automationRuleModalSeq = 0,
     serverSchedules = null,
     schedulesDemoMode = false,
     schedulesLoading = false,
@@ -667,6 +676,89 @@ export function createCRMController(model) {
   }
   function serverListById(id) {
     return serverLists?.find((l) => l.id === id) || null;
+  }
+  // PB-034: catálogo de regras de automação por evento persistido no PostgreSQL.
+  async function fetchServerAutomationRules() {
+    if (!user || typeof fetch !== "function") return;
+    const reqId = ++currentAutomationRulesReqId;
+    automationRulesLoading = true;
+    automationRulesError = null;
+    try {
+      const params = new URLSearchParams();
+      if (filters.q) params.set("q", filters.q);
+      if (automationRuleFilters.event)
+        params.set("event", automationRuleFilters.event);
+      if (automationRuleFilters.status)
+        params.set("status", automationRuleFilters.status);
+      const res = await fetch(`/api/automation-rules?${params.toString()}`, {
+        cache: "no-store",
+      });
+      if (reqId !== currentAutomationRulesReqId) return;
+      if (res.status === 401) {
+        automationRulesLoading = false;
+        logout("Sua sessão expirou. Entre novamente.");
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (reqId !== currentAutomationRulesReqId) return;
+      automationRulesLoading = false;
+      if (res.ok && Array.isArray(data.rules)) {
+        serverAutomationRules = data.rules;
+        automationRulesDemoMode = false;
+      } else if (
+        res.status === 503 &&
+        data.code === "DATABASE_NOT_CONFIGURED"
+      ) {
+        // Sem banco configurado a aba mantém as automações locais de demonstração.
+        automationRulesDemoMode = true;
+        serverAutomationRules = null;
+      } else {
+        automationRulesError =
+          data.error || "Não foi possível carregar as regras de automação.";
+      }
+    } catch (err) {
+      if (reqId !== currentAutomationRulesReqId) return;
+      automationRulesLoading = false;
+      automationRulesError =
+        err.message || "Não foi possível carregar as regras de automação.";
+    }
+    if (page === "emails" && emailTab === "automations") render();
+  }
+  // Resultado obsoleto (logout, navegação ou troca de aba) é descartado: null.
+  async function loadAutomationRuleOptions() {
+    if (automationRuleOptionsCache) return automationRuleOptionsCache;
+    const seq = automationRuleViewSeq;
+    const res = await fetch("/api/automation-rules/options", {
+      cache: "no-store",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!user || seq !== automationRuleViewSeq) return null;
+    if (res.status === 401) {
+      logout("Sua sessão expirou. Entre novamente.");
+      return null;
+    }
+    if (!res.ok)
+      throw Error(data.error || "Não foi possível carregar as opções.");
+    automationRuleOptionsCache = data;
+    return data;
+  }
+  function automationRuleStale(view, modalSeq) {
+    return (
+      !user ||
+      view !== automationRuleViewSeq ||
+      (modalSeq !== undefined && modalSeq !== automationRuleModalSeq)
+    );
+  }
+  function serverAutomationRuleById(id) {
+    return serverAutomationRules?.find((r) => r.id === id) || null;
+  }
+  function automationRulesOnServer() {
+    return (
+      !automationRulesDemoMode &&
+      (serverAutomationRules !== null ||
+        automationRulesLoading ||
+        Boolean(automationRulesError))
+    );
   }
   // PB-027: painel de envios únicos e recorrentes persistidos, com pausa,
   // retomada e cancelamento auditados no servidor.
@@ -1349,6 +1441,15 @@ export function createCRMController(model) {
     schedulesError = null;
     scheduleFilters = { status: "", type: "" };
     currentSchedulesReqId++;
+    serverAutomationRules = null;
+    automationRulesDemoMode = false;
+    automationRulesLoading = false;
+    automationRulesError = null;
+    automationRuleFilters = { event: "", status: "" };
+    automationRuleOptionsCache = null;
+    currentAutomationRulesReqId++;
+    automationRuleViewSeq++;
+    automationRuleModalSeq++;
     currentScheduleContextId++;
     pendingScheduleActions.clear();
     currentMessageDetailReqId++;
@@ -1430,6 +1531,8 @@ export function createCRMController(model) {
     currentSchedulesReqId++;
     currentScheduleContextId++;
     currentOccurrenceAuditReqId++;
+    currentAutomationRulesReqId++;
+    automationRuleViewSeq++;
     invalidateCampaignRequests();
     lastContactsRequestKey = "";
     serverFunnel = null;
@@ -1448,6 +1551,9 @@ export function createCRMController(model) {
     } else if (page === "emails" && emailTab === "messages") {
       scheduleFilters = { status: "", type: "" };
       fetchServerSchedules();
+    } else if (page === "emails" && emailTab === "automations") {
+      automationRuleFilters = { event: "", status: "" };
+      fetchServerAutomationRules();
     }
     render();
     if (typeof window !== "undefined") window.scrollTo(0, 0);
@@ -1848,7 +1954,7 @@ export function createCRMController(model) {
         "Escreva para a sua rede, programe recorrências e acompanhe as automações.",
         button("Novo e-mail", "email-new", "", "", "plus"),
       ) +
-      `<div class="tabs email-tabs" aria-label="Áreas de e-mail">${tabs.map(([id, label]) => `<button class="tab ${emailTab === id ? "active" : ""}" data-action="email-tab" data-id="${id}" aria-pressed="${emailTab === id}">${label}</button>`).join("")}</div>${(emailTab === "messages" && !schedulesOnServer()) || emailTab === "automations" || (emailTab === "history" && messageHistoryDemoMode) ? '<p class="notice email-simulation">Os envios são simulados. Agendamentos executam enquanto o sistema está aberto ou ao reabrir. Períodos perdidos de recorrência não geram disparos acumulados.</p>' : ""}${emailTab === "automations" ? emailAutomationsSection() : emailTab === "history" ? emailHistoryHTML() : emailMessagesHTML()}`
+      `<div class="tabs email-tabs" aria-label="Áreas de e-mail">${tabs.map(([id, label]) => `<button class="tab ${emailTab === id ? "active" : ""}" data-action="email-tab" data-id="${id}" aria-pressed="${emailTab === id}">${label}</button>`).join("")}</div>${(emailTab === "messages" && !schedulesOnServer()) || (emailTab === "automations" && !automationRulesOnServer()) || (emailTab === "history" && messageHistoryDemoMode) ? '<p class="notice email-simulation">Os envios são simulados. Agendamentos executam enquanto o sistema está aberto ou ao reabrir. Períodos perdidos de recorrência não geram disparos acumulados.</p>' : ""}${emailTab === "automations" ? emailAutomationsSection() : emailTab === "history" ? emailHistoryHTML() : emailMessagesHTML()}`
     );
   }
   const scheduleStatusLabels = {
@@ -2353,7 +2459,276 @@ export function createCRMController(model) {
 
     return `${metricsHTML}${filtersBarHTML}<section class="panel">${bodyHTML}</section>`;
   }
+  const automationRuleStatusLabels = {
+    rascunho: "Rascunho",
+    ativa: "Ativa",
+    pausada: "Pausada",
+  };
+  const automationEventLabels = {
+    cadastro: "Cadastro",
+    entrada_etapa: "Entrada em Etapa",
+    contribuicao: "Contribuição",
+  };
+  const automationExecutionLabels = {
+    agendada: "Agendada",
+    processando: "Processando",
+    enviada: "Enviada",
+    bloqueada: "Bloqueada",
+    cancelada: "Cancelada",
+    falha: "Falha",
+  };
+  function serverAutomationDelay(minutes) {
+    if (!minutes) return "Envio imediato";
+    if (minutes % 1440 === 0)
+      return `Após ${minutes / 1440} ${minutes === 1440 ? "dia" : "dias"}`;
+    if (minutes % 60 === 0)
+      return `Após ${minutes / 60} ${minutes === 60 ? "hora" : "horas"}`;
+    return `Após ${minutes} ${minutes === 1 ? "minuto" : "minutos"}`;
+  }
+  function serverAutomationConditions(r) {
+    return [
+      r.originName || "Todas as origens",
+      r.classification
+        ? r.classification === "inbound"
+          ? "Inbound"
+          : "Outbound"
+        : "Inbound e Outbound",
+      r.event === "entrada_etapa" ? r.stageName || "Todas as etapas" : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  function serverAutomationSummary(r) {
+    const e = r.executions || { total: 0, byStatus: {} };
+    if (!e.total) return "Nenhuma execução registrada.";
+    const parts = Object.entries(automationExecutionLabels)
+      .filter(([status]) => e.byStatus?.[status])
+      .map(
+        ([status, label]) =>
+          `${e.byStatus[status]} ${label.toLocaleLowerCase("pt-BR")}${e.byStatus[status] > 1 && status !== "processando" ? "s" : ""}`,
+      );
+    return `${e.total} ${e.total === 1 ? "execução" : "execuções"}: ${parts.join(" · ")}${e.lastExecutionAt ? ` · Última em ${time(e.lastExecutionAt)}` : ""}`;
+  }
+  function serverAutomationRulesHTML() {
+    const rules = serverAutomationRules || [];
+    const tone = { rascunho: "gold", ativa: "", pausada: "gray" };
+    const cards = rules
+      .map(
+        (r) =>
+          `<article class="panel automation-rule"><div class="flex between"><h2>${esc(r.name)}</h2>${badge(automationRuleStatusLabels[r.status] || r.status, tone[r.status] ?? "gray")}</div><p>${esc(r.eventLabel || automationEventLabels[r.event] || r.event)}</p><small>${esc(serverAutomationConditions(r))}<br>${esc(serverAutomationDelay(r.delayMinutes))}</small><p class="automation-subject">${esc(r.subject)}</p><small>Versão ${r.version} · Atualizada por ${esc(r.updatedByName || "—")} · ${time(r.updatedAt)}</small><small class="automation-meta">${esc(serverAutomationSummary(r))}</small><footer class="flex">${button("Editar", "automation-rule-edit", r.id, "secondary small", "edit")}${button("Histórico", "automation-rule-detail", r.id, "quiet small")}${r.status === "rascunho" && !r.executions?.total ? button("Excluir", "automation-rule-delete", r.id, "quiet small") : ""}</footer></article>`,
+      )
+      .join("");
+    return `<div class="email-section-heading"><div><h2>Mensagens por evento</h2><p>Cadastro, entrada em etapa e contribuição registrada.</p></div>${button("Nova automação", "automation-rule-new", "", "secondary", "plus")}</div><p class="notice">Regras novas ou editadas ficam em rascunho até a ativação explícita. Editar uma regra ativa cancela os envios ainda agendados da versão anterior.</p>${intakeRulesHTML()}<div class="filters"><div class="search">${icon("search")}<input id="search" type="search" aria-label="Buscar regras de automação" placeholder="Buscar pelo nome ou assunto…" value="${esc(filters.q)}"></div>${select("automationEvent", Object.entries(automationEventLabels), automationRuleFilters.event, "Todos os eventos")}${select("automationStatus", Object.entries(automationRuleStatusLabels), automationRuleFilters.status, "Todas as situações")}</div>${automationRulesError ? `<div class="notice red" role="alert">${esc(automationRulesError)} ${button("Tentar novamente", "retry-automation-rules", "", "secondary small")}</div>` : ""}${automationRulesLoading && serverAutomationRules === null ? '<p class="muted" role="status">Carregando regras…</p>' : rules.length ? `<div class="lists-grid automation-rules">${cards}</div>` : automationRulesError ? "" : empty("Nenhuma regra encontrada. Crie uma automação para o evento desejado.")}`;
+  }
+  async function serverAutomationRuleForm(id = "") {
+    const rule = id ? serverAutomationRuleById(id) : null;
+    if (id && !rule) throw Error("Regra não encontrada. Atualize a lista.");
+    const view = automationRuleViewSeq,
+      modalSeq = automationRuleModalSeq;
+    const options = await loadAutomationRuleOptions();
+    if (!options || automationRuleStale(view, modalSeq)) return;
+    const r = rule || {
+      name: "",
+      event: "cadastro",
+      originId: null,
+      classification: "inbound",
+      stageId: null,
+      delayMinutes: 0,
+      subject: "",
+      body: "",
+    };
+    const unit =
+      r.delayMinutes && r.delayMinutes % 1440 === 0
+        ? 1440
+        : r.delayMinutes && r.delayMinutes % 60 === 0
+          ? 60
+          : 1;
+    formModal(
+      id ? "Editar automação" : "Nova automação",
+      `${field("Nome *", "name", r.name, "text", 'required maxlength="180"')}${selectField(
+        "Disparar quando *",
+        "event",
+        options.events.map((e) => [e.id, e.label]),
+        r.event,
+      )}${selectField(
+        "Origem",
+        "originId",
+        options.origins.map((o) => [o.id, o.name]),
+        r.originId || "",
+        "Todas as origens",
+      )}${selectField(
+        "Classificação",
+        "classification",
+        [
+          ["inbound", "Inbound"],
+          ["outbound", "Outbound"],
+        ],
+        r.classification || "",
+        "Inbound e Outbound",
+      )}${selectField(
+        "Etapa",
+        "stageId",
+        options.stages.map((st) => [st.id, st.name]),
+        r.stageId || "",
+        "Todas as etapas",
+      )}<div class="form-grid">${field("Enviar após (0 = imediato)", "delay", r.delayMinutes / unit, "number", 'required min="0" max="525600" step="1"')}${selectField(
+        "Unidade",
+        "unit",
+        [
+          [1, "Minutos"],
+          [60, "Horas"],
+          [1440, "Dias"],
+        ],
+        unit,
+      )}</div>${field("Assunto *", "subject", r.subject, "text", 'required maxlength="180"')}<div class="field"><label for="f-body">Mensagem *</label><textarea id="f-body" name="body" required maxlength="20000" rows="6">${esc(r.body)}</textarea><small class="field-error" id="err-body" role="alert"></small></div>`,
+      async (d) => {
+        const delayMinutes = Number(d.delay) * Number(d.unit);
+        const payload = {
+          name: d.name,
+          event: d.event,
+          originId: d.originId || null,
+          // Select desabilitado não entra no FormData: usa a classificação fixa.
+          classification:
+            options.origins.find((o) => o.id === d.originId)
+              ?.fixedClassification ||
+            d.classification ||
+            null,
+          stageId: d.event === "entrada_etapa" ? d.stageId || null : null,
+          delayMinutes,
+          subject: d.subject,
+          body: d.body,
+          ...(rule ? { expectedVersion: rule.version } : {}),
+        };
+        const res = await fetch(
+          rule ? `/api/automation-rules/${rule.id}` : "/api/automation-rules",
+          {
+            method: rule ? "PATCH" : "POST",
+            headers: {
+              "content-type": "application/json",
+              "Idempotency-Key": generateIdempotencyKey(),
+            },
+            body: JSON.stringify(payload),
+          },
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!user) return;
+        if (res.status === 401) {
+          closeModal();
+          logout("Sua sessão expirou. Entre novamente.");
+          return;
+        }
+        // Formulário fechado ou tela trocada durante o envio: só recarrega.
+        if (automationRuleStale(view, openedSeq)) {
+          if (res.ok && !automationRuleStale(view))
+            fetchServerAutomationRules();
+          return;
+        }
+        if (!res.ok) {
+          const fieldByCode = {
+            INVALID_EVENT: "event",
+            INVALID_ORIGIN: "originId",
+            INVALID_CLASSIFICATION: "classification",
+            INVALID_STAGE: "stageId",
+            INVALID_DELAY: "delay",
+          };
+          const err = Error(
+            data.error || "Não foi possível salvar a regra de automação.",
+          );
+          if (fieldByCode[data.code]) err.field = fieldByCode[data.code];
+          if (data.code === "VERSION_CONFLICT") fetchServerAutomationRules();
+          throw err;
+        }
+        closeModal();
+        toast(
+          rule
+            ? data.returnedToDraft
+              ? "Regra atualizada e devolvida a rascunho para nova ativação."
+              : "Regra atualizada."
+            : "Regra criada em rascunho.",
+        );
+        await fetchServerAutomationRules();
+      },
+      "Salvar regra",
+    );
+    // Sequência do modal deste formulário; muda se ele for fechado.
+    const openedSeq = automationRuleModalSeq;
+    const update = () => {
+      const event = $f("[name=event]").value,
+        stage = $f("[name=stageId]"),
+        classification = $f("[name=classification]"),
+        origin = options.origins.find(
+          (o) => o.id === $f("[name=originId]").value,
+        );
+      stage.disabled = event !== "entrada_etapa";
+      stage.closest(".field").hidden = event !== "entrada_etapa";
+      classification.disabled = Boolean(origin?.fixedClassification);
+      if (origin?.fixedClassification)
+        classification.value = origin.fixedClassification;
+    };
+    $f("[name=event]").onchange = update;
+    $f("[name=originId]").onchange = update;
+    update();
+  }
+  async function serverAutomationRuleDetail(id) {
+    const view = automationRuleViewSeq,
+      modalSeq = automationRuleModalSeq;
+    const res = await fetch(`/api/automation-rules/${id}`, {
+      cache: "no-store",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (automationRuleStale(view, modalSeq)) return;
+    if (res.status === 401) {
+      logout("Sua sessão expirou. Entre novamente.");
+      return;
+    }
+    if (!res.ok) {
+      toast(data.error || "Não foi possível carregar a regra.", "error");
+      if (res.status === 404) fetchServerAutomationRules();
+      return;
+    }
+    const r = data.rule;
+    const rows = data.recentExecutions
+      .map(
+        (e) =>
+          `<tr><td>${esc(e.contactName)}</td><td>v${e.ruleVersion}</td><td>${badge(automationExecutionLabels[e.status] || e.status, ["bloqueada", "falha"].includes(e.status) ? "red" : e.status === "enviada" ? "" : "gray")}${e.reason ? `<small class="automation-meta">${esc(e.reason)}</small>` : ""}</td><td>${time(e.executedAt || e.scheduledFor)}</td></tr>`,
+      )
+      .join("");
+    modal(
+      esc(r.name),
+      `<p>${badge(automationRuleStatusLabels[r.status] || r.status, r.status === "ativa" ? "" : r.status === "rascunho" ? "gold" : "gray")} ${esc(r.eventLabel)}</p><p class="notice">${esc(serverAutomationConditions(r))}<br>${esc(serverAutomationDelay(r.delayMinutes))}</p><h3 class="automation-subject">${esc(r.subject)}</h3><div class="campaign-preview">${esc(r.body)}</div><p class="automation-meta">Versão ${r.version} · Atualizada por ${esc(r.updatedByName || "—")} · ${time(r.updatedAt)}</p><h3>Histórico de execuções</h3><p class="automation-meta">${esc(serverAutomationSummary(r))}</p>${rows ? `<div class="table-wrap"><table><thead><tr><th>Contato</th><th>Versão</th><th>Situação</th><th>Data</th></tr></thead><tbody>${rows}</tbody></table></div>` : empty("Nenhuma execução registrada para esta regra.")}`,
+      button("Fechar", "close"),
+    );
+  }
+  function serverAutomationRuleDelete(id) {
+    const r = serverAutomationRuleById(id);
+    if (!r) throw Error("Regra não encontrada. Atualize a lista.");
+    modal(
+      "Excluir regra em rascunho?",
+      `<p><strong>${esc(r.name)}</strong></p><p>A regra nunca gerou execuções e será removida do catálogo.</p>`,
+      button("Voltar", "close") +
+        button("Excluir regra", "automation-rule-delete-confirm", id),
+    );
+  }
+  async function confirmServerAutomationRuleDelete(id) {
+    closeModal();
+    const view = automationRuleViewSeq;
+    const res = await fetch(`/api/automation-rules/${id}`, {
+      method: "DELETE",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (automationRuleStale(view)) return;
+    if (res.status === 401) {
+      logout("Sua sessão expirou. Entre novamente.");
+      return;
+    }
+    toast(
+      res.ok ? "Regra excluída." : data.error || "Não foi possível excluir.",
+      res.ok ? undefined : "error",
+    );
+    await fetchServerAutomationRules();
+  }
   function emailAutomationsSection() {
+    if (automationRulesOnServer()) return serverAutomationRulesHTML();
     D.ensureAutomations(state);
     const rules = state.automations,
       runs = state.automationRuns.filter(
@@ -3344,6 +3719,12 @@ export function createCRMController(model) {
         }
         if (page === "emails" && emailTab === "messages" && schedulesOnServer())
           fetchServerSchedules();
+        if (
+          page === "emails" &&
+          emailTab === "automations" &&
+          automationRulesOnServer()
+        )
+          fetchServerAutomationRules();
         const pos = e.target.selectionStart;
         $("#main").markup = content() + pageFooter();
         bindPage();
@@ -3358,6 +3739,13 @@ export function createCRMController(model) {
           if (el.name === "listStatus") {
             listStatusFilter = el.value;
             fetchServerLists();
+            return;
+          }
+          if (el.name === "automationEvent" || el.name === "automationStatus") {
+            automationRuleFilters[
+              el.name === "automationEvent" ? "event" : "status"
+            ] = el.value;
+            fetchServerAutomationRules();
             return;
           }
           if (el.name === "scheduleStatus" || el.name === "scheduleType") {
@@ -3469,6 +3857,7 @@ export function createCRMController(model) {
     invalidateCampaignRequests();
     currentMessageDetailReqId++;
     currentOccurrenceAuditReqId++;
+    automationRuleModalSeq++;
     rulesPanel?.clearReview();
     ruleEditor?.cancel();
     const m = $("#modal");
@@ -6764,6 +7153,13 @@ export function createCRMController(model) {
             scheduleFilters = { status: "", type: "" };
             fetchServerSchedules();
           }
+          currentAutomationRulesReqId++;
+          automationRuleViewSeq++;
+          automationRuleModalSeq++;
+          if (emailTab === "automations") {
+            automationRuleFilters = { event: "", status: "" };
+            fetchServerAutomationRules();
+          }
           render();
           break;
         case "retry-message-history":
@@ -6771,6 +7167,32 @@ export function createCRMController(model) {
           break;
         case "retry-schedules":
           fetchServerSchedules();
+          break;
+        case "retry-automation-rules":
+          fetchServerAutomationRules();
+          break;
+        case "automation-rule-new":
+          serverAutomationRuleForm().catch((err) =>
+            toast(err.message, "error"),
+          );
+          break;
+        case "automation-rule-edit":
+          serverAutomationRuleForm(id).catch((err) =>
+            toast(err.message, "error"),
+          );
+          break;
+        case "automation-rule-detail":
+          serverAutomationRuleDetail(id).catch((err) =>
+            toast(err.message, "error"),
+          );
+          break;
+        case "automation-rule-delete":
+          serverAutomationRuleDelete(id);
+          break;
+        case "automation-rule-delete-confirm":
+          confirmServerAutomationRuleDelete(id).catch((err) =>
+            toast(err.message, "error"),
+          );
           break;
         case "schedule-pause":
           runScheduleAction(id, "pause");
@@ -7309,6 +7731,8 @@ export function createCRMController(model) {
             fetchServerMessageHistory();
           if (page === "emails" && emailTab === "messages")
             fetchServerSchedules();
+          if (page === "emails" && emailTab === "automations")
+            fetchServerAutomationRules();
         } else if (response.status !== 401) {
           const result = await response.json().catch(() => ({}));
           throw Error(result.error || "Não foi possível validar a sessão.");
@@ -7404,6 +7828,7 @@ export function createCRMController(model) {
     invalidateCampaignRequests();
     currentMessageDetailReqId++;
     currentOccurrenceAuditReqId++;
+    automationRuleModalSeq++;
     rulesPanel?.clearReview();
     ruleEditor?.cancel();
   });
@@ -7418,6 +7843,7 @@ export function createCRMController(model) {
     invalidateCampaignRequests();
     currentMessageDetailReqId++;
     currentOccurrenceAuditReqId++;
+    automationRuleModalSeq++;
     rulesPanel?.clearReview();
     ruleEditor?.cancel();
     if (!$("#modal").open && user && ["contacts", "donors"].includes(page))

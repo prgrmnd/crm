@@ -1,6 +1,11 @@
 import type { Prisma } from "@/generated/prisma/client.ts";
 import type { AuthenticatedUser } from "./auth-service.ts";
 import { recordAuditEvent } from "./audit-service.ts";
+import {
+  CADENCE_EXIT_CANCEL_REASON,
+  CADENCE_EXIT_EVENT_TYPE,
+  cancelPendingAutomationExecutionsForContact,
+} from "./automation-engine-service.ts";
 import { ContactServiceError, isValidUuid } from "./contact-service.ts";
 import { lossCivilDate } from "./loss-dates.mjs";
 import {
@@ -105,6 +110,33 @@ export async function updateLossLifecycle(
     await tx.contato.update({
       where: { id },
       data: { versao: { increment: 1 } },
+    });
+    // PB-036: emite evento na Outbox e cancela imediatamente disparos
+    // pendentes de automação para o contato na saída da cadência (PB-015).
+    const exitEvent = await tx.eventoDominio.create({
+      data: {
+        tipo: CADENCE_EXIT_EVENT_TYPE,
+        agregadoTipo: "EpisodioPerda",
+        agregadoId: created.id,
+        contatoId: id,
+        atorTipo: "usuario",
+        atorId: actor.id,
+        payload: {
+          contatoId: id,
+          episodioId: created.id,
+          motivo: result.value.reasonCode,
+          etapaCaptacaoSaidaId: contact.etapaCaptacaoId,
+          dataSaida: result.value.exitDate,
+        },
+        chaveDeduplicacao: `${CADENCE_EXIT_EVENT_TYPE}:${created.id}`,
+        correlacaoId: correlationId,
+      },
+    });
+    await cancelPendingAutomationExecutionsForContact(tx, {
+      contactId: id,
+      reason: CADENCE_EXIT_CANCEL_REASON,
+      cancelledByEventId: exitEvent.id,
+      now,
     });
     episodeId = created.id;
     auditAction = "contato.cadencia_saida";

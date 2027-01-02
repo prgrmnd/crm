@@ -2,6 +2,12 @@ import { randomUUID } from "node:crypto";
 import type { PrismaClient } from "@/generated/prisma/client.ts";
 import { recordAuditEvent } from "@/lib/audit-service.ts";
 import {
+  AUTOMATION_JOB_TYPE,
+  consumeAutomationDomainEvent,
+  executeAutomationExecution,
+  scheduleDueAutomationExecutions,
+} from "@/lib/automation-engine-service.ts";
+import {
   executeDueCampaign,
   type CampaignTransport,
 } from "@/lib/campaign-execution.ts";
@@ -33,6 +39,7 @@ import {
 export const CAMPAIGN_JOB_TYPE = "campanha.executar";
 export const IMPORT_JOB_TYPE = "importacao.processar";
 export const DELINQUENCY_JOB_TYPE = "inadimplencia.reconciliar";
+export { AUTOMATION_JOB_TYPE };
 
 export const WORKER_DEFAULT_POLL_MS = 5_000;
 export const WORKER_DEFAULT_BATCH_SIZE = 10;
@@ -138,9 +145,12 @@ export interface WorkerCycleOptions {
   outboxBackoffBaseSeconds?: number;
   campaignScheduleLimit?: number;
   importScheduleLimit?: number;
+  automationScheduleLimit?: number;
   enableOutboxRelay?: boolean;
   enableCampaignScheduler?: boolean;
   enableImportScheduler?: boolean;
+  enableAutomationScheduler?: boolean;
+  enableAutomationConsumer?: boolean;
   enableDelinquencyScheduler?: boolean;
   campaignTransport?: CampaignTransport;
   campaignExecutor?: typeof executeDueCampaign;
@@ -159,6 +169,8 @@ export interface SchedulerTickSummary {
   campaignsDeduplicated: number;
   importsEnqueued: number;
   importsDeduplicated: number;
+  automationsEnqueued: number;
+  automationsDeduplicated: number;
   delinquencyCompetence: string | null;
   delinquencyEnqueued: boolean;
   delinquencyDeduplicated: boolean;
@@ -586,8 +598,22 @@ function buildDefaultHandlers(
         );
       }
 
+      const defaultAutomationConsumer: DomainEventConsumer | undefined =
+        options.enableAutomationConsumer !== false
+          ? async (dispatchCtx) => {
+              const res = await consumeAutomationDomainEvent(
+                dispatchCtx.prisma,
+                dispatchCtx.evento,
+                { now: dispatchCtx.now },
+              );
+              return res as unknown as Record<string, unknown>;
+            }
+          : undefined;
+
       const consumer =
-        domainConsumers[evento.tipo] ?? domainConsumers["*"];
+        domainConsumers[evento.tipo] ??
+        domainConsumers["*"] ??
+        defaultAutomationConsumer;
 
       let consumerResult: Record<string, unknown> | undefined;
       if (consumer) {
@@ -741,6 +767,36 @@ function buildDefaultHandlers(
         importadas: batch.imported,
         duplicadas: batch.duplicates,
         invalidas: batch.invalid,
+      };
+    },
+
+    [AUTOMATION_JOB_TYPE]: async (ctx) => {
+      const execucaoId =
+        typeof ctx.job.payload.execucaoId === "string"
+          ? ctx.job.payload.execucaoId
+          : null;
+      if (!execucaoId) {
+        throw new NonRetryableJobError(
+          "Trabalho automacao.executar sem execucaoId válido.",
+        );
+      }
+
+      const result = await executeAutomationExecution(ctx.prisma, execucaoId, {
+        now: ctx.now,
+        emailProvider: options.emailProvider,
+      });
+
+      if (result.outcome === "deferred") {
+        throw new RetryableJobError(
+          "Execução de automação ainda não atingiu o horário agendado.",
+        );
+      }
+
+      return {
+        execucaoId: result.execucaoId,
+        outcome: result.outcome,
+        ...(result.reason ? { reason: result.reason } : {}),
+        ...(result.envioId ? { envioId: result.envioId } : {}),
       };
     },
 
@@ -1012,6 +1068,8 @@ export async function runWorkerCycle(
     campaignsDeduplicated: 0,
     importsEnqueued: 0,
     importsDeduplicated: 0,
+    automationsEnqueued: 0,
+    automationsDeduplicated: 0,
     delinquencyCompetence: null,
     delinquencyEnqueued: false,
     delinquencyDeduplicated: false,
@@ -1035,6 +1093,16 @@ export async function runWorkerCycle(
     });
     scheduler.importsEnqueued = importRes.enqueued;
     scheduler.importsDeduplicated = importRes.deduplicated;
+  }
+
+  if (options.enableAutomationScheduler !== false && !signal.aborted) {
+    const automationRes = await scheduleDueAutomationExecutions(prisma, {
+      now: explicitNow,
+      limit: options.automationScheduleLimit ?? 25,
+      correlationId,
+    });
+    scheduler.automationsEnqueued = automationRes.enqueued;
+    scheduler.automationsDeduplicated = automationRes.deduplicated;
   }
 
   if (options.enableDelinquencyScheduler !== false && !signal.aborted) {
@@ -1122,6 +1190,7 @@ export async function runWorkerCycle(
     queueSummary.claimed > 0 ||
     scheduler.campaignsEnqueued > 0 ||
     scheduler.importsEnqueued > 0 ||
+    scheduler.automationsEnqueued > 0 ||
     scheduler.delinquencyEnqueued
   ) {
     logger.info(
@@ -1133,6 +1202,7 @@ export async function runWorkerCycle(
         outboxFailed: outbox.failed,
         campaignsEnqueued: scheduler.campaignsEnqueued,
         importsEnqueued: scheduler.importsEnqueued,
+        automationsEnqueued: scheduler.automationsEnqueued,
         delinquencyEnqueued: scheduler.delinquencyEnqueued,
         jobsClaimed: queueSummary.claimed,
         jobsCompleted: queueSummary.completed,

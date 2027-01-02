@@ -2515,10 +2515,10 @@ export function createCRMController(model) {
     const cards = rules
       .map(
         (r) =>
-          `<article class="panel automation-rule"><div class="flex between"><h2>${esc(r.name)}</h2>${badge(automationRuleStatusLabels[r.status] || r.status, tone[r.status] ?? "gray")}</div><p>${esc(r.eventLabel || automationEventLabels[r.event] || r.event)}</p><small>${esc(serverAutomationConditions(r))}<br>${esc(serverAutomationDelay(r.delayMinutes))}</small><p class="automation-subject">${esc(r.subject)}</p><small>Versão ${r.version} · Atualizada por ${esc(r.updatedByName || "—")} · ${time(r.updatedAt)}</small><small class="automation-meta">${esc(serverAutomationSummary(r))}</small><footer class="flex">${button("Editar", "automation-rule-edit", r.id, "secondary small", "edit")}${button("Histórico", "automation-rule-detail", r.id, "quiet small")}${r.status === "rascunho" && !r.executions?.total ? button("Excluir", "automation-rule-delete", r.id, "quiet small") : ""}</footer></article>`,
+          `<article class="panel automation-rule"><div class="flex between"><h2>${esc(r.name)}</h2>${badge(automationRuleStatusLabels[r.status] || r.status, tone[r.status] ?? "gray")}</div><p>${esc(r.eventLabel || automationEventLabels[r.event] || r.event)}</p><small>${esc(serverAutomationConditions(r))}<br>${esc(serverAutomationDelay(r.delayMinutes))}</small><p class="automation-subject">${esc(r.subject)}</p><small>Versão ${r.version} · Atualizada por ${esc(r.updatedByName || "—")} · ${time(r.updatedAt)}${r.status === "ativa" && r.activatedAt ? ` · Ativada em ${time(r.activatedAt)}` : ""}</small><small class="automation-meta">${esc(serverAutomationSummary(r))}</small><footer class="flex">${button("Editar", "automation-rule-edit", r.id, "secondary small", "edit")}${r.status === "ativa" ? button("Pausar", "automation-rule-pause", r.id, "quiet small") : button("Revisar e ativar", "automation-rule-review", r.id, "small")}${button("Histórico", "automation-rule-detail", r.id, "quiet small")}${r.status === "rascunho" && !r.executions?.total ? button("Excluir", "automation-rule-delete", r.id, "quiet small") : ""}</footer></article>`,
       )
       .join("");
-    return `<div class="email-section-heading"><div><h2>Mensagens por evento</h2><p>Cadastro, entrada em etapa e contribuição registrada.</p></div>${button("Nova automação", "automation-rule-new", "", "secondary", "plus")}</div><p class="notice">Regras novas ou editadas ficam em rascunho até a ativação explícita. Editar uma regra ativa cancela os envios ainda agendados da versão anterior.</p>${intakeRulesHTML()}<div class="filters"><div class="search">${icon("search")}<input id="search" type="search" aria-label="Buscar regras de automação" placeholder="Buscar pelo nome ou assunto…" value="${esc(filters.q)}"></div>${select("automationEvent", Object.entries(automationEventLabels), automationRuleFilters.event, "Todos os eventos")}${select("automationStatus", Object.entries(automationRuleStatusLabels), automationRuleFilters.status, "Todas as situações")}</div>${automationRulesError ? `<div class="notice red" role="alert">${esc(automationRulesError)} ${button("Tentar novamente", "retry-automation-rules", "", "secondary small")}</div>` : ""}${automationRulesLoading && serverAutomationRules === null ? '<p class="muted" role="status">Carregando regras…</p>' : rules.length ? `<div class="lists-grid automation-rules">${cards}</div>` : automationRulesError ? "" : empty("Nenhuma regra encontrada. Crie uma automação para o evento desejado.")}`;
+    return `<div class="email-section-heading"><div><h2>Mensagens por evento</h2><p>Cadastro, entrada em etapa e contribuição registrada.</p></div>${button("Nova automação", "automation-rule-new", "", "secondary", "plus")}</div><p class="notice">Regras novas ou editadas ficam em rascunho até a ativação explícita. A ativação vale somente para novos eventos (sem efeito retroativo); editar ou pausar cancela envios ainda agendados.</p>${intakeRulesHTML()}<div class="filters"><div class="search">${icon("search")}<input id="search" type="search" aria-label="Buscar regras de automação" placeholder="Buscar pelo nome ou assunto…" value="${esc(filters.q)}"></div>${select("automationEvent", Object.entries(automationEventLabels), automationRuleFilters.event, "Todos os eventos")}${select("automationStatus", Object.entries(automationRuleStatusLabels), automationRuleFilters.status, "Todas as situações")}</div>${automationRulesError ? `<div class="notice red" role="alert">${esc(automationRulesError)} ${button("Tentar novamente", "retry-automation-rules", "", "secondary small")}</div>` : ""}${automationRulesLoading && serverAutomationRules === null ? '<p class="muted" role="status">Carregando regras…</p>' : rules.length ? `<div class="lists-grid automation-rules">${cards}</div>` : automationRulesError ? "" : empty("Nenhuma regra encontrada. Crie uma automação para o evento desejado.")}`;
   }
   async function serverAutomationRuleForm(id = "") {
     const rule = id ? serverAutomationRuleById(id) : null;
@@ -2695,9 +2695,69 @@ export function createCRMController(model) {
       .join("");
     modal(
       esc(r.name),
-      `<p>${badge(automationRuleStatusLabels[r.status] || r.status, r.status === "ativa" ? "" : r.status === "rascunho" ? "gold" : "gray")} ${esc(r.eventLabel)}</p><p class="notice">${esc(serverAutomationConditions(r))}<br>${esc(serverAutomationDelay(r.delayMinutes))}</p><h3 class="automation-subject">${esc(r.subject)}</h3><div class="campaign-preview">${esc(r.body)}</div><p class="automation-meta">Versão ${r.version} · Atualizada por ${esc(r.updatedByName || "—")} · ${time(r.updatedAt)}</p><h3>Histórico de execuções</h3><p class="automation-meta">${esc(serverAutomationSummary(r))}</p>${rows ? `<div class="table-wrap"><table><thead><tr><th>Contato</th><th>Versão</th><th>Situação</th><th>Data</th></tr></thead><tbody>${rows}</tbody></table></div>` : empty("Nenhuma execução registrada para esta regra.")}`,
+      `<p>${badge(automationRuleStatusLabels[r.status] || r.status, r.status === "ativa" ? "" : r.status === "rascunho" ? "gold" : "gray")} ${esc(r.eventLabel)}</p><p class="notice">${esc(serverAutomationConditions(r))}<br>${esc(serverAutomationDelay(r.delayMinutes))}</p><h3 class="automation-subject">${esc(r.subject)}</h3><div class="campaign-preview">${esc(r.body)}</div><p class="automation-meta">Versão ${r.version} · Atualizada por ${esc(r.updatedByName || "—")} · ${time(r.updatedAt)}${r.activatedAt ? ` · Ativada em ${time(r.activatedAt)}` : ""}${r.pausedAt ? ` · Pausada em ${time(r.pausedAt)}` : ""}</p><h3>Histórico de execuções</h3><p class="automation-meta">${esc(serverAutomationSummary(r))}</p>${rows ? `<div class="table-wrap"><table><thead><tr><th>Contato</th><th>Versão</th><th>Situação</th><th>Data</th></tr></thead><tbody>${rows}</tbody></table></div>` : empty("Nenhuma execução registrada para esta regra.")}`,
       button("Fechar", "close"),
     );
+  }
+  function serverAutomationRuleReview(id) {
+    const r = serverAutomationRuleById(id);
+    if (!r) throw Error("Regra não encontrada. Atualize a lista.");
+    modal(
+      "Revisar e ativar automação",
+      `<p>${badge(automationRuleStatusLabels[r.status] || r.status, r.status === "rascunho" ? "gold" : "gray")} <strong>${esc(r.name)}</strong></p><p>${esc(r.eventLabel || automationEventLabels[r.event] || r.event)} · ${esc(serverAutomationConditions(r))}<br>${esc(serverAutomationDelay(r.delayMinutes))}</p><h3 class="automation-subject">${esc(r.subject)}</h3><div class="campaign-preview">${esc(r.body)}</div><p class="notice">A ativação vale somente para novos eventos ocorridos após a confirmação. Contatos legados e eventos anteriores nunca recebem disparo retroativo. Saída da cadência e descadastro cancelam disparos pendentes automaticamente.</p>`,
+      button("Voltar", "close") +
+        button("Confirmar ativação", "automation-rule-activate-confirm", id),
+    );
+  }
+  function serverAutomationRulePause(id) {
+    const r = serverAutomationRuleById(id);
+    if (!r) throw Error("Regra não encontrada. Atualize a lista.");
+    modal(
+      "Pausar automação?",
+      `<p><strong>${esc(r.name)}</strong></p><p class="notice">Pausar interrompe novos disparos e cancela automaticamente todos os envios ainda agendados desta regra.</p>`,
+      button("Voltar", "close") +
+        button("Confirmar pausa", "automation-rule-pause-confirm", id),
+    );
+  }
+  async function changeServerAutomationRuleStatus(id, targetStatus) {
+    const r = serverAutomationRuleById(id);
+    if (!r) throw Error("Regra não encontrada. Atualize a lista.");
+    closeModal();
+    const view = automationRuleViewSeq;
+    const res = await fetch(`/api/automation-rules/${r.id}/status`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        "Idempotency-Key": generateIdempotencyKey(),
+      },
+      body: JSON.stringify({
+        status: targetStatus,
+        expectedVersion: r.version,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (automationRuleStale(view)) return;
+    if (res.status === 401) {
+      logout("Sua sessão expirou. Entre novamente.");
+      return;
+    }
+    if (!res.ok) {
+      toast(
+        data.error || "Não foi possível alterar o status da regra.",
+        "error",
+      );
+      if (data.code === "VERSION_CONFLICT" || res.status === 404)
+        await fetchServerAutomationRules();
+      return;
+    }
+    toast(
+      targetStatus === "ativa"
+        ? "Regra ativada somente para novos eventos a partir de agora."
+        : data.cancelledExecutions
+          ? `Regra pausada. ${data.cancelledExecutions} ${data.cancelledExecutions === 1 ? "envio agendado cancelado" : "envios agendados cancelados"}.`
+          : "Regra pausada.",
+    );
+    await fetchServerAutomationRules();
   }
   function serverAutomationRuleDelete(id) {
     const r = serverAutomationRuleById(id);
@@ -7183,6 +7243,22 @@ export function createCRMController(model) {
           break;
         case "automation-rule-detail":
           serverAutomationRuleDetail(id).catch((err) =>
+            toast(err.message, "error"),
+          );
+          break;
+        case "automation-rule-review":
+          serverAutomationRuleReview(id);
+          break;
+        case "automation-rule-activate-confirm":
+          changeServerAutomationRuleStatus(id, "ativa").catch((err) =>
+            toast(err.message, "error"),
+          );
+          break;
+        case "automation-rule-pause":
+          serverAutomationRulePause(id);
+          break;
+        case "automation-rule-pause-confirm":
+          changeServerAutomationRuleStatus(id, "pausada").catch((err) =>
             toast(err.message, "error"),
           );
           break;

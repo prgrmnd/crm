@@ -31,6 +31,7 @@ export const EXECUTION_STATUSES = [
 const MAX_DELAY_MINUTES = 525_600;
 const RECENT_EXECUTIONS = 20;
 const EDIT_CANCEL_REASON = "regra_editada";
+const PAUSE_CANCEL_REASON = "regra_pausada";
 
 export class AutomationRuleError extends Error {
   status: number;
@@ -510,6 +511,159 @@ export async function deleteAutomationRule(
     tx,
   );
   return { id };
+}
+
+/**
+ * Ativa (de forma estritamente não retroativa) ou pausa uma regra de automação
+ * com controle de versão otimista (`expectedVersion`) (PB-036).
+ * - Ativar (`rascunho`/`pausada` → `ativa`): grava `ativada_em = clock_timestamp()`
+ *   no PostgreSQL para impedir qualquer disparo retroativo em eventos anteriores.
+ * - Pausar (`ativa` → `pausada`): grava `pausada_em` e cancela execuções ainda
+ *   `agendada` desta regra preservando estados terminais.
+ */
+export async function setAutomationRuleStatus(
+  tx: Tx,
+  actor: AuthenticatedUser,
+  id: unknown,
+  raw: Record<string, unknown>,
+  correlationId: string = randomUUID(),
+) {
+  assertRuleId(id);
+  const targetStatus =
+    raw.status === "ativa" || raw.status === "pausada" ? raw.status : null;
+  if (!targetStatus)
+    throw invalid(
+      "Informe o status desejado: ativa ou pausada.",
+      "INVALID_STATUS",
+    );
+  if (
+    typeof raw.expectedVersion !== "number" ||
+    !Number.isInteger(raw.expectedVersion) ||
+    raw.expectedVersion < 1
+  )
+    throw invalid(
+      "Informe a versão da regra (expectedVersion).",
+      "INVALID_VERSION",
+    );
+
+  const current = await lockRule(tx, id);
+  if (current.versao !== raw.expectedVersion)
+    throw new AutomationRuleError(
+      409,
+      "A regra foi alterada por outra pessoa. Atualize e tente novamente.",
+      "VERSION_CONFLICT",
+    );
+
+  if (targetStatus === "ativa" && current.status === "ativa")
+    throw new AutomationRuleError(
+      409,
+      "A regra já está ativa.",
+      "INVALID_STATUS_TRANSITION",
+    );
+  if (targetStatus === "pausada" && current.status !== "ativa")
+    throw new AutomationRuleError(
+      409,
+      current.status === "pausada"
+        ? "A regra já está pausada."
+        : "Somente regras ativas podem ser pausadas.",
+      "INVALID_STATUS_TRANSITION",
+    );
+
+  const [{ agora }] = await tx.$queryRaw<{ agora: Date }[]>`
+    SELECT clock_timestamp() AS agora
+  `;
+
+  if (targetStatus === "ativa") {
+    await validateAutomationRuleInput(tx, {
+      name: current.nome,
+      event: current.tipoEvento,
+      originId: current.origemId,
+      classification: current.classificacao,
+      stageId: current.etapaCaptacaoId,
+      delayMinutes: current.atrasoMinutos,
+      subject: current.assunto,
+      body: current.corpo,
+    });
+
+    const updated = await tx.regraAutomacao.update({
+      where: { id },
+      data: {
+        status: "ativa",
+        ativadaEm: agora,
+        pausadaEm: null,
+        ativadaPorId: actor.id,
+        atualizadoPorId: actor.id,
+        versao: current.versao + 1,
+      },
+    });
+
+    await recordAuditEvent(
+      {
+        actorType: "usuario",
+        actorId: actor.id,
+        action: "automacao.regra_ativada",
+        entityType: "regra_automacao",
+        entityId: id,
+        correlationId,
+        before: snapshot(current),
+        after: {
+          ...snapshot(updated),
+          activatedAt: agora.toISOString(),
+          nonRetroactive: true,
+        },
+      },
+      tx,
+    );
+
+    return {
+      rule: (await getAutomationRule(tx, id)).rule,
+      cancelledExecutions: 0,
+      activatedAt: agora.toISOString(),
+    };
+  }
+
+  const cancelled = await tx.automacaoExecucao.updateMany({
+    where: { regraId: id, status: "agendada" },
+    data: {
+      status: "cancelada",
+      canceladaEm: agora,
+      motivoStatus: PAUSE_CANCEL_REASON,
+    },
+  });
+
+  const updated = await tx.regraAutomacao.update({
+    where: { id },
+    data: {
+      status: "pausada",
+      pausadaEm: agora,
+      atualizadoPorId: actor.id,
+      versao: current.versao + 1,
+    },
+  });
+
+  await recordAuditEvent(
+    {
+      actorType: "usuario",
+      actorId: actor.id,
+      action: "automacao.regra_pausada",
+      entityType: "regra_automacao",
+      entityId: id,
+      correlationId,
+      before: snapshot(current),
+      after: {
+        ...snapshot(updated),
+        pausedAt: agora.toISOString(),
+        cancelledExecutions: cancelled.count,
+      },
+    },
+    tx,
+  );
+
+  return {
+    rule: (await getAutomationRule(tx, id)).rule,
+    cancelledExecutions: cancelled.count,
+    pausedAt: agora.toISOString(),
+  };
 }
 
 /** Opções do formulário: origens ativas e etapas do funil de captação. */

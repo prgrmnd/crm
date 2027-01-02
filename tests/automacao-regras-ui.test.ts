@@ -144,6 +144,31 @@ describe("Issue #93 [PB-034]: catálogo de regras por evento", () => {
             status: opts.saveError.status,
             json: async () => opts.saveError.body,
           };
+        if (method === "PATCH" && url.endsWith("/status")) {
+          const parts = url.split("/");
+          const id = parts[parts.length - 2];
+          const target = srv.rules.find((r) => r.id === id);
+          const nowIso = "2027-01-02T12:00:00.000Z";
+          target.status = body.status;
+          target.version += 1;
+          if (body.status === "ativa") {
+            target.activatedAt = nowIso;
+            target.pausedAt = null;
+          } else {
+            target.pausedAt = nowIso;
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              rule: target,
+              cancelledExecutions: body.status === "pausada" ? 2 : 0,
+              ...(body.status === "ativa"
+                ? { activatedAt: nowIso }
+                : { pausedAt: nowIso }),
+            }),
+          };
+        }
         if (method === "DELETE") {
           const id = url.split("/").pop();
           srv.rules = srv.rules.filter((r) => r.id !== id);
@@ -636,5 +661,107 @@ describe("Issue #93 [PB-034]: catálogo de regras por evento", () => {
       "rule-replace",
     ])
       assert.ok(source.includes(`case "${action}":`), action);
+  });
+
+  test("ativação explícita exibe aviso não retroativo e pausa informa envios cancelados (PB-036)", async () => {
+    const draft = rule({ status: "rascunho", version: 2 });
+    const srv = server([draft]);
+    const model = await openTab();
+
+    // 1. Revisar e ativar
+    model.dispatch(
+      model.view.find(
+        `[data-action="automation-rule-review"][data-id="${draft.id}"]`,
+      ),
+      "click",
+    );
+    await wait();
+    const reviewText = model.view.find("#modal")?.textContent || "";
+    assert.match(reviewText, /Revisar e ativar automação/);
+    assert.match(reviewText, /nunca recebem disparo retroativo/);
+    assert.equal(srv.writes.length, 0);
+
+    model.dispatch(
+      model.view.find('#modal [data-action="automation-rule-activate-confirm"]'),
+      "click",
+    );
+    await wait();
+    assert.equal(srv.writes.length, 1);
+    assert.equal(srv.writes[0].method, "PATCH");
+    assert.equal(srv.writes[0].url, `/api/automation-rules/${draft.id}/status`);
+    assert.ok(srv.writes[0].headers["Idempotency-Key"]);
+    assert.deepEqual(srv.writes[0].body, {
+      status: "ativa",
+      expectedVersion: 2,
+    });
+    assert.match(
+      model.view.find("#toasts")?.textContent || "",
+      /somente para novos eventos/,
+    );
+    assert.ok(
+      model.view.find(
+        `[data-action="automation-rule-pause"][data-id="${draft.id}"]`,
+      ),
+    );
+
+    // 2. Pausar regra ativa
+    model.dispatch(
+      model.view.find(
+        `[data-action="automation-rule-pause"][data-id="${draft.id}"]`,
+      ),
+      "click",
+    );
+    await wait();
+    assert.match(
+      model.view.find("#modal")?.textContent || "",
+      /cancela automaticamente todos os envios ainda agendados/,
+    );
+    model.dispatch(
+      model.view.find('#modal [data-action="automation-rule-pause-confirm"]'),
+      "click",
+    );
+    await wait();
+    assert.equal(srv.writes.length, 2);
+    assert.deepEqual(srv.writes[1].body, {
+      status: "pausada",
+      expectedVersion: 3,
+    });
+    assert.match(
+      model.view.find("#toasts")?.textContent || "",
+      /2 envios agendados cancelados/,
+    );
+    assert.ok(
+      model.view.find(
+        `[data-action="automation-rule-review"][data-id="${draft.id}"]`,
+      ),
+    );
+  });
+
+  test("alteração de status em voo é descartada após logout sem vazar toast (PB-036)", async () => {
+    const draft = rule({ status: "rascunho", version: 1 });
+    const gate = deferred();
+    server([draft], { hold: gate.promise });
+    const model = await openTab();
+
+    model.dispatch(
+      model.view.find(
+        `[data-action="automation-rule-review"][data-id="${draft.id}"]`,
+      ),
+      "click",
+    );
+    await wait();
+    model.dispatch(
+      model.view.find('#modal [data-action="automation-rule-activate-confirm"]'),
+      "click",
+    );
+    await wait();
+    const toastsBefore = model.view.find("#toasts")?.textContent || "";
+    model.dispatch(model.view.find('[data-action="logout"]'), "click");
+    gate.release();
+    await wait();
+    assert.doesNotMatch(
+      (model.view.find("#toasts")?.textContent || "").replace(toastsBefore, ""),
+      /Regra ativada/,
+    );
   });
 });

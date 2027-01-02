@@ -1,6 +1,11 @@
 import type { Prisma } from "@/generated/prisma/client.ts";
 import type { AuthenticatedUser } from "@/lib/auth-service.ts";
 import { recordAuditEvent } from "@/lib/audit-service.ts";
+import {
+  OPT_OUT_CANCEL_REASON,
+  OPT_OUT_EVENT_TYPE,
+  cancelPendingAutomationExecutionsForContact,
+} from "@/lib/automation-engine-service.ts";
 import { executePostRegistrationTriage } from "@/lib/post-registration-triage-service.ts";
 import type {
   AdhesionReceiptFile,
@@ -1887,7 +1892,32 @@ export async function createResponseInDatabase(
     },
   });
 
-  if (classificacao !== "descadastro") {
+  if (classificacao === "descadastro") {
+    // PB-036: publica evento de descadastro na Outbox e cancela na mesma
+    // transação quaisquer execuções de automação ainda agendadas (PB-011).
+    const optOutEvent = await tx.eventoDominio.create({
+      data: {
+        tipo: OPT_OUT_EVENT_TYPE,
+        agregadoTipo: "Contato",
+        agregadoId: contactId,
+        contatoId: contactId,
+        atorTipo: "usuario",
+        atorId: actor.id,
+        payload: {
+          contatoId: contactId,
+          respostaId: resposta.id,
+          canal: "email",
+        },
+        chaveDeduplicacao: `${OPT_OUT_EVENT_TYPE}:${resposta.id}`,
+        correlacaoId: correlationId,
+      },
+    });
+    await cancelPendingAutomationExecutionsForContact(tx, {
+      contactId,
+      reason: OPT_OUT_CANCEL_REASON,
+      cancelledByEventId: optOutEvent.id,
+    });
+  } else {
     const label = RESPONSE_LABELS[classificacao] || classificacao;
     await recordAuditEvent(
       {
